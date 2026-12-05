@@ -88,7 +88,7 @@ std::pair<std::string, int> heldItemFor(const BlockSpec &b) {
   if (!liquidFamily(b.name).empty()) return {name, n}; // the bucket
   static const std::string_view kNone[] = {
       "fire", "soul_fire", "portal", "end_portal",
-      "end_gateway", "piston_arm_collision", "sticky_piston_arm_collision", "moving_block", "bubble_column",
+      "end_gateway", "piston_arm_collision", "sticky_piston_arm_collision", "moving_block",
       "frosted_ice", "light_block", "barrier", "structure_void", "air"};
   for (auto k : kNone)
     if (id == k) return {{}, 0};
@@ -117,6 +117,13 @@ std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMa
     auto [name, n] = itemFor(s.palette[i]);
     if (n) byName[name] += perPalette[i] * n;
   }
+  // The water of waterlogged blocks: a bucket each.
+  if (!s.waterLayer.empty())
+    for (int x = 0; x < s.size.x; x++)
+      for (int y = yMin; y <= yMax; y++)
+        for (int z = 0; z < s.size.z; z++) {
+          if (waterIn(s, x, y, z) >= 0) byName["minecraft:water_bucket"]++;
+        }
   std::vector<MaterialLine> out;
   out.reserve(byName.size());
   for (auto &[name, count] : byName) out.push_back({name, count});

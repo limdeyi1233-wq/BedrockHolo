@@ -24,11 +24,17 @@ inline std::uint64_t packPos(int x, int y, int z) {
 /** Results of one full pass over the requested positions. BlockInfo pointers stay valid for the session. */
 using BlockSnapshot = std::unordered_map<std::uint64_t, const BlockInfo *>;
 
-/** Positions to read, replacing the previous list (worker thread). */
-void setBlockQueries(std::vector<schematic::Vec3i> positions);
+/**
+ * Positions to read, replacing the previous list (worker thread); `extra`: positions whose second layer (the
+ * water of a waterlogged block) is read too.
+ */
+void setBlockQueries(std::vector<schematic::Vec3i> positions, std::vector<schematic::Vec3i> extra = {});
 
 /** Latest completed pass; null until the first one finishes. */
 std::shared_ptr<const BlockSnapshot> blockSnapshot();
+
+/** The second layer at the `extra` positions, from the same pass. */
+std::shared_ptr<const BlockSnapshot> extraSnapshot();
 
 /** One-line status for the overlay. */
 std::string blockReaderStatus();

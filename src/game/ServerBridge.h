@@ -18,6 +18,7 @@ bool install(std::string &status);
 struct PlaceOp {
   int x = 0, y = 0, z = 0;
   std::uintptr_t block = 0; // the game's Block, from palette()
+  bool extra = false;       // the second layer: the water of a waterlogged block
 };
 
 struct PrintOp {

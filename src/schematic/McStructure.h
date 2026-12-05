@@ -47,6 +47,10 @@ public:
   }
   /** Palette index at a cell, or kVoid; air and structure_void palette entries come back as-is. */
   [[nodiscard]] std::int32_t at(int x, int y, int z) const { return blocks[index(x, y, z)]; }
+  /** Palette index in the second layer (the water of a waterlogged block), or kVoid. */
+  [[nodiscard]] std::int32_t extraAt(int x, int y, int z) const {
+    return waterLayer.empty() ? kVoid : waterLayer[index(x, y, z)];
+  }
   /** True when the cell expects a real block (not void, air or structure_void). */
   [[nodiscard]] bool expectsBlock(int x, int y, int z) const;
   /** Cells that expect a block. */

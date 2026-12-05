@@ -31,7 +31,9 @@ constexpr std::size_t kSlotNormalTick = 25;     // ServerPlayer::normalTick(): h
 constexpr std::size_t kSlotSendInventory = 164; // ServerPlayer::sendInventory(bool shouldSelectSlot)
 constexpr std::size_t kSlotSendSelected = 226;  // sends the selected hotbar slot to the client
 constexpr std::size_t kSlotGetBlock = 2;        // BlockSource::getBlock(BlockPos const&) const
+constexpr std::size_t kSlotGetExtraBlock = 5;   // getExtraBlock(BlockPos const&) const: the second layer
 constexpr std::size_t kSlotSetBlock = 31;       // setBlock(pos, block, flags, syncMsg, changeContext)
+constexpr std::size_t kSlotSetExtraBlock = 32;  // setExtraBlock(pos, block, flags)
 constexpr std::size_t kSlotRemoveBlock = 33;    // removeBlock(pos, ctx): setBlock(pos, air, 3, null, ctx)
 constexpr std::size_t kSlotMinHeight = 34, kSlotMaxHeight = 35;
 constexpr std::size_t kSlotSetNull = 5; // ItemStack::setNull(std::optional<std::string>)
@@ -58,6 +60,7 @@ struct BlockPos {
 };
 using TickFn = void (*)(void *);
 using GetBlockFn = const void *(*)(void *source, const BlockPos *pos);
+using SetExtraBlockFn = bool (*)(void *source, const BlockPos *pos, const void *block, int flags);
 using SetBlockFn = bool (*)(void *source, const BlockPos *pos, const void *block, int flags, const void *syncMsg,
                             const void *context);
 using SendInventoryFn = void (*)(void *player, bool shouldSelectSlot);
@@ -75,7 +78,7 @@ struct Code {
   std::size_t stackValidOff = 0; // ItemStack::mValid; mCount is the byte before
   std::size_t minHeightOff = 0, maxHeightOff = 0; // shorts in BlockSource (0 = unknown)
   std::uintptr_t survivalVt = 0; // SurvivalMode: the player's GameMode in survival; other modes use plain GameMode
-  bool place = false, select = false, sendInventory = false, stacks = false, reinit = false;
+  bool place = false, extra = false, select = false, sendInventory = false, stacks = false, reinit = false;
 };
 
 std::mutex gMutex; // everything in this block
@@ -449,11 +452,16 @@ void *currentSource() {
 
 const void *getBlock(void *src, const PlaceOp &op) {
   const BlockPos pos{op.x, op.y, op.z};
-  return virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &pos);
+  return virtualFn<GetBlockFn>(src, op.extra ? kSlotGetExtraBlock : kSlotGetBlock)(src, &pos);
 }
 
 bool setBlock(void *src, const PlaceOp &op, int flags) {
   const BlockPos pos{op.x, op.y, op.z};
+  if (op.extra) {
+    if (!gCode.extra) return false;
+    return virtualFn<SetExtraBlockFn>(src, kSlotSetExtraBlock)(src, &pos, reinterpret_cast<const void *>(op.block),
+                                                               flags);
+  }
   // BlockChangeContext: variant (monostate), command version, tick scheduling on, no neighbour history.
   alignas(16) std::uint8_t context[128] = {};
   context[28] = 1;
@@ -581,6 +589,8 @@ void runPaste(void *src, const std::shared_ptr<const std::vector<PlaceOp>> &ops,
     if (setBlock(src, op, kFlagsPaste)) {
       S.paste.placed++;
       if (isRailBlock(rails, reinterpret_cast<const void *>(op.block))) S.pasteRails.push_back(op);
+    } else if (op.extra) {
+      S.paste.same++; // the block there takes no water (or water cannot be set): not tried again
     } else {
       S.pasteRetry.push_back(op); // chunk not loaded yet
     }
@@ -640,9 +650,14 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
       continue;
     }
     const auto *now = getBlock(src, op.place);
-    if (now == reinterpret_cast<const void *>(op.place.block) ||
-        !replaceable->count(reinterpret_cast<std::uintptr_t>(now)))
+    if (now == reinterpret_cast<const void *>(op.place.block)) continue;
+    if (op.place.extra) { // water into a block: the block must be there
+      PlaceOp main = op.place;
+      main.extra = false;
+      if (replaceable->count(reinterpret_cast<std::uintptr_t>(getBlock(src, main)))) continue;
+    } else if (!replaceable->count(reinterpret_cast<std::uintptr_t>(now))) {
       continue;
+    }
     const int slot = free ? -1 : findItem(inv, op.item, op.count, selected);
     if (!free && slot < 0) {
       if (missing.empty()) missing = op.item;
@@ -843,6 +858,8 @@ bool install(std::string &status) {
   const auto setFn = slotOf(c.sourceVt, kSlotSetBlock), removeFn = slotOf(c.sourceVt, kSlotRemoveBlock);
   c.place = mod->isCode(setFn) && mod->isCode(removeFn) && hasWord(*mod, setFn, 12, kMovX6X5) &&
             hasWord(*mod, removeFn, 32, kMovW3_3) && hasWord(*mod, removeFn, 32, kLdrX6SetBlock);
+  c.extra = c.place && mod->isCode(slotOf(c.sourceVt, kSlotSetExtraBlock)) &&
+            mod->isCode(slotOf(c.sourceVt, kSlotGetExtraBlock));
   for (auto [slotIndex, out] : {std::pair{kSlotMinHeight, &c.minHeightOff}, std::pair{kSlotMaxHeight, &c.maxHeightOff}}) {
     const auto fn = slotOf(c.sourceVt, slotIndex);
     if (!mod->isCode(fn) || word(fn + 4) != kRet) continue;

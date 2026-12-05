@@ -14,6 +14,7 @@ namespace lamium::game {
 namespace {
 
 constexpr std::size_t kGetBlockSlot = 2; // after the two destructors: getBlock(BlockPos const&) const
+constexpr std::size_t kGetExtraBlockSlot = 5; // getExtraBlock(BlockPos const&) const: the second layer
 constexpr std::size_t kPerFrame = 1200;
 
 struct BlockPos {
@@ -22,9 +23,9 @@ struct BlockPos {
 using GetBlockFn = const void *(*)(const void *self, const BlockPos *pos);
 
 std::mutex gMutex; // queries, snapshot, status
-std::vector<schematic::Vec3i> gQueries;
+std::vector<schematic::Vec3i> gQueries, gExtraQueries;
 std::uint64_t gQueryGen = 0;
-std::shared_ptr<const BlockSnapshot> gSnapshot;
+std::shared_ptr<const BlockSnapshot> gSnapshot, gExtraSnapshot;
 std::string gStatus = "方块读取：等待进入世界";
 std::string gReport;
 
@@ -33,10 +34,10 @@ std::uintptr_t gSource = 0;        // the IConstBlockSource
 std::size_t gSourceOffset = 0;     // its field in the renderer
 const void *gLastRenderer = nullptr;
 std::unordered_map<std::uintptr_t, std::unique_ptr<BlockInfo>> gInfos; // by Block address
-std::vector<schematic::Vec3i> gWork;
+std::vector<schematic::Vec3i> gWork, gExtraWork;
 std::uint64_t gWorkGen = ~0ull;
-std::size_t gCursor = 0;
-std::shared_ptr<BlockSnapshot> gPending;
+std::size_t gCursor = 0; // over gWork, then gExtraWork
+std::shared_ptr<BlockSnapshot> gPending, gPendingExtra;
 std::uint64_t gFramesSinceSearch = 0;
 std::string gFeetName;
 
@@ -75,19 +76,25 @@ bool findSource(const std::uint8_t *renderer, std::size_t len, const ReadableMap
   return false;
 }
 
-const void *getBlock(int x, int y, int z) {
+const void *getBlock(int x, int y, int z, bool extra = false) {
   const BlockPos pos{x, y, z};
   const auto vptr = *reinterpret_cast<const std::uintptr_t *>(gSource);
-  const auto fn = *reinterpret_cast<const GetBlockFn *>(vptr + kGetBlockSlot * 8);
+  const auto fn = *reinterpret_cast<const GetBlockFn *>(vptr + (extra ? kGetExtraBlockSlot : kGetBlockSlot) * 8);
   return fn(reinterpret_cast<const void *>(gSource), &pos);
 }
 
 } // namespace
 
-void setBlockQueries(std::vector<schematic::Vec3i> positions) {
+void setBlockQueries(std::vector<schematic::Vec3i> positions, std::vector<schematic::Vec3i> extra) {
   std::lock_guard lock(gMutex);
   gQueries = std::move(positions);
+  gExtraQueries = std::move(extra);
   gQueryGen++;
+}
+
+std::shared_ptr<const BlockSnapshot> extraSnapshot() {
+  std::lock_guard lock(gMutex);
+  return gExtraSnapshot;
 }
 
 std::shared_ptr<const BlockSnapshot> blockSnapshot() {
@@ -112,9 +119,11 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
     gSource = 0;
     gFramesSinceSearch = 1000;
     gPending.reset();
+    gPendingExtra.reset();
     gCursor = 0;
     std::lock_guard lock(gMutex);
     gSnapshot.reset();
+    gExtraSnapshot.reset();
   }
   if (!gSource) {
     if (++gFramesSinceSearch < 60) return;
@@ -145,26 +154,33 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
     std::lock_guard lock(gMutex);
     if (gWorkGen != gQueryGen) {
       gWork = gQueries;
+      gExtraWork = gExtraQueries;
       gWorkGen = gQueryGen;
       gCursor = 0;
       gPending.reset();
+      gPendingExtra.reset();
     }
   }
   if (!gPending) gPending = std::make_shared<BlockSnapshot>();
+  if (!gPendingExtra) gPendingExtra = std::make_shared<BlockSnapshot>();
   std::size_t done = 0, failed = 0;
-  for (; gCursor < gWork.size() && done < kPerFrame; gCursor++, done++) {
-    const auto &q = gWork[gCursor];
-    const auto *info = infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(q.x, q.y, q.z)));
+  const std::size_t total = gWork.size() + gExtraWork.size();
+  for (; gCursor < total && done < kPerFrame; gCursor++, done++) {
+    const bool extra = gCursor >= gWork.size();
+    const auto &q = extra ? gExtraWork[gCursor - gWork.size()] : gWork[gCursor];
+    const auto *info = infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(q.x, q.y, q.z, extra)));
     if (!info) {
       failed++;
       continue;
     }
-    (*gPending)[packPos(q.x, q.y, q.z)] = info;
+    (*(extra ? gPendingExtra : gPending))[packPos(q.x, q.y, q.z)] = info;
   }
   std::lock_guard lock(gMutex);
-  if (gCursor >= gWork.size()) { // pass complete: publish and start over
+  if (gCursor >= total) { // pass complete: publish and start over
     gSnapshot = std::move(gPending);
+    gExtraSnapshot = std::move(gPendingExtra);
     gPending.reset();
+    gPendingExtra.reset();
     gCursor = 0;
   }
   char buf[256];

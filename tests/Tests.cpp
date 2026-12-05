@@ -404,6 +404,20 @@ static void testMaterials() {
   CHECK(schematic::stacksText(5) == "5");
   CHECK(schematic::stacksText(64) == "1 组");
   CHECK(schematic::stacksText(1234) == "19 组 + 18");
+
+  // Waterlogged: the second layer holds water under a slab and a door; a bucket each, not under air.
+  s.palette.push_back(spec("minecraft:water", {{"liquid_depth", 0}}));
+  s.palette.push_back(spec("minecraft:flowing_water", {{"liquid_depth", 2}}));
+  s.waterLayer = {5, 6, 5, -1};
+  CHECK(schematic::waterIn(s, 0, 0, 0) == 5 && schematic::waterIn(s, 1, 0, 0) == 5);
+  CHECK(schematic::waterIn(s, 0, 1, 0) == -1 && schematic::waterIn(s, 1, 1, 0) == -1);
+  auto wet = schematic::countMaterials(s, 0, 1);
+  std::int64_t buckets = 0;
+  for (auto &l : wet)
+    if (l.name == "minecraft:water_bucket") buckets = l.count;
+  CHECK(buckets == 2);
+  s.blocks[0] = 0; // air does not hold water
+  CHECK(schematic::waterIn(s, 0, 0, 0) == -1);
 }
 
 static void testVerify() {
@@ -437,6 +451,14 @@ static void testVerify() {
   CHECK(schematic::compareBlock(water, "minecraft:flowing_water", {{"liquid_depth", 2}}) == CellStatus::Missing);
   CHECK(schematic::compareBlock(water, "minecraft:lava", {{"liquid_depth", 0}}) == CellStatus::Missing);
   CHECK(schematic::compareBlock(water, "minecraft:stone", {}) == CellStatus::WrongBlock);
+  // Bubble columns: placed as they are; water already there is not the column yet.
+  schematic::BlockSpec column{"minecraft:bubble_column", {{"drag_down", 1}}};
+  CHECK(schematic::compareBlock(column, "minecraft:bubble_column", {{"drag_down", 0}}) == CellStatus::Correct);
+  CHECK(schematic::compareBlock(column, "minecraft:water", {{"liquid_depth", 0}}) == CellStatus::Missing);
+  CHECK(schematic::compareBlock(column, "minecraft:air", {}) == CellStatus::Missing);
+  CHECK(schematic::compareBlock(column, "minecraft:stone", {}) == CellStatus::WrongBlock);
+  CHECK(schematic::compareBlock(water, "minecraft:bubble_column", {{"drag_down", 0}}) == CellStatus::Correct);
+  CHECK(schematic::heldItemFor(column).first == "minecraft:water_bucket");
   // Flowing liquid in the structure: whatever flows there, nothing to place.
   CHECK(schematic::compareBlock({"minecraft:flowing_water", {{"liquid_depth", 3}}}, "minecraft:air", {}) ==
         CellStatus::Correct);

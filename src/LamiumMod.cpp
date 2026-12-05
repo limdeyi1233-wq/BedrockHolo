@@ -46,7 +46,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.10.3";
+constexpr const char *kVersion = "0.10.4";
 constexpr const char *kModuleId = "lamium.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -203,6 +203,8 @@ private:
     bool exposed;         // outer cell of the structure
     schematic::CellStatus status;
     bool worldSolid;      // the world has a real block here (not air, liquid or grass)
+    std::int32_t water = -1; // palette index of the water in the block (waterlogged), else -1
+    bool needWater = false;  // the block is right but its water is not there yet
   };
   std::string mQueryKey, mExpectedKey;
   std::vector<schematic::BlockSpec> mExpected; // palette with the placement's states
@@ -217,6 +219,7 @@ private:
   std::atomic_bool mGlCrashed{false};                // 3D drawing was switched off after a crash
   std::array<int, 6> mCounts{};                // by CellStatus
   std::unordered_map<std::string, std::int64_t> mMissingNear; // item name -> missing or wrong nearby
+  std::unordered_set<std::uint64_t> mNeedWater;               // packPos of the blocks still without their water
   std::unordered_map<std::string, std::string> mIcons;        // block name -> image id ("" = none)
   std::chrono::steady_clock::time_point mIconMissesAt{};      // when the "" entries were made
   int mIconBudget = 0;                                        // new textures loaded per frame
@@ -1394,6 +1397,7 @@ private:
     mChecks.clear();
     mCounts.fill(0);
     mMissingNear.clear();
+    mNeedWater.clear();
     if (!lf.structure || !cam.valid) return;
     const auto &st = *lf.structure;
     const auto &p = s.placement;
@@ -1411,7 +1415,7 @@ private:
                             ":" + std::to_string(p.layer) + "|" + std::to_string(div(cx)) + "," +
                             std::to_string(div(cy)) + "," + std::to_string(div(cz));
     const int RQ = R + q; // read a margin so moving inside the step stays covered
-    std::vector<schematic::Vec3i> queries;
+    std::vector<schematic::Vec3i> queries, waterQueries;
     for (int y = std::max(o.y, cy - RQ); y <= std::min(o.y + fp.y - 1, cy + RQ); y++) {
       if (!schematic::layerShown(p, y - o.y)) continue;
       for (int z = std::max(o.z, cz - RQ); z <= std::min(o.z + fp.z - 1, cz + RQ); z++)
@@ -1422,18 +1426,24 @@ private:
           if (idx < 0 || std::size_t(idx) >= st.palette.size() || st.palette[std::size_t(idx)].isVoid()) continue;
           const int dx = x - cx, dy = y - cy, dz = z - cz;
           const bool inRange = dx * dx + dy * dy + dz * dz <= R * R;
-          if (key != mQueryKey && dx * dx + dy * dy + dz * dz <= RQ * RQ) queries.push_back({x, y, z});
+          const auto water = schematic::waterIn(st, local->x, local->y, local->z);
+          if (key != mQueryKey && dx * dx + dy * dy + dz * dz <= RQ * RQ) {
+            queries.push_back({x, y, z});
+            if (water >= 0) waterQueries.push_back({x, y, z});
+          }
           if (!inRange) continue;
           const bool exposed = lf.exposed.empty() || lf.exposed[st.index(local->x, local->y, local->z)];
-          mChecks.push_back({x, y, z, idx, exposed, schematic::CellStatus::Unknown, false});
+          mChecks.push_back({x, y, z, idx, exposed, schematic::CellStatus::Unknown, false, water, false});
         }
     }
     if (key != mQueryKey) {
       mQueryKey = key;
       if (queries.size() > 60000) queries.resize(60000);
-      game::setBlockQueries(std::move(queries));
+      if (waterQueries.size() > 20000) waterQueries.resize(20000);
+      game::setBlockQueries(std::move(queries), std::move(waterQueries));
     }
     const auto snap = game::blockSnapshot();
+    const auto waterSnap = game::extraSnapshot();
     for (auto &c : mChecks) {
       const auto &want = mExpected[std::size_t(c.palette)];
       if (snap) {
@@ -1443,6 +1453,17 @@ private:
         }
       }
       if (c.status == schematic::CellStatus::Extra && !s.showExtra) c.status = schematic::CellStatus::Correct;
+      if (c.water >= 0 && c.status == schematic::CellStatus::Correct && waterSnap)
+        if (auto it = waterSnap->find(game::packPos(c.x, c.y, c.z)); it != waterSnap->end()) {
+          const auto &w = mExpected[std::size_t(c.water)];
+          if (schematic::compareBlock(w, it->second->name, it->second->states) != schematic::CellStatus::Correct) {
+            c.needWater = true;
+            mNeedWater.insert(game::packPos(c.x, c.y, c.z));
+            mCounts[std::size_t(schematic::CellStatus::Missing)]++;
+            if (auto [item, n] = schematic::itemFor(w); n) mMissingNear[item] += n;
+            continue;
+          }
+        }
       if (want.isAir()) { // air cells only count when something is in the way
         if (c.status == schematic::CellStatus::Extra) mCounts[std::size_t(c.status)]++;
         continue;
@@ -1518,7 +1539,7 @@ private:
     const auto &st = *lf.structure;
     const auto &p = s.placement;
     const auto fp = schematic::footprint(st.size, p.transform.rot);
-    std::vector<game::server::PlaceOp> ops;
+    std::vector<game::server::PlaceOp> ops, waterOps;
     std::size_t unknown = 0;
     for (int y = 0; y < fp.y; y++) {
       if (!schematic::layerShown(p, y)) continue;
@@ -1536,10 +1557,13 @@ private:
             continue;
           }
           ops.push_back({p.origin.x + x, p.origin.y + y, p.origin.z + z, h});
+          if (const auto w = schematic::waterIn(st, local->x, local->y, local->z); w >= 0 && mHandles[std::size_t(w)])
+            waterOps.push_back({p.origin.x + x, p.origin.y + y, p.origin.z + z, mHandles[std::size_t(w)], true});
           if (ops.size() >= 8'000'000) break;
         }
     }
     const auto n = ops.size();
+    ops.insert(ops.end(), waterOps.begin(), waterOps.end()); // the water once the blocks that hold it are in
     game::server::startPaste(std::move(ops));
     mPasteShown = true;
     notice("开始粘贴 " + std::to_string(n) + " 个方块" +
@@ -1582,6 +1606,10 @@ private:
         const game::BlockInfo *info = nullptr;
         if (snap)
           if (auto it = snap->find(game::packPos(c.x, c.y, c.z)); it != snap->end()) info = it->second;
+        if (mNeedWater.count(game::packPos(c.x, c.y, c.z))) { // a block that should hold water
+          wanted = "minecraft:water_bucket";
+          break;
+        }
         if (info && !schematic::isReplaceable(info->name)) break; // the crosshair stops on a block
         const auto &want = mExpected[std::size_t(idx)];
         if (want.isAir() || want.isVoid()) continue;
@@ -1613,6 +1641,16 @@ private:
             const auto need = want.states.find("rail_direction");
             fix = need != want.states.end() && (have == it->second->states.end() || have->second != need->second);
           }
+        if (c.needWater && mHandles[std::size_t(c.water)]) { // pour the water into the block
+          const double dx = c.x + 0.5 - ex, dy = c.y + 0.5 - ey, dz = c.z + 0.5 - ez;
+          const double d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 > r2) continue;
+          game::server::PrintOp op;
+          op.place = {c.x, c.y, c.z, mHandles[std::size_t(c.water)], true};
+          op.item = schematic::heldItemFor(mExpected[std::size_t(c.water)]).first;
+          cands.push_back({std::move(op), c.y, d2, true});
+          continue;
+        }
         if (!fix && c.status != schematic::CellStatus::Missing && c.status != schematic::CellStatus::Unknown) continue;
         if (want.isAir() || want.isVoid() || !mHandles[std::size_t(c.palette)]) continue;
         const double dx = c.x + 0.5 - ex, dy = c.y + 0.5 - ey, dz = c.z + 0.5 - ez;
