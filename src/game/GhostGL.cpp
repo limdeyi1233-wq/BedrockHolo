@@ -459,6 +459,15 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
   if (!mesh || mesh->indices.empty() || !mesh->atlas || mesh->atlas->rgba.empty()) return;
   const auto cam = latestCamera();
   if (!cam.valid) return;
+  // Menus: the world is not drawn and its camera stops changing (the last one stays valid).
+  static std::uint64_t lastCamFrame = 0;
+  static Clock::time_point lastCamChange{};
+  const auto now = Clock::now();
+  if (cam.frame != lastCamFrame) {
+    lastCamFrame = cam.frame;
+    lastCamChange = now;
+  }
+  if (now - lastCamChange > std::chrono::milliseconds(300)) return;
   const EGLContext ctx = eglGetCurrentContext();
   if (ctx == EGL_NO_CONTEXT) return;
   EGLint w = 0, h = 0;
