@@ -23,6 +23,7 @@ struct Settings {
   bool debugText = true;
   bool showPanel = true;    // status panel, top-left
   bool materials = true;    // bill of materials under the status panel
+  bool showTarget = true;   // panel about the cell under the crosshair
   bool showExtra = false;   // mark blocks where the structure wants air (often just terrain)
 };
 

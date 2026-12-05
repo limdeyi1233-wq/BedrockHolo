@@ -5,6 +5,7 @@
 
 #include <array>
 #include <optional>
+#include <vector>
 
 namespace lamium::render {
 
@@ -52,5 +53,17 @@ private:
 
 /** The 12 edges of an axis-aligned box. */
 std::array<std::array<Vec3, 2>, 12> boxEdges(const Vec3 &min, const Vec3 &max);
+
+} // namespace lamium::render
+
+namespace lamium::render {
+
+struct Cell {
+  int x, y, z;
+  bool operator==(const Cell &) const = default;
+};
+
+/** Block cells a ray passes through, in order, starting with the one holding the origin (at most maxCells). */
+std::vector<Cell> rayCells(const Vec3 &origin, const Vec3 &direction, double maxDistance, std::size_t maxCells = 512);
 
 } // namespace lamium::render

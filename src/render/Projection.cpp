@@ -109,3 +109,41 @@ std::array<std::array<Vec3, 2>, 12> boxEdges(const Vec3 &a, const Vec3 &b) {
 }
 
 } // namespace lamium::render
+
+namespace lamium::render {
+
+std::vector<Cell> rayCells(const Vec3 &o, const Vec3 &d, double maxDistance, std::size_t maxCells) {
+  std::vector<Cell> out;
+  const double len = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+  if (!(len > 1e-9)) return out;
+  const double dir[3] = {d.x / len, d.y / len, d.z / len};
+  const double org[3] = {o.x, o.y, o.z};
+  int cell[3], step[3];
+  double tMax[3], tDelta[3];
+  for (int i = 0; i < 3; i++) {
+    cell[i] = int(std::floor(org[i]));
+    if (dir[i] > 0) {
+      step[i] = 1;
+      tMax[i] = (cell[i] + 1 - org[i]) / dir[i];
+      tDelta[i] = 1 / dir[i];
+    } else if (dir[i] < 0) {
+      step[i] = -1;
+      tMax[i] = (org[i] - cell[i]) / -dir[i];
+      tDelta[i] = -1 / dir[i];
+    } else {
+      step[i] = 0;
+      tMax[i] = tDelta[i] = INFINITY;
+    }
+  }
+  double t = 0;
+  while (t <= maxDistance && out.size() < maxCells) {
+    out.push_back({cell[0], cell[1], cell[2]});
+    const int axis = tMax[0] < tMax[1] ? (tMax[0] < tMax[2] ? 0 : 2) : (tMax[1] < tMax[2] ? 1 : 2);
+    t = tMax[axis];
+    cell[axis] += step[axis];
+    tMax[axis] += tDelta[axis];
+  }
+  return out;
+}
+
+} // namespace lamium::render

@@ -24,6 +24,7 @@
 #include "Settings.h"
 #include "game/BlockReader.h"
 #include "game/CameraProbe.h"
+#include "game/Textures.h"
 #include "render/Projection.h"
 #include "schematic/McStructure.h"
 #include "schematic/Materials.h"
@@ -37,7 +38,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.4.2";
+constexpr const char *kVersion = "0.5.0";
 constexpr const char *kModuleId = "lamium.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -171,6 +172,8 @@ private:
   std::vector<Check> mChecks;                  // cells near the camera
   std::array<int, 6> mCounts{};                // by CellStatus
   std::unordered_map<std::string, std::int64_t> mMissingNear; // item name -> missing or wrong nearby
+  std::unordered_map<std::string, std::string> mIcons;        // block name -> image id ("" = none)
+  int mIconBudget = 0;                                        // new textures loaded per frame
   bool mAutoDumpedMissing = false, mAutoDumpedFound = false; // worker thread only
   std::string mLastDump;                                      // guarded by mMutex
   std::string mNotice; // short message shown on screen, guarded by mMutex
@@ -222,6 +225,7 @@ private:
         })
         .config("preview", "显示右上角结构预览", ConfigType::Toggle, b(s.preview))
         .config("materials", "显示材料清单（跟着分层设置）", ConfigType::Toggle, b(s.materials))
+        .config("showTarget", "显示准星指向的方块和材质", ConfigType::Toggle, b(s.showTarget))
         .config("showExtra", "标出多余的方块（结构里是空气的位置）", ConfigType::Toggle, b(s.showExtra))
         .config("showPanel", "显示左上角信息面板", ConfigType::Toggle, b(s.showPanel))
         .config("file", "结构文件", ConfigType::Radio, std::to_string(fileIndex), fileOptions)
@@ -278,6 +282,8 @@ private:
       if (auto v = parseInt(value)) p.origin.z = *v;
     } else if (key == "rot") {
       if (auto v = parseInt(value)) p.transform.rot = *v & 3;
+    } else if (key == "showTarget") {
+      mSettings.showTarget = parseBool(value);
     } else if (key == "showExtra") {
       mSettings.showExtra = parseBool(value);
     } else if (key == "showPanel") {
@@ -590,6 +596,8 @@ private:
         if (s.debugText) {
           y += 22;
           text(out, x, y, game::blockReaderStatus(), kGrey, 16);
+          y += 20;
+          text(out, x, y, game::texturesStatus(), kGrey, 16);
         }
       }
     }
@@ -636,7 +644,9 @@ private:
         bottom = 100;
       }
     }
+    mIconBudget = 6;
     if (s.materials && lf.structure) drawMaterials(out, s, lf, bottom + 10, W, H);
+    if (s.showTarget && cam.valid && lf.structure) drawTarget(out, s, lf, cam, W);
 
     if (cam.valid) drawWorld(out, s, lf, cam, W, H);
     if (s.preview && lf.structure) drawPreview(out, s, lf, t, W, H);
@@ -861,6 +871,147 @@ private:
     }
   }
 
+  /** Overlay image for a block's texture; loads a few new ones per frame so the first frames stay smooth. */
+  std::string iconFor(const std::string &blockName) {
+    if (auto it = mIcons.find(blockName); it != mIcons.end()) return it->second;
+    if (mIconBudget <= 0) return {};
+    mIconBudget--;
+    return mIcons[blockName] = game::blockIcon(blockName);
+  }
+
+  static void image(std::vector<DrawCommand> &out, float x, float y, float size, const std::string &id) {
+    DrawCommand c;
+    c.type = DrawCommandType::Image;
+    c.x = x;
+    c.y = y;
+    c.w = size;
+    c.h = size;
+    c.color = kWhite;
+    c.imageId = id;
+    out.push_back(std::move(c));
+  }
+
+  static std::string stateText(const schematic::StateValue &v) {
+    if (auto i = std::get_if<std::int32_t>(&v)) return std::to_string(*i);
+    return std::get<std::string>(v);
+  }
+
+  /** At most maxBytes, cut on a UTF-8 character boundary. */
+  static std::string clip(std::string s, std::size_t maxBytes) {
+    if (s.size() <= maxBytes) return s;
+    std::size_t n = maxBytes - 3;
+    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) n--;
+    return s.substr(0, n) + "…";
+  }
+
+  static std::string shortName(std::string n) {
+    if (n.rfind("minecraft:", 0) == 0) n.erase(0, 10);
+    return n;
+  }
+
+  /** The structure cell under the crosshair: what goes there, its texture, and what the world has. */
+  void drawTarget(std::vector<DrawCommand> &out, const Settings &s, const LoadedFile &lf,
+                  const game::CameraState &cam, float W) {
+    const auto &st = *lf.structure;
+    const auto &p = s.placement;
+    const auto fp = schematic::footprint(st.size, p.transform.rot);
+    const auto &o = p.origin;
+    const auto snap = game::blockSnapshot();
+    const double flip = s.flipForward ? -1.0 : 1.0;
+    const auto cells = render::rayCells({cam.position[0], cam.position[1], cam.position[2]},
+                                        {cam.forward[0] * flip, cam.forward[1] * flip, cam.forward[2] * flip}, 48.0);
+    const schematic::BlockSpec *want = nullptr;
+    const game::BlockInfo *have = nullptr;
+    render::Cell at{};
+    int layer = 0;
+    for (std::size_t i = 1; i < cells.size(); i++) { // skip the cell the eye is in
+      const auto &c = cells[i];
+      if (c.x < o.x || c.y < o.y || c.z < o.z || c.x >= o.x + fp.x || c.y >= o.y + fp.y || c.z >= o.z + fp.z) continue;
+      if (!schematic::layerShown(p, c.y - o.y)) continue;
+      auto local = schematic::toLocal(c.x - o.x, c.y - o.y, c.z - o.z, st.size, p.transform);
+      if (!local) continue;
+      const auto idx = st.at(local->x, local->y, local->z);
+      const game::BlockInfo *info = nullptr;
+      if (snap)
+        if (auto it = snap->find(game::packPos(c.x, c.y, c.z)); it != snap->end()) info = it->second;
+      const bool expects = idx >= 0 && std::size_t(idx) < mExpected.size() && !mExpected[std::size_t(idx)].isAir() &&
+                           !mExpected[std::size_t(idx)].isVoid();
+      const bool worldSolid = info && !schematic::isReplaceable(info->name);
+      if (!expects && !worldSolid) continue;
+      want = idx >= 0 && std::size_t(idx) < mExpected.size() ? &mExpected[std::size_t(idx)] : nullptr;
+      have = info;
+      at = c;
+      layer = c.y - o.y;
+      break;
+    }
+    if (!want && !have) return;
+
+    const float panelW = std::min(W * 0.46f, 640.0f), x0 = (W - panelW) / 2, y0 = 74;
+    DrawCommand bg;
+    bg.type = DrawCommandType::RectFilled;
+    bg.x = x0;
+    bg.y = y0;
+    bg.w = panelW;
+    bg.h = 112;
+    bg.color = kPanelBg;
+    bg.x3 = 10;
+    out.push_back(bg);
+
+    const bool wantBlock = want && !want->isAir() && !want->isVoid();
+    if (wantBlock)
+      if (auto id = iconFor(want->name); !id.empty()) image(out, x0 + 12, y0 + 12, 64, id);
+    const float tx = x0 + 88;
+    text(out, tx, y0 + 30, wantBlock ? "应放：" + shortName(want->name) : "这里应是空气", kWhite, 22);
+    std::string states;
+    if (wantBlock)
+      for (const auto &[k, v] : want->states) {
+        if (schematic::isVolatileState(k)) continue;
+        if (!states.empty()) states += "  ";
+        states += k + "=" + stateText(v);
+      }
+    states = clip(states, 90);
+    text(out, tx, y0 + 52, states.empty() ? "（没有方向/状态）" : states, kGrey, 15);
+
+    using schematic::CellStatus;
+    std::string line;
+    std::uint32_t color = kGrey;
+    if (!have) {
+      line = "世界：还没读到";
+    } else {
+      const auto st2 = want ? schematic::compareBlock(*want, have->name, have->states) : CellStatus::Extra;
+      switch (st2) {
+      case CellStatus::Correct: line = "✓ 已放对", color = kGreen; break;
+      case CellStatus::Missing: line = "还没放", color = kCyan; break;
+      case CellStatus::WrongBlock: line = "✗ 放错了：现在是 " + shortName(have->name), color = kWrong; break;
+      case CellStatus::Extra: line = "多余：现在是 " + shortName(have->name) + "，应是空的", color = kExtra; break;
+      case CellStatus::WrongState: {
+        line = "方向/状态不对：";
+        for (const auto &[k, v] : want->states) {
+          if (schematic::isVolatileState(k)) continue;
+          auto it = have->states.find(k);
+          if (it == have->states.end() || it->second != v)
+            line += k + " 应为 " + stateText(v) + "，现在 " + (it == have->states.end() ? "无" : stateText(it->second)) + "  ";
+        }
+        color = kState;
+        break;
+      }
+      default: break;
+      }
+      // The world block's texture on the right when it is something else.
+      if (st2 == CellStatus::WrongBlock || st2 == CellStatus::Extra)
+        if (auto id = iconFor(have->name); !id.empty()) {
+          image(out, x0 + panelW - 56, y0 + 12, 44, id);
+          text(out, x0 + panelW - 52, y0 + 74, "现在", kGrey, 14);
+        }
+    }
+    line = clip(line, 110);
+    text(out, tx, y0 + 78, line, color, 18);
+    text(out, tx, y0 + 100,
+         "坐标 " + std::to_string(at.x) + ", " + std::to_string(at.y) + ", " + std::to_string(at.z) + "   第 " +
+             std::to_string(layer) + " 层",
+         kGrey, 14);
+  }
+
   /** Layers the layer settings show, as structure-local y. */
   static std::pair<int, int> shownLayers(const Settings &s, const schematic::McStructure &st) {
     const auto &p = s.placement;
@@ -911,8 +1062,9 @@ private:
       std::string line = name + "  " + schematic::stacksText(mMaterials[i].count);
       if (auto it = mMissingNear.find(mMaterials[i].name); it != mMissingNear.end())
         line += "  附近缺 " + std::to_string(it->second);
-      text(out, 24 + colW * float(col), top + 36 + lineH * float(row + 1) - 4, line,
-           mMissingNear.count(mMaterials[i].name) ? kYellow : kWhite, 17);
+      const float lx = 24 + colW * float(col), ly = top + 36 + lineH * float(row + 1) - 4;
+      if (auto id = iconFor(mMaterials[i].name); !id.empty()) image(out, lx, ly - 15, 18, id);
+      text(out, lx + 22, ly, line, mMissingNear.count(mMaterials[i].name) ? kYellow : kWhite, 17);
     }
     if (mMaterials.size() > shown)
       text(out, 24, top + 36 + lineH * float(usedRows + 1) - 4,

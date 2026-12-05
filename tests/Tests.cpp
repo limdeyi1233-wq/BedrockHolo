@@ -1,11 +1,14 @@
 // Host-side tests for the game-independent core. Run: cmake -S . -B build-host && cmake --build build-host && ctest --test-dir build-host
 #include <cmath>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
 
 #include "game/CameraScan.h"
+#include "assets/Image.h"
+#include "assets/Zip.h"
 #include "game/BlockReader.h"
 #include "game/Memory.h"
 #include "render/Projection.h"
@@ -427,6 +430,45 @@ static void testMemory() {
   CHECK(game::packPos(1, 2, 3) != game::packPos(3, 2, 1) && game::packPos(-5, -64, 7) != game::packPos(-5, -63, 7));
 }
 
+static void testRay() {
+  // Straight along +x from the middle of cell (0,0,0).
+  auto a = render::rayCells({0.5, 0.5, 0.5}, {1, 0, 0}, 3.0);
+  CHECK(a.size() == 4 && a[0] == (render::Cell{0, 0, 0}) && a[3] == (render::Cell{3, 0, 0}));
+  // Diagonal down: every step changes one axis, cells stay connected.
+  auto b = render::rayCells({0.2, 10.7, -0.3}, {0.6, -0.5, 0.4}, 6.0);
+  CHECK(b.size() > 5 && b[0] == (render::Cell{0, 10, -1}));
+  for (std::size_t i = 1; i < b.size(); i++) {
+    const int d = std::abs(b[i].x - b[i - 1].x) + std::abs(b[i].y - b[i - 1].y) + std::abs(b[i].z - b[i - 1].z);
+    CHECK(d == 1);
+  }
+  CHECK(render::rayCells({0, 0, 0}, {0, 0, 0}, 5).empty());
+}
+
+static void testZip(const char *dir) {
+  auto zip = assets::ZipFile::open(std::string(dir) + "/sample.zip");
+  CHECK(zip.has_value());
+  if (!zip) return;
+  auto hello = zip->read("hello.txt");
+  CHECK(hello && std::string(hello->begin(), hello->end()) == "hello zip");
+  auto json = zip->read("assets/resource_packs/vanilla/blocks.json");
+  CHECK(json && json->size() > 20 && (*json)[0] == '{');
+  CHECK(!zip->read("missing.png"));
+  CHECK(zip->list("assets/resource_packs/").size() == 2);
+  auto pngData = zip->read("assets/resource_packs/vanilla/textures/blocks/stone.png");
+  CHECK(pngData.has_value());
+  if (!pngData) return;
+  auto img = assets::decodeImage(*pngData);
+  CHECK(img && img->width == 16 && img->height == 32);
+  if (!img) return;
+  auto icon = assets::iconFrom(*img, 64);
+  CHECK(icon.width == 64 && icon.rgba.size() == 64u * 64u * 4u);
+  // Pixel (0,0) is red, (4,0) -> source (1,0) is green, nothing from the blue bottom frame.
+  CHECK(icon.rgba[0] == 255 && icon.rgba[1] == 0 && icon.rgba[2] == 0);
+  CHECK(icon.rgba[4 * 4 + 1] == 255 && icon.rgba[4 * 4 + 0] == 0);
+  CHECK(icon.rgba[(63u * 64u + 63u) * 4u + 2] == 0);
+  CHECK(!assets::decodeImage(*hello));
+}
+
 static void testSampleFile(const char *dir) {
   auto s = schematic::loadMcStructure(std::string(dir) + "/test_house.mcstructure");
   CHECK(s.size.x == 7 && s.size.y == 5 && s.size.z == 7);
@@ -442,11 +484,15 @@ static void testSampleFile(const char *dir) {
 }
 
 int main(int argc, char **argv) {
-  if (argc > 1) testSampleFile(argv[1]);
+  if (argc > 1) {
+    testSampleFile(argv[1]);
+    testZip(argv[1]);
+  }
   testCameraScan();
   testMaterials();
   testVerify();
   testMemory();
+  testRay();
   testParse();
   testTransforms();
   testStates();

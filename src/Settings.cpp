@@ -43,6 +43,7 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.showPanel = j.value("showPanel", s.showPanel);
   s.materials = j.value("materials", s.materials);
   s.showExtra = j.value("showExtra", s.showExtra);
+  s.showTarget = j.value("showTarget", s.showTarget);
   return s;
 }
 
@@ -74,6 +75,7 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"showPanel", s.showPanel},
       {"materials", s.materials},
       {"showExtra", s.showExtra},
+      {"showTarget", s.showTarget},
   };
   std::error_code ec;
   std::filesystem::create_directories(file.parent_path(), ec);
