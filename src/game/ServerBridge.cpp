@@ -594,7 +594,7 @@ void runPaste(void *src, const std::shared_ptr<const std::vector<PlaceOp>> &ops,
       S.paste.same++;
       continue;
     }
-    if (setBlock(src, op, kFlagsPaste)) {
+    if (setBlock(src, op, op.update ? kFlagsPrint : kFlagsPaste)) {
       S.paste.placed++;
       if (isRailBlock(rails, reinterpret_cast<const void *>(op.block))) S.pasteRails.push_back(op);
     } else if (op.extra) {
@@ -673,18 +673,12 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
       if (missing.empty()) missing = op.item;
       continue;
     }
-    if (!setBlock(src, op.place, kFlagsPrint)) {
-      if (op.place.extra || op.water) gWaterRefused++;
-      continue;
-    }
     if (S.placedAt.size() > 4096) std::erase_if(S.placedAt, [](const auto &kv) { return S.ticks - kv.second >= 40; });
-    S.placedAt[cell] = S.ticks;
-    // The water of a bubble column, which the game keeps in its second layer.
-    if (op.water) setBlock(src, {op.place.x, op.place.y, op.place.z, op.water, true}, kFlagsPrint);
-    if (op.place.extra || op.water) {
-      PlaceOp water{op.place.x, op.place.y, op.place.z, op.place.extra ? op.place.block : op.water, true};
-      (getBlock(src, water) == reinterpret_cast<const void *>(water.block) ? gWaterSet : gWaterRefused)++;
-    }
+    const bool placed = setBlock(src, op.place, kFlagsPrint);
+    if (placed || op.place.extra) S.placedAt[cell] = S.ticks; // water the game refuses: try again later
+    if (op.place.extra) // water into a block: read back whether the game kept it
+      (placed && getBlock(src, op.place) == reinterpret_cast<const void *>(op.place.block) ? gWaterSet : gWaterRefused)++;
+    if (!placed) continue;
     if (!free) {
       auto &used = inv[std::size_t(slot)];
       constexpr std::string_view kBucket = "minecraft:bucket", kFull = "_bucket";
@@ -1084,7 +1078,7 @@ std::vector<std::string> statusLines() {
     std::string line = "打印机：已放 " + std::to_string(gPrinted) + (gCreative ? "（创造模式，不消耗材料）" : "");
     if (gPrintPlan) {
       std::size_t liquids = 0;
-      for (const auto &op : *gPrintPlan) liquids += op.place.extra || op.water || endsWith(op.item, "_bucket");
+      for (const auto &op : *gPrintPlan) liquids += op.place.extra || endsWith(op.item, "_bucket");
       line += "  手边要放 " + std::to_string(gPrintPlan->size()) + (liquids ? "（水 " + std::to_string(liquids) + "）" : "");
     }
     if (!gPrintMissing.empty()) line += "  缺材料：" + gPrintMissing;

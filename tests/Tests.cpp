@@ -427,8 +427,8 @@ static void testMaterials() {
     if (l.name == "minecraft:water_bucket") buckets = l.count;
   CHECK(buckets == 2);
   s.palette.push_back(spec("minecraft:bubble_column", {{"drag_down", 0}}));
-  s.blocks[2] = 7; // a bubble column holds its water in the second layer too
-  CHECK(schematic::waterIn(s, 1, 0, 0) == 5);
+  s.blocks[2] = 7; // a bubble column is still water itself: placed as water, no second layer
+  CHECK(schematic::waterIn(s, 1, 0, 0) == -1);
   s.blocks[2] = 5; // water itself does not
   CHECK(schematic::waterIn(s, 1, 0, 0) == -1);
   s.blocks[0] = 0; // air does not hold water
@@ -466,10 +466,11 @@ static void testVerify() {
   CHECK(schematic::compareBlock(water, "minecraft:flowing_water", {{"liquid_depth", 2}}) == CellStatus::Missing);
   CHECK(schematic::compareBlock(water, "minecraft:lava", {{"liquid_depth", 0}}) == CellStatus::Missing);
   CHECK(schematic::compareBlock(water, "minecraft:stone", {}) == CellStatus::WrongBlock);
-  // Bubble columns: placed as they are; water already there is not the column yet.
+  // Bubble columns: still water is enough (the game turns it into the column over soul sand or magma).
   schematic::BlockSpec column{"minecraft:bubble_column", {{"drag_down", 1}}};
   CHECK(schematic::compareBlock(column, "minecraft:bubble_column", {{"drag_down", 0}}) == CellStatus::Correct);
-  CHECK(schematic::compareBlock(column, "minecraft:water", {{"liquid_depth", 0}}) == CellStatus::Missing);
+  CHECK(schematic::compareBlock(column, "minecraft:water", {{"liquid_depth", 0}}) == CellStatus::Correct);
+  CHECK(schematic::compareBlock(column, "minecraft:flowing_water", {{"liquid_depth", 3}}) == CellStatus::Missing);
   CHECK(schematic::compareBlock(column, "minecraft:air", {}) == CellStatus::Missing);
   CHECK(schematic::compareBlock(column, "minecraft:stone", {}) == CellStatus::WrongBlock);
   CHECK(schematic::compareBlock(water, "minecraft:bubble_column", {{"drag_down", 0}}) == CellStatus::Correct);

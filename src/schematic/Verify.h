@@ -25,9 +25,6 @@ bool isRail(std::string_view name);
 /** "water" for water, flowing_water and bubble_column, "lava" for lava and flowing_lava, else empty. */
 std::string_view liquidFamily(std::string_view name);
 
-/** Water and lava themselves (not bubble columns, which hold their water in the second layer like a block). */
-bool isLiquidBlock(std::string_view name);
-
 /** A still liquid block (liquid_depth 0): what a bucket places. */
 bool isLiquidSource(const BlockSpec &b);
 

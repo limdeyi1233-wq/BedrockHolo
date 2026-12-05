@@ -36,11 +36,6 @@ std::string_view liquidFamily(std::string_view name) {
   return {};
 }
 
-bool isLiquidBlock(std::string_view name) {
-  const auto n = shortName(name);
-  return n == "water" || n == "flowing_water" || n == "lava" || n == "flowing_lava";
-}
-
 namespace {
 
 bool sourceDepth(const StateMap &states) {
@@ -58,7 +53,7 @@ std::int32_t waterIn(const McStructure &s, int x, int y, int z) {
   const auto e = s.extraAt(x, y, z), b = s.at(x, y, z);
   if (e < 0 || std::size_t(e) >= s.palette.size() || b < 0 || std::size_t(b) >= s.palette.size()) return -1;
   const auto &main = s.palette[std::size_t(b)];
-  if (main.isAir() || main.isVoid() || isLiquidBlock(main.name)) return -1;
+  if (main.isAir() || main.isVoid() || !liquidFamily(main.name).empty()) return -1;
   const auto &w = s.palette[std::size_t(e)];
   return liquidFamily(w.name) == "water" && isLiquidSource(w) ? e : -1;
 }
@@ -72,11 +67,9 @@ CellStatus compareBlock(const BlockSpec &expected, std::string_view actualName, 
   const bool wantAir = expected.isAir();
   const bool haveNothing = isReplaceable(actualName);
   if (wantAir) return haveNothing ? CellStatus::Correct : CellStatus::Extra;
-  if (shortName(expected.name) == "bubble_column") { // water over soul sand / magma: a bucket, then the game
-    if (shortName(actualName) == "bubble_column") return CellStatus::Correct;
-    return haveNothing ? CellStatus::Missing : CellStatus::WrongBlock;
-  }
-  if (isLiquidSource(expected)) { // still water / lava: placed with a bucket
+  // Still water / lava: placed with a bucket. A bubble column is still water over soul sand or magma: the game
+  // turns the water into the column by itself, so either counts.
+  if (isLiquidSource(expected)) {
     const auto family = liquidFamily(expected.name);
     if (liquidFamily(actualName) == family && sourceDepth(actualStates)) return CellStatus::Correct;
     return haveNothing ? CellStatus::Missing : CellStatus::WrongBlock;

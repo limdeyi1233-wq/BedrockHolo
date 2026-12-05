@@ -20,6 +20,7 @@ struct PlaceOp {
   int x = 0, y = 0, z = 0;
   std::uintptr_t block = 0; // the game's Block, from palette()
   bool extra = false;       // the second layer: the water of a waterlogged block
+  bool update = false;      // paste with neighbour updates (water that the game turns into a bubble column)
 };
 
 struct PrintOp {
@@ -29,7 +30,6 @@ struct PrintOp {
   bool hasCompanion = false;
   PlaceOp companion; // upper half of a door / tall plant, head of a bed: placed with it, no item taken
   bool fix = false;  // a rail turned the wrong way: set it again, no item taken
-  std::uintptr_t water = 0; // a bubble column: this water goes into its second layer with it
 };
 
 /** The game's blocks by name and states; null until a local world was entered and read (worker thread). */

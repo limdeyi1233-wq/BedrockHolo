@@ -49,7 +49,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.11.5";
+constexpr const char *kVersion = "0.11.6";
 constexpr const char *kModuleId = "lamium.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1680,11 +1680,13 @@ private:
             unknown++;
             continue;
           }
+          if (isBubbleColumn(want)) { // still water, with updates, once the soul sand / magma is in: the game makes the column
+            if (mWaterHandle) waterOps.push_back({p.origin.x + x, p.origin.y + y, p.origin.z + z, mWaterHandle, false, true});
+            continue;
+          }
           ops.push_back({p.origin.x + x, p.origin.y + y, p.origin.z + z, h});
           if (const auto w = schematic::waterIn(st, local->x, local->y, local->z); w >= 0 && mHandles[std::size_t(w)])
             waterOps.push_back({p.origin.x + x, p.origin.y + y, p.origin.z + z, mHandles[std::size_t(w)], true});
-          else if (isBubbleColumn(want) && mWaterHandle)
-            waterOps.push_back({p.origin.x + x, p.origin.y + y, p.origin.z + z, mWaterHandle, true});
           if (ops.size() >= 8'000'000) break;
         }
     }
@@ -1791,7 +1793,10 @@ private:
         if (item.empty()) continue; // upper halves come with their lower half
         Cand cand{{{c.x, c.y, c.z, mHandles[std::size_t(c.palette)]}, item, n, false, {}, fix}, c.y, d2,
                   schematic::isLiquidSource(want)};
-        if (isBubbleColumn(want)) cand.op.water = mWaterHandle;
+        if (isBubbleColumn(want)) { // the game refuses the column itself: pour still water, it makes the column
+          if (!mWaterHandle) continue;
+          cand.op.place.block = mWaterHandle;
+        }
         // The other half of doors, tall plants and beds goes in with it.
         auto pair = [&](int x, int y, int z, const char *bit) {
           const int j = expectedAt(s, st, x, y, z);
