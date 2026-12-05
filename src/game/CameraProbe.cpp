@@ -12,7 +12,9 @@
 
 #include <pl/memory/Hook.hpp>
 
+#include "game/BlockReader.h"
 #include "game/CameraScan.h"
+#include "game/Memory.h"
 #include "game/GameModule.h"
 
 namespace lamium::game {
@@ -28,44 +30,6 @@ constexpr std::size_t kMaxPointees = 1024;
 constexpr std::uint64_t kRescanFrames = 30;
 
 using FrameUpdateFn = void (*)(void *self, void *ctx);
-
-/** Android heap pointers carry a tag in the top byte (TBI / MTE); /proc/self/maps lists untagged addresses. */
-std::uintptr_t untag(std::uintptr_t p) { return p & 0x00FFFFFFFFFFFFFFull; }
-
-/** Readable ranges of the process, from /proc/self/maps. */
-struct ReadableMap {
-  std::vector<std::pair<std::uintptr_t, std::uintptr_t>> ranges; // sorted, merged
-
-  void load() {
-    ranges.clear();
-    FILE *f = std::fopen("/proc/self/maps", "re");
-    if (!f) return;
-    char line[512];
-    while (std::fgets(line, sizeof(line), f)) {
-      std::uintptr_t lo = 0, hi = 0;
-      char perms[5] = {};
-      if (std::sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %4s", &lo, &hi, perms) != 3) continue;
-      if (perms[0] != 'r') continue;
-      // Skip device mappings (GPU buffers etc.), where reads can fault or have side effects.
-      if (std::strstr(line, "/dev/") && !std::strstr(line, "/dev/ashmem")) continue;
-      if (std::strstr(line, "[vvar") || std::strstr(line, "[vsyscall")) continue;
-      if (!ranges.empty() && ranges.back().second == lo) ranges.back().second = hi;
-      else ranges.emplace_back(lo, hi);
-    }
-    std::fclose(f);
-  }
-
-  /** Contiguous readable bytes from addr, at most want. */
-  [[nodiscard]] std::size_t span(std::uintptr_t addr, std::size_t want) const {
-    addr = untag(addr);
-    auto it = std::upper_bound(ranges.begin(), ranges.end(), addr,
-                               [](std::uintptr_t a, const auto &r) { return a < r.first; });
-    if (it == ranges.begin()) return 0;
-    --it;
-    if (addr >= it->second) return 0;
-    return std::min<std::size_t>(it->second - addr, want);
-  }
-};
 
 enum class Layout { Block, Basis, Projection };
 
@@ -335,6 +299,8 @@ void onFrame(void *self) {
   gCamera.zNear = b.zNear;
   gCamera.zFar = b.zFar;
   gCamera.frame = gFrames;
+  if (gFrames % 600 == 0) gMap.load(); // new allocations since the last scan
+  blockReaderFrame(mem, gRegionLen, gMap, gModuleLo, gModuleHi, gCamera.position);
 }
 
 void frameUpdateDetour(void *self, void *ctx) {
@@ -472,6 +438,7 @@ bool dumpCameraProbe(const std::filesystem::path &file, std::string &error) {
       header += buf;
     }
     for (const auto &d : gDiagnostics) header += d + "\n";
+    header += blockReaderReport();
     header += gPointerReport;
     if (!gSelf) {
       error = "还没进入世界";

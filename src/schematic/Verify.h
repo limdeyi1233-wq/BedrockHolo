@@ -1,0 +1,31 @@
+// Compares the block the structure expects with the block in the world.
+#pragma once
+
+#include <string_view>
+
+#include "schematic/McStructure.h"
+
+namespace lamium::schematic {
+
+enum class CellStatus {
+  Unknown,    // not read yet
+  Correct,    // right block, right states
+  Missing,    // nothing there yet (air, water, grass and other blocks you can build over)
+  WrongBlock, // a different block
+  WrongState, // right block, wrong direction / half / other state
+  Extra,      // the structure wants air here, the world has a block
+};
+
+/** Blocks that count as "nothing placed yet": air, liquids, short plants, snow layers. */
+bool isReplaceable(std::string_view name);
+
+/** States that change by themselves in the world (leaf decay, updates), never compared. */
+bool isVolatileState(std::string_view key);
+
+/**
+ * expected must already carry the placement's transformed states (transformStates).
+ * Every state of the expected block must match; extra states in the world are ignored.
+ */
+CellStatus compareBlock(const BlockSpec &expected, std::string_view actualName, const StateMap &actualStates);
+
+} // namespace lamium::schematic

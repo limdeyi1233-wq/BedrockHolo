@@ -11,8 +11,10 @@ add_library(lamium_core STATIC
     src/schematic/McStructure.cpp
     src/schematic/Placement.cpp
     src/schematic/Materials.cpp
+    src/schematic/Verify.cpp
     src/render/Projection.cpp
-    src/game/CameraScan.cpp)
+    src/game/CameraScan.cpp
+    src/game/Memory.cpp)
 target_include_directories(lamium_core PUBLIC src)
 set_target_properties(lamium_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
@@ -49,7 +51,8 @@ add_library(lamium_projection SHARED
     src/LamiumMod.cpp
     src/Settings.cpp
     src/game/GameModule.cpp
-    src/game/CameraProbe.cpp)
+    src/game/CameraProbe.cpp
+    src/game/BlockReader.cpp)
 target_include_directories(lamium_projection PRIVATE src "${PRELOADER_ANDROID_ROOT}/include")
 target_link_libraries(lamium_projection PRIVATE lamium_core preloader nlohmann_json::nlohmann_json fmt::fmt ${LOG_LIB})
 target_compile_options(lamium_projection PRIVATE -Wall -Wextra -fvisibility=hidden -fvisibility-inlines-hidden)

@@ -21,6 +21,9 @@ struct MaterialLine {
  */
 std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMax);
 
+/** Item a block is placed with and how many it takes ({"", 0} for air, upper halves, bed heads). */
+std::pair<std::string, int> itemFor(const BlockSpec &block);
+
 /** "19 组 + 18" for 1234 (stacks of 64); just the number below 64. */
 std::string stacksText(std::int64_t count);
 

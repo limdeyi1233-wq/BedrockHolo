@@ -6,10 +6,13 @@
 #include <vector>
 
 #include "game/CameraScan.h"
+#include "game/BlockReader.h"
+#include "game/Memory.h"
 #include "render/Projection.h"
 #include "schematic/Materials.h"
 #include "schematic/McStructure.h"
 #include "schematic/Placement.h"
+#include "schematic/Verify.h"
 
 using namespace lamium;
 
@@ -378,6 +381,52 @@ static void testMaterials() {
   CHECK(schematic::stacksText(1234) == "19 组 + 18");
 }
 
+static void testVerify() {
+  using schematic::CellStatus;
+  schematic::BlockSpec stairs;
+  stairs.name = "minecraft:oak_stairs";
+  stairs.states["weirdo_direction"] = 2;
+  stairs.states["upside_down_bit"] = 0;
+  schematic::StateMap good{{"weirdo_direction", 2}, {"upside_down_bit", 0}};
+  schematic::StateMap turned{{"weirdo_direction", 3}, {"upside_down_bit", 0}};
+  CHECK(schematic::compareBlock(stairs, "minecraft:oak_stairs", good) == CellStatus::Correct);
+  CHECK(schematic::compareBlock(stairs, "minecraft:oak_stairs", turned) == CellStatus::WrongState);
+  CHECK(schematic::compareBlock(stairs, "minecraft:stone", {}) == CellStatus::WrongBlock);
+  CHECK(schematic::compareBlock(stairs, "minecraft:air", {}) == CellStatus::Missing);
+  CHECK(schematic::compareBlock(stairs, "minecraft:water", {}) == CellStatus::Missing);
+  schematic::BlockSpec air;
+  air.name = "minecraft:air";
+  CHECK(schematic::compareBlock(air, "minecraft:short_grass", {}) == CellStatus::Correct);
+  CHECK(schematic::compareBlock(air, "minecraft:dirt", {}) == CellStatus::Extra);
+  schematic::BlockSpec leaves;
+  leaves.name = "minecraft:oak_leaves";
+  leaves.states["persistent_bit"] = 1;
+  CHECK(schematic::compareBlock(leaves, "minecraft:oak_leaves", {{"persistent_bit", 0}}) == CellStatus::Correct);
+}
+
+static void testMemory() {
+  game::ReadableMap map;
+  map.load();
+  alignas(8) std::uint8_t shortStr[24] = {};
+  shortStr[0] = 5 << 1;
+  std::memcpy(shortStr + 1, "stone", 6);
+  auto s1 = game::readCxxString(map, reinterpret_cast<std::uintptr_t>(shortStr));
+  CHECK(s1 && *s1 == "stone");
+  static const char kLong[] = "minecraft:polished_blackstone_bricks";
+  alignas(8) std::uint8_t longStr[24] = {};
+  const std::uint64_t cap = 48 | 1, size = sizeof(kLong) - 1;
+  const auto data = reinterpret_cast<std::uintptr_t>(kLong);
+  std::memcpy(longStr, &cap, 8);
+  std::memcpy(longStr + 8, &size, 8);
+  std::memcpy(longStr + 16, &data, 8);
+  auto s2 = game::readCxxString(map, reinterpret_cast<std::uintptr_t>(longStr));
+  CHECK(s2 && *s2 == kLong);
+  shortStr[3] = 1; // control character: not a string
+  CHECK(!game::readCxxString(map, reinterpret_cast<std::uintptr_t>(shortStr)));
+  CHECK(!map.readable(8, 8));
+  CHECK(game::packPos(1, 2, 3) != game::packPos(3, 2, 1) && game::packPos(-5, -64, 7) != game::packPos(-5, -63, 7));
+}
+
 static void testSampleFile(const char *dir) {
   auto s = schematic::loadMcStructure(std::string(dir) + "/test_house.mcstructure");
   CHECK(s.size.x == 7 && s.size.y == 5 && s.size.z == 7);
@@ -396,6 +445,8 @@ int main(int argc, char **argv) {
   if (argc > 1) testSampleFile(argv[1]);
   testCameraScan();
   testMaterials();
+  testVerify();
+  testMemory();
   testParse();
   testTransforms();
   testStates();

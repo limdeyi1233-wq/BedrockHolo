@@ -14,8 +14,9 @@ bool stateIs(const BlockSpec &b, const char *key, std::int32_t value) {
   return v && *v == value;
 }
 
-/** Item a palette entry is placed with, and how many; count 0 = not counted. */
-std::pair<std::string, int> asItem(const BlockSpec &b) {
+} // namespace
+
+std::pair<std::string, int> itemFor(const BlockSpec &b) {
   if (b.isAir() || b.isVoid()) return {{}, 0};
   if (stateIs(b, "upper_block_bit", 1) || stateIs(b, "head_piece_bit", 1)) return {{}, 0};
   std::string name = b.name;
@@ -35,8 +36,6 @@ std::pair<std::string, int> asItem(const BlockSpec &b) {
   return {name, 1};
 }
 
-} // namespace
-
 std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMax) {
   yMin = std::max(yMin, 0);
   yMax = std::min(yMax, s.size.y - 1);
@@ -50,7 +49,7 @@ std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMa
   std::unordered_map<std::string, std::int64_t> byName;
   for (std::size_t i = 0; i < perPalette.size(); i++) {
     if (!perPalette[i]) continue;
-    auto [name, n] = asItem(s.palette[i]);
+    auto [name, n] = itemFor(s.palette[i]);
     if (n) byName[name] += perPalette[i] * n;
   }
   std::vector<MaterialLine> out;
