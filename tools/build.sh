@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds liblamium_projection.so for arm64-v8a and packs dist/lamium-projection.levipack.
+# Builds liblitematicbe.so for arm64-v8a and packs dist/litematicbe.levipack.
 # Usage: tools/build.sh [path-to-android-ndk]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -16,12 +16,12 @@ cmake -S . -B build-android -G Ninja \
   -DANDROID_PLATFORM=android-28 \
   -DANDROID_STL=c++_shared \
   -DCMAKE_BUILD_TYPE=Release
-cmake --build build-android --target lamium_projection
+cmake --build build-android --target litematicbe
 
 rm -rf dist/pack && mkdir -p dist/pack
 cp manifest.json dist/pack/
-cp build-android/liblamium_projection.so dist/pack/
-"$NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip --strip-unneeded dist/pack/liblamium_projection.so
-rm -f dist/lamium-projection.levipack
-(cd dist/pack && python3 -c "import zipfile,sys; z=zipfile.ZipFile('../lamium-projection.levipack','w',zipfile.ZIP_DEFLATED); [z.write(f) for f in sys.argv[1:]]; z.close()" manifest.json liblamium_projection.so)
-echo "Built dist/lamium-projection.levipack"
+cp build-android/liblitematicbe.so dist/pack/
+"$NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip --strip-unneeded dist/pack/liblitematicbe.so
+rm -f dist/litematicbe.levipack
+(cd dist/pack && python3 -c "import zipfile,sys; z=zipfile.ZipFile('../litematicbe.levipack','w',zipfile.ZIP_DEFLATED); [z.write(f) for f in sys.argv[1:]]; z.close()" manifest.json liblitematicbe.so)
+echo "Built dist/litematicbe.levipack"

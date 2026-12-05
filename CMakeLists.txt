@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(lamium_projection LANGUAGES CXX)
+project(litematicbe LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -56,7 +56,7 @@ add_subdirectory("${PRELOADER_ANDROID_ROOT}" "${CMAKE_BINARY_DIR}/_preloader")
 
 find_library(LOG_LIB log)
 
-add_library(lamium_projection SHARED
+add_library(litematicbe SHARED
     src/LamiumMod.cpp
     src/Settings.cpp
     src/game/GameModule.cpp
@@ -65,7 +65,7 @@ add_library(lamium_projection SHARED
     src/game/ServerBridge.cpp
     src/game/GhostGL.cpp
     src/game/Textures.cpp)
-target_include_directories(lamium_projection PRIVATE src "${PRELOADER_ANDROID_ROOT}/include")
-target_link_libraries(lamium_projection PRIVATE lamium_core preloader nlohmann_json::nlohmann_json fmt::fmt ${LOG_LIB} EGL GLESv3)
-target_compile_options(lamium_projection PRIVATE -Wall -Wextra -fvisibility=hidden -fvisibility-inlines-hidden)
-target_link_options(lamium_projection PRIVATE -Wl,--gc-sections -Wl,-z,max-page-size=16384)
+target_include_directories(litematicbe PRIVATE src "${PRELOADER_ANDROID_ROOT}/include")
+target_link_libraries(litematicbe PRIVATE lamium_core preloader nlohmann_json::nlohmann_json fmt::fmt ${LOG_LIB} EGL GLESv3)
+target_compile_options(litematicbe PRIVATE -Wall -Wextra -fvisibility=hidden -fvisibility-inlines-hidden)
+target_link_options(litematicbe PRIVATE -Wl,--gc-sections -Wl,-z,max-page-size=16384)

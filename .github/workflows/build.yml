@@ -28,5 +28,5 @@ jobs:
         run: tools/build.sh "${{ steps.ndk.outputs.ndk-path }}"
       - uses: actions/upload-artifact@v4
         with:
-          name: lamium-projection-levipack
-          path: dist/lamium-projection.levipack
+          name: litematicbe-levipack
+          path: dist/litematicbe.levipack

@@ -1,8 +1,8 @@
 {
   "type": "preload-native",
-  "name": "Lamium Projection",
+  "name": "LitematicBE",
   "author": "limdeyi1233-wq",
-  "version": "0.12.0",
-  "entry": "liblamium_projection.so",
+  "version": "0.13.0",
+  "entry": "liblitematicbe.so",
   "minecraft_versions": []
 }

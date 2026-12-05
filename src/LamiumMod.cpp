@@ -1,4 +1,4 @@
-// Lamium Projection for LeviLauncher (Android).
+// LitematicBE (formerly Lamium Projection) for LeviLauncher (Android).
 //
 // Lists and reads .mcstructure files, keeps the placement settings in the
 // Mod Menu, and draws the projection over the game using the camera read from
@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -50,14 +51,14 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.12.0";
-constexpr const char *kModuleId = "lamium.projection";
+constexpr const char *kVersion = "0.13.0";
+constexpr const char *kModuleId = "litematicbe.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
-constexpr const char *kSwitchModule = "lamium.projection.switch";
-constexpr const char *kSwitchId = "lamium.projection.switch.toggle";
-constexpr const char *kMatSwitchModule = "lamium.projection.matswitch";
-constexpr const char *kMatSwitchId = "lamium.projection.matswitch.toggle";
+constexpr const char *kSwitchModule = "litematicbe.projection.switch";
+constexpr const char *kSwitchId = "litematicbe.projection.switch.toggle";
+constexpr const char *kMatSwitchModule = "litematicbe.projection.matswitch";
+constexpr const char *kMatSwitchId = "litematicbe.projection.matswitch.toggle";
 constexpr const char *kNoFiles = "（没有文件）";
 
 constexpr std::uint32_t kWhite = 0xFFFFFFFFu;
@@ -118,6 +119,7 @@ public:
   bool load() {
     std::error_code ec;
     std::filesystem::create_directories(schematicsDir(), ec);
+    migrateOldFolder();
     if (ec) mSelf.getLogger().warn("Cannot create {}: {}", schematicsDir().string(), ec.message());
     std::lock_guard lock(mMutex);
     mSettings = loadSettings(settingsFile());
@@ -221,6 +223,7 @@ private:
   std::shared_ptr<const game::ghostgl::Atlas> mAtlas;
   std::string mAtlasKey;
   std::atomic_int mTextureGen{0};                    // bumped when the textures are read again
+  std::atomic_bool mOldModPresent{false};            // the old Lamium Projection is still installed
   std::atomic_bool mGlCrashed{false};                // 3D drawing was switched off after a crash
   std::unordered_map<std::string, std::vector<std::string>> mChoiceLabels; // menu choices: key -> labels; mMutex
   std::array<int, 6> mCounts{};                // by CellStatus
@@ -243,6 +246,46 @@ private:
   std::string mNotice; // short message shown on screen, guarded by mMutex
   std::chrono::steady_clock::time_point mNoticeUntil{};
   std::thread mWorker;
+
+  /**
+   * The mod was called Lamium Projection, and LeviLauncher keeps each mod in its own folder: copy the schematics,
+   * textures and settings from that folder once, and remember whether the old mod is still installed.
+   */
+  static bool isOldMod(const std::filesystem::path &dir) {
+    std::error_code ec;
+    if (std::filesystem::exists(dir / "liblamium_projection.so", ec)) return true;
+    std::ifstream in(dir / "manifest.json");
+    const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    return text.find("\"Lamium Projection\"") != std::string::npos;
+  }
+
+  void migrateOldFolder() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto root = mSelf.getModDir();
+    if (root.empty()) return;
+    const auto marker = mSelf.getConfigDir() / "migrated-from-lamium";
+    const bool done = fs::exists(marker, ec);
+    for (const auto &entry : fs::directory_iterator(root.parent_path(), ec)) {
+      const auto old = entry.path();
+      if (old == root || !isOldMod(old)) continue;
+      mOldModPresent = true;
+      if (done) continue;
+      for (const char *sub : {"schematics", "textures"})
+        if (fs::is_directory(old / "data" / sub, ec))
+          fs::copy(old / "data" / sub, mSelf.getDataDir() / sub,
+                   fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
+      if (fs::exists(old / "config" / "projection.json", ec) && !fs::exists(settingsFile(), ec)) {
+        fs::create_directories(settingsFile().parent_path(), ec);
+        fs::copy_file(old / "config" / "projection.json", settingsFile(), ec);
+      }
+      mSelf.getLogger().info("Copied schematics and settings from {}", old.string());
+    }
+    if (!done) {
+      fs::create_directories(marker.parent_path(), ec);
+      std::ofstream(marker) << "1\n";
+    }
+  }
 
   [[nodiscard]] std::filesystem::path schematicsDir() const { return mSelf.getDataDir() / "schematics"; }
   [[nodiscard]] std::filesystem::path settingsFile() const { return mSelf.getConfigDir() / "projection.json"; }
@@ -372,7 +415,7 @@ private:
         {"align", "调试", "dumpToggle", "按钮没反应时：拨一下这个开关也会导出", ConfigType::Toggle, "false", "", "", ""},
     };
 
-    pl::modmenu::ModuleBuilder menu(kModuleId, "Lamium 投影");
+    pl::modmenu::ModuleBuilder menu(kModuleId, "LitematicBE");
     menu.modId(mSelf.getId())
         .description("把 .mcstructure 结构投影到世界里，照着搭建。结构文件放在：" + schematicsDir().string() +
                      "；材质包（.zip/.mcpack 或 png 图片）放在：" + (mSelf.getDataDir() / "textures").string())
@@ -661,7 +704,7 @@ private:
 
   /** The on-screen "投影" switch: lit = projection shown. Turning its module off hides the switch. */
   void registerSwitch() {
-    const bool module = pl::modmenu::ModuleBuilder(kSwitchModule, "Lamium 投影 · 屏幕开关")
+    const bool module = pl::modmenu::ModuleBuilder(kSwitchModule, "LitematicBE · 屏幕开关")
                             .modId(mSelf.getId())
                             .description("屏幕上的「投影」开关：亮着显示投影，暗着隐藏。关掉这一项就不显示开关，投影一直显示。")
                             .defaultEnabled(true)
@@ -670,7 +713,7 @@ private:
                               if (!on) instance().mSwitchOn = false;
                             })
                             .registerModule();
-    const bool button = module && pl::modmenu::ButtonBuilder(kSwitchId, "Lamium 投影开关")
+    const bool button = module && pl::modmenu::ButtonBuilder(kSwitchId, "LitematicBE 开关")
                                       .moduleId(kSwitchModule)
                                       .modId(mSelf.getId())
                                       .label("投影")
@@ -691,7 +734,7 @@ private:
 
   /** The on-screen "材料" switch: lit = materials list shown. Turning its module off leaves the menu setting alone. */
   void registerMaterialsSwitch() {
-    const bool module = pl::modmenu::ModuleBuilder(kMatSwitchModule, "Lamium 投影 · 材料清单开关")
+    const bool module = pl::modmenu::ModuleBuilder(kMatSwitchModule, "LitematicBE · 材料清单开关")
                             .modId(mSelf.getId())
                             .description("屏幕上的「材料」开关：亮着显示材料清单，暗着隐藏。关掉这一项就不显示开关，由菜单里的设置决定。")
                             .defaultEnabled(true)
@@ -700,7 +743,7 @@ private:
                               if (!on) instance().mMatSwitchOn = false;
                             })
                             .registerModule();
-    const bool button = module && pl::modmenu::ButtonBuilder(kMatSwitchId, "Lamium 材料清单开关")
+    const bool button = module && pl::modmenu::ButtonBuilder(kMatSwitchId, "LitematicBE 材料清单开关")
                                       .moduleId(kMatSwitchModule)
                                       .modId(mSelf.getId())
                                       .label("材料")
@@ -752,7 +795,7 @@ private:
     const std::string name = "camera-" + std::to_string(stamp) + ".txt";
     // The mod folder always works; Download is easier to find but may be refused by Android.
     const std::filesystem::path places[] = {mSelf.getDataDir() / "debug" / name,
-                                            std::filesystem::path("/storage/emulated/0/Download/LamiumProjection") / name};
+                                            std::filesystem::path("/storage/emulated/0/Download/LitematicBE") / name};
     std::string written, lastError;
     for (const auto &file : places) {
       std::string error;
@@ -921,7 +964,7 @@ private:
     bg.color = kPanelBg;
     bg.x3 = 10;
     out.push_back(bg);
-    text(out, x, y, std::string("Lamium 投影 ") + kVersion, kCyan, 28);
+    text(out, x, y, std::string("LitematicBE ") + kVersion, kCyan, 28);
     y += 32;
     if (lf.structure) {
       const auto &st = *lf.structure;
@@ -1004,6 +1047,11 @@ private:
       std::snprintf(buf, sizeof(buf), "相机 %.2f, %.2f, %.2f  朝向 %.2f, %.2f, %.2f", cam.position[0], cam.position[1],
                     cam.position[2], cam.forward[0], cam.forward[1], cam.forward[2]);
       text(out, x, y, buf, kGrey, 18);
+    }
+    if (mOldModPresent) {
+      y += 22;
+      text(out, x, y, "旧版「Lamium 投影」还装着，两个一起运行会冲突：请在 LeviLauncher 里删掉它（结构文件已复制过来）", kYellow,
+           18);
     }
     if (mGlCrashed && !s.gl3d) {
       y += 22;
