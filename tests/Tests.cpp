@@ -612,6 +612,14 @@ void testPaletteIndex() {
   auto rep = idx.replaceable();
   std::sort(rep.begin(), rep.end());
   CHECK(rep.size() == 2 && rep[0] == 1 && rep[1] == 2);
+
+  idx.add("minecraft:rail", StateMap{{"rail_direction", 0}}, 300);
+  idx.add("minecraft:golden_rail", StateMap{{"rail_direction", 1}, {"rail_data_bit", 0}}, 301);
+  auto rails = idx.handlesWhere(&schematic::isRail);
+  std::sort(rails.begin(), rails.end());
+  CHECK(rails.size() == 2 && rails[0] == 300 && rails[1] == 301);
+  CHECK(schematic::isRail("minecraft:activator_rail") && schematic::isRail("detector_rail"));
+  CHECK(!schematic::isRail("minecraft:rail_block") && !schematic::isRail("minecraft:railing"));
 }
 
 void testHeldItem() {

@@ -34,6 +34,9 @@ public:
   /** Handles of blocks that count as nothing placed yet (air, water, grass…). */
   [[nodiscard]] std::vector<std::uintptr_t> replaceable() const;
 
+  /** Handles of every state of the blocks whose name passes keep. */
+  [[nodiscard]] std::vector<std::uintptr_t> handlesWhere(bool (*keep)(std::string_view name)) const;
+
 private:
   struct Entry {
     StateMap states;

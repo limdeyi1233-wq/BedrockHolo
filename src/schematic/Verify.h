@@ -19,6 +19,9 @@ enum class CellStatus {
 /** Blocks that count as "nothing placed yet": air, liquids, short plants, snow layers. */
 bool isReplaceable(std::string_view name);
 
+/** Rails: the game turns them toward their neighbours when it places them, so they may need setting again. */
+bool isRail(std::string_view name);
+
 /** States that change by themselves in the world (leaf decay, updates), never compared. */
 bool isVolatileState(std::string_view key);
 

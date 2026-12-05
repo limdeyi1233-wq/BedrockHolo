@@ -41,7 +41,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.8.3";
+constexpr const char *kVersion = "0.8.4";
 constexpr const char *kModuleId = "lamium.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1322,8 +1322,16 @@ private:
       std::vector<Cand> cands;
       const double r2 = double(s.reach) * s.reach;
       for (const auto &c : mChecks) {
-        if (c.status != schematic::CellStatus::Missing && c.status != schematic::CellStatus::Unknown) continue;
         const auto &want = mExpected[std::size_t(c.palette)];
+        // A rail the game turned toward its neighbours when it or a later rail went in: set it again.
+        bool fix = false;
+        if (c.status == schematic::CellStatus::WrongState && schematic::isRail(want.name) && snap)
+          if (auto it = snap->find(game::packPos(c.x, c.y, c.z)); it != snap->end()) {
+            const auto have = it->second->states.find("rail_direction");
+            const auto need = want.states.find("rail_direction");
+            fix = need != want.states.end() && (have == it->second->states.end() || have->second != need->second);
+          }
+        if (!fix && c.status != schematic::CellStatus::Missing && c.status != schematic::CellStatus::Unknown) continue;
         if (want.isAir() || want.isVoid() || !mHandles[std::size_t(c.palette)]) continue;
         const double dx = c.x + 0.5 - ex, dy = c.y + 0.5 - ey, dz = c.z + 0.5 - ez;
         const double d2 = dx * dx + dy * dy + dz * dz;
@@ -1335,7 +1343,7 @@ private:
           continue;
         auto [item, n] = schematic::heldItemFor(want);
         if (item.empty()) continue; // upper halves come with their lower half
-        Cand cand{{{c.x, c.y, c.z, mHandles[std::size_t(c.palette)]}, item, n, false, {}}, c.y, d2};
+        Cand cand{{{c.x, c.y, c.z, mHandles[std::size_t(c.palette)]}, item, n, false, {}, fix}, c.y, d2};
         // The other half of doors, tall plants and beds goes in with it.
         auto pair = [&](int x, int y, int z, const char *bit) {
           const int j = expectedAt(s, st, x, y, z);
@@ -1352,7 +1360,10 @@ private:
               pair(c.x, c.y, c.z + 1, "head_piece_bit") || pair(c.x, c.y, c.z - 1, "head_piece_bit");
         cands.push_back(std::move(cand));
       }
-      std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) { return a.y != b.y ? a.y < b.y : a.d2 < b.d2; });
+      std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) {
+        if (a.op.fix != b.op.fix) return b.op.fix; // turn rails back once the blocks around them are in
+        return a.y != b.y ? a.y < b.y : a.d2 < b.d2;
+      });
       if (cands.size() > 64) cands.resize(64);
       std::vector<game::server::PrintOp> plan;
       plan.reserve(cands.size());

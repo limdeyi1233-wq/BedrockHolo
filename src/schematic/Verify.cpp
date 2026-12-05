@@ -24,6 +24,11 @@ bool isReplaceable(std::string_view name) {
   return false;
 }
 
+bool isRail(std::string_view name) {
+  const auto n = shortName(name);
+  return n == "rail" || n == "golden_rail" || n == "detector_rail" || n == "activator_rail";
+}
+
 bool isVolatileState(std::string_view key) {
   return key == "update_bit" || key == "persistent_bit" || key == "stability" || key == "stability_check" ||
          key == "age_bit";

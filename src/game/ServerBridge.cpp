@@ -14,9 +14,11 @@
 
 #include <pl/memory/Hook.hpp>
 
+#include "game/BlockReader.h"
 #include "game/BlockTag.h"
 #include "game/GameModule.h"
 #include "game/Memory.h"
+#include "schematic/Verify.h"
 
 namespace lamium::game::server {
 
@@ -104,6 +106,7 @@ std::shared_ptr<const std::vector<std::uintptr_t>> gPaletteBlocks; // Block obje
 PaletteSource gPaletteSource;
 std::shared_ptr<const schematic::PaletteIndex> gPalette;
 std::shared_ptr<const std::unordered_set<std::uintptr_t>> gReplaceable;
+std::shared_ptr<const std::unordered_set<std::uintptr_t>> gRails; // every state of the rail blocks
 PaletteSource gBuiltFrom;
 // status
 Clock::time_point gLastTick{};
@@ -181,6 +184,11 @@ struct Server {
   std::vector<PlaceOp> pasteRetry;
   std::size_t pasteCursor = 0;
   std::uint64_t pasteNextRetry = 0;
+  std::vector<PlaceOp> pasteRails; // set again at the end: rails placed later turn their neighbours
+  int pasteFixPasses = 0;
+  // printer: rails set again, by position, to stop if the game keeps turning one
+  std::unordered_map<std::uint64_t, int> railTries;
+  std::uint64_t railTriesReset = 0;
   PasteStatus paste;
   // printer
   double printBudget = 0;
@@ -526,10 +534,24 @@ bool creative() {
   return heapPtr(g) && rd(g) != gCode.survivalVt;
 }
 
-void runPaste(void *src, const std::shared_ptr<const std::vector<PlaceOp>> &ops, std::uint64_t gen, bool stop) {
+bool isRailBlock(const std::unordered_set<std::uintptr_t> *rails, const void *block) {
+  return rails && rails->count(reinterpret_cast<std::uintptr_t>(block));
+}
+
+/** Sets a rail again when the world has a rail there turned another way. */
+bool fixRail(void *src, const PlaceOp &op, const std::unordered_set<std::uintptr_t> *rails, int flags) {
+  const auto *now = getBlock(src, op);
+  if (now == reinterpret_cast<const void *>(op.block) || !isRailBlock(rails, now)) return false;
+  return setBlock(src, op, flags);
+}
+
+void runPaste(void *src, const std::shared_ptr<const std::vector<PlaceOp>> &ops, std::uint64_t gen, bool stop,
+              const std::unordered_set<std::uintptr_t> *rails) {
   if (gen != S.pasteGen) {
     S.pasteGen = gen;
     S.pasteOps = ops;
+    S.pasteRails.clear();
+    S.pasteFixPasses = 0;
     S.pasteRetry.clear();
     S.pasteCursor = 0;
     S.paste = {};
@@ -556,11 +578,18 @@ void runPaste(void *src, const std::shared_ptr<const std::vector<PlaceOp>> &ops,
       S.paste.same++;
       continue;
     }
-    if (setBlock(src, op, kFlagsPaste)) S.paste.placed++;
-    else S.pasteRetry.push_back(op); // chunk not loaded yet
+    if (setBlock(src, op, kFlagsPaste)) {
+      S.paste.placed++;
+      if (isRailBlock(rails, reinterpret_cast<const void *>(op.block))) S.pasteRails.push_back(op);
+    } else {
+      S.pasteRetry.push_back(op); // chunk not loaded yet
+    }
   }
   if (S.pasteCursor >= list.size()) {
-    if (S.pasteRetry.empty()) {
+    if (S.pasteRetry.empty() && S.pasteFixPasses < 2 && !S.pasteRails.empty()) {
+      for (const auto &op : S.pasteRails) fixRail(src, op, rails, kFlagsPaste);
+      S.pasteFixPasses++;
+    } else if (S.pasteRetry.empty()) {
       S.paste.active = false;
       S.paste.finished = true;
     } else if (S.ticks >= S.pasteNextRetry) { // try the rest again every two seconds
@@ -582,8 +611,8 @@ int findItem(const std::vector<InvSlot> &inv, const std::string &item, int n, in
 }
 
 void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &plan, int rate,
-                const std::shared_ptr<const std::unordered_set<std::uintptr_t>> &replaceable, std::string &missing,
-                std::uint64_t &printed) {
+                const std::shared_ptr<const std::unordered_set<std::uintptr_t>> &replaceable,
+                const std::unordered_set<std::uintptr_t> *rails, std::string &missing, std::uint64_t &printed) {
   S.printBudget = std::min(S.printBudget + rate / 20.0, rate / 20.0 + 2.0);
   if (S.printBudget < 1 || !plan || plan->empty() || !replaceable) return;
   const bool free = creative(); // creative: nothing is taken from the inventory
@@ -595,8 +624,21 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
   }
   const int selected = free ? -1 : selectedSlot();
   bool changed = false;
+  if (S.ticks >= S.railTriesReset) { // a rail the game turned back may be tried again later
+    S.railTries.clear();
+    S.railTriesReset = S.ticks + 200;
+  }
   for (const auto &op : *plan) {
     if (S.printBudget < 1) break;
+    if (op.fix) {
+      auto &tries = S.railTries[packPos(op.place.x, op.place.y, op.place.z)];
+      if (tries >= 3) continue;
+      if (fixRail(src, op.place, rails, kFlagsPrint)) {
+        tries++;
+        S.printBudget -= 1;
+      }
+      continue;
+    }
     const auto *now = getBlock(src, op.place);
     if (now == reinterpret_cast<const void *>(op.place.block) ||
         !replaceable->count(reinterpret_cast<std::uintptr_t>(now)))
@@ -707,7 +749,7 @@ void serverTick(void *self) {
 
   std::shared_ptr<const std::vector<PlaceOp>> pasteOps;
   std::shared_ptr<const std::vector<PrintOp>> plan;
-  std::shared_ptr<const std::unordered_set<std::uintptr_t>> replaceable;
+  std::shared_ptr<const std::unordered_set<std::uintptr_t>> replaceable, rails;
   std::uint64_t pasteGen;
   bool stop, printerOn, autoSelect;
   int rate;
@@ -723,11 +765,12 @@ void serverTick(void *self) {
     autoSelect = gAutoSelect;
     wanted = gWanted;
     replaceable = gReplaceable;
+    rails = gRails;
   }
-  runPaste(src, pasteOps, pasteGen, stop);
+  runPaste(src, pasteOps, pasteGen, stop, rails.get());
   std::string missing, note;
   std::uint64_t printed = 0;
-  if (printerOn) runPrinter(src, plan, rate, replaceable, missing, printed);
+  if (printerOn) runPrinter(src, plan, rate, replaceable, rails.get(), missing, printed);
   if (autoSelect && S.inventory) runSelect(wanted, note);
   else S.lastWanted.clear();
 
@@ -876,11 +919,14 @@ void workerUpdate() {
     if (tags.read(map, block, info)) index->add(std::move(info.name), std::move(info.states), block);
   auto rep = index->replaceable();
   auto replaceable = std::make_shared<std::unordered_set<std::uintptr_t>>(rep.begin(), rep.end());
+  auto railList = index->handlesWhere(&schematic::isRail);
+  auto rails = std::make_shared<std::unordered_set<std::uintptr_t>>(railList.begin(), railList.end());
   std::lock_guard lock(gMutex);
   gBuiltFrom = src;
   gPaletteFailed = !index->size();
   gPalette = index->size() ? std::move(index) : nullptr;
   gReplaceable = std::move(replaceable);
+  gRails = std::move(rails);
 }
 
 void startPaste(std::vector<PlaceOp> ops) {

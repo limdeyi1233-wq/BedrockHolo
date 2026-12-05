@@ -26,6 +26,7 @@ struct PrintOp {
   int count = 1;    // a double slab takes two
   bool hasCompanion = false;
   PlaceOp companion; // upper half of a door / tall plant, head of a bed: placed with it, no item taken
+  bool fix = false;  // a rail turned the wrong way: set it again, no item taken
 };
 
 /** The game's blocks by name and states; null until a local world was entered and read (worker thread). */
