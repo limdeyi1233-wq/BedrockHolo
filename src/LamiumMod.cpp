@@ -4,6 +4,8 @@
 // Mod Menu, and draws the projection over the game using the camera read from
 // LevelRendererPlayer (game/CameraProbe). Checking placed blocks comes later.
 
+#include <dlfcn.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -23,6 +25,7 @@
 
 #include <pl/Mod.hpp>
 #include <pl/ModMenu.hpp>
+#include <pl/ModMenuConfig.hpp>
 
 #include "Settings.h"
 #include "game/BlockReader.h"
@@ -46,7 +49,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.10.5";
+constexpr const char *kVersion = "0.11.0";
 constexpr const char *kModuleId = "lamium.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -218,6 +221,7 @@ private:
   std::string mAtlasKey;
   std::atomic_int mTextureGen{0};                    // bumped when the textures are read again
   std::atomic_bool mGlCrashed{false};                // 3D drawing was switched off after a crash
+  std::unordered_map<std::string, std::vector<std::string>> mChoiceLabels; // menu choices: key -> labels; mMutex
   std::array<int, 6> mCounts{};                // by CellStatus
   std::unordered_map<std::string, std::int64_t> mMissingNear; // item name -> missing or wrong nearby
   std::unordered_set<std::uint64_t> mNeedWater;               // packPos of the blocks still without their water
@@ -276,70 +280,162 @@ private:
     const std::string fileOptions = files.empty() ? kNoFiles : joinOptions(files);
     auto b = [](bool v) { return std::string(v ? "true" : "false"); };
 
-    return pl::modmenu::ModuleBuilder(kModuleId, "Lamium 投影")
-        .modId(mSelf.getId())
+    // One table for both menus: the launcher's category pages (schema v2) and the plain list of older launchers,
+    // which shows the same entries grouped in the same order.
+    struct Item {
+      const char *category, *section;
+      std::string key, title;
+      ConfigType type;
+      std::string value, min, max; // a choice's options go in min, comma separated (as the plain list takes them)
+      std::string hint;            // under the title on the category pages, after it in the plain list
+    };
+    const std::string layerMax = std::to_string(mLayerMax.load());
+    const std::vector<Item> items = {
+        // Structure and where it goes.
+        {"place", "结构文件", "file", "结构文件", ConfigType::Radio, std::to_string(fileIndex), fileOptions, "", ""},
+        {"place", "结构文件", "rescan", "重新扫描文件夹", ConfigType::Button, "", "", "", "结构文件和导入的材质"},
+        {"place", "位置", "moveHere", "把投影移到我脚下", ConfigType::Button, "", "", "", ""},
+        {"place", "位置", "x", "位置 X", ConfigType::Text, std::to_string(p.origin.x), "", "", ""},
+        {"place", "位置", "y", "位置 Y", ConfigType::Text, std::to_string(p.origin.y), "", "", ""},
+        {"place", "位置", "z", "位置 Z", ConfigType::Text, std::to_string(p.origin.z), "", "", ""},
+        {"place", "方向", "rot", "旋转", ConfigType::Radio, std::to_string(p.transform.rot), "0°,90°,180°,270°", "", ""},
+        {"place", "方向", "mirrorX", "左右镜像 (X)", ConfigType::Toggle, b(p.transform.mirrorX), "", "", ""},
+        {"place", "方向", "mirrorZ", "前后镜像 (Z)", ConfigType::Toggle, b(p.transform.mirrorZ), "", "", ""},
+        {"place", "锁定", "locked", "锁定投影位置", ConfigType::Toggle, b(s.locked), "", "",
+         "确认好位置后打开，防止误改位置/旋转/镜像/文件"},
+        // Layers.
+        {"layer", "分层", "layerMode", "分层显示", ConfigType::Radio, std::to_string(int(p.layerMode)),
+         "全部,只显示一层,这一层及以下", "", ""},
+        {"layer", "分层", "layerUp", "上一层 ▲", ConfigType::Button, "", "", "", ""},
+        {"layer", "分层", "layerDown", "下一层 ▼", ConfigType::Button, "", "", "", ""},
+        {"layer", "分层", "layer", "层", ConfigType::SliderInt, std::to_string(std::min(p.layer, mLayerMax.load())), "0",
+         layerMax, "从下往上，0 开始"},
+        // How it looks.
+        {"view", "缺的方块", "ghostStyle", "缺的方块显示成", ConfigType::Radio, std::to_string(s.ghostStyle),
+         "线框,带材质的半透明方块", "", ""},
+        {"view", "缺的方块", "ghostDetail", "材质细节", ConfigType::Radio,
+         std::to_string(s.ghostDetail <= 0 ? 0 : s.ghostDetail >= 16 ? 4 : s.ghostDetail >= 4 ? 3 : s.ghostDetail),
+         "自动（近处 16×16，远处变粗）,1×1（纯色）,2×2,4×4,16×16（原版像素，只画最近几个）", "",
+         "越细越慢；3D 绘制打开时不用调"},
+        {"view", "缺的方块", "ghostAlpha", "材质方块不透明度", ConfigType::SliderFloat, std::to_string(s.ghostAlpha), "0.1",
+         "1", ""},
+        {"view", "缺的方块", "showExtra", "标出多余的方块", ConfigType::Toggle, b(s.showExtra), "", "",
+         "结构里是空气、世界里有方块的位置"},
+        {"view", "3D 绘制", "gl3d", "3D 绘制材质方块", ConfigType::Toggle, b(s.gl3d), "", "",
+         "清楚、不限数量；不正常就关掉"},
+        {"view", "3D 绘制", "gl3dLag", "3D 画面延迟（帧）", ConfigType::SliderInt, std::to_string(s.gl3dLag), "0", "4",
+         "转视角时方块超前就调大，落后就调小"},
+        {"view", "范围和线条", "radius", "显示范围（格）", ConfigType::SliderInt, std::to_string(s.radius), "4", "48", ""},
+        {"view", "范围和线条", "lineWidth", "线宽", ConfigType::SliderFloat, std::to_string(s.lineWidth), "1", "6", ""},
+        {"view", "屏幕上的信息", "showPanel", "左上角信息面板", ConfigType::Toggle, b(s.showPanel), "", "", ""},
+        {"view", "屏幕上的信息", "preview", "右上角结构预览", ConfigType::Toggle, b(s.preview), "", "", ""},
+        {"view", "屏幕上的信息", "materials", "材料清单", ConfigType::Toggle, b(s.materials), "", "", "跟着分层设置"},
+        {"view", "屏幕上的信息", "showTarget", "准星指向的方块和材质", ConfigType::Toggle, b(s.showTarget), "", "", ""},
+        {"view", "屏幕上的信息", "chineseNames", "方块名称用中文", ConfigType::Toggle, b(s.chineseNames), "", "", ""},
+        // Building.
+        {"build", "半自动", "autoSelect", "自动拿方块", ConfigType::Toggle, b(s.autoSelect), "", "",
+         "准星对着要放的格子时，自动把对应方块拿到手上"},
+        {"build", "打印机", "printer", "打印机", ConfigType::Toggle, b(s.printer), "", "",
+         "自动放好身边缺的方块（用背包里的材料，方向按投影）"},
+        {"build", "打印机", "printerSpeed", "打印机速度（每秒方块）", ConfigType::SliderInt, std::to_string(s.printerSpeed),
+         "1", "20", ""},
+        {"build", "打印机", "reach", "打印机距离（格）", ConfigType::SliderFloat, std::to_string(s.reach), "2", "6",
+         "从眼睛算"},
+        {"build", "一键粘贴", "paste", "一键粘贴整个投影", ConfigType::Button, "", "", "",
+         "直接改世界，按两次确认，先备份存档"},
+        {"build", "一键粘贴", "pasteStop", "停止粘贴", ConfigType::Button, "", "", "", ""},
+        {"build", "一键粘贴", "pasteAir", "粘贴时清掉多余方块", ConfigType::Toggle, b(s.pasteAir), "", "",
+         "结构里是空气的位置"},
+        // Lining up with the game, and debugging.
+        {"align", "对齐", "alignTest", "对齐测试：框出脚下的方块", ConfigType::Toggle, b(s.alignTest), "", "", ""},
+        {"align", "对齐", "fovSource", "FOV 来源", ConfigType::Radio, std::to_string(s.fovSource),
+         "自动,手动（下面的滑块）,候选1,候选2,候选3,候选4,候选5,候选6", "", "看左上角“投影候选”"},
+        {"align", "对齐", "fov", "手动 FOV（纵向，度）", ConfigType::SliderInt, std::to_string(int(std::lround(s.fovY))),
+         "30", "170", ""},
+        {"align", "对齐", "fovHorizontal", "FOV 按水平计算", ConfigType::Toggle, b(s.fovHorizontal), "", "",
+         "对不齐时试试"},
+        {"align", "对齐", "flipForward", "前后翻转", ConfigType::Toggle, b(s.flipForward), "", "", "对不齐时试试"},
+        {"align", "调试", "debugText", "显示调试信息", ConfigType::Toggle, b(s.debugText), "", "", ""},
+        {"align", "调试", "dump", "导出调试数据", ConfigType::Button, "", "", "", "发给开发者"},
+        {"align", "调试", "dumpToggle", "按钮没反应时：拨一下这个开关也会导出", ConfigType::Toggle, "false", "", "", ""},
+    };
+
+    pl::modmenu::ModuleBuilder menu(kModuleId, "Lamium 投影");
+    menu.modId(mSelf.getId())
         .description("把 .mcstructure 结构投影到世界里，照着搭建。结构文件放在：" + schematicsDir().string() +
                      "；材质包（.zip/.mcpack 或 png 图片）放在：" + (mSelf.getDataDir() / "textures").string())
         .defaultEnabled(true)
         .onToggle([](std::string_view, bool on) { instance().mModuleOn = on; })
         .onConfigChanged([](std::string_view id, std::string_view key, std::string_view value) {
           if (id == kModuleId) instance().onConfig(key, value);
-        })
-        .config("ghostStyle", "缺的方块显示成", ConfigType::Radio, std::to_string(s.ghostStyle),
-                "线框,带材质的半透明方块")
-        .config("ghostDetail", "材质细节（越细越慢）", ConfigType::Radio,
-                std::to_string(s.ghostDetail <= 0 ? 0 : s.ghostDetail >= 16 ? 4 : s.ghostDetail >= 4 ? 3 : s.ghostDetail),
-                "自动（近处 16×16，远处变粗）,1×1（纯色）,2×2,4×4,16×16（原版像素，只画最近几个）")
-        .config("ghostAlpha", "材质方块不透明度", ConfigType::SliderFloat, std::to_string(s.ghostAlpha), "0.1", "1")
-        .config("gl3d", "3D 绘制材质方块（清楚、不限数量；不正常就关掉）", ConfigType::Toggle, b(s.gl3d))
-        .config("gl3dLag", "3D 画面延迟（帧）：转视角时方块超前就调大，落后就调小", ConfigType::SliderInt,
-                std::to_string(s.gl3dLag), "0", "4")
-        .config("preview", "显示右上角结构预览", ConfigType::Toggle, b(s.preview))
-        .config("materials", "显示材料清单（跟着分层设置）", ConfigType::Toggle, b(s.materials))
-        .config("showTarget", "显示准星指向的方块和材质", ConfigType::Toggle, b(s.showTarget))
-        .config("chineseNames", "方块名称用中文", ConfigType::Toggle, b(s.chineseNames))
-        .config("showExtra", "标出多余的方块（结构里是空气的位置）", ConfigType::Toggle, b(s.showExtra))
-        .config("showPanel", "显示左上角信息面板", ConfigType::Toggle, b(s.showPanel))
-        .config("locked", "锁定投影位置（确认好位置后打开，防止误改位置/旋转/镜像/文件）", ConfigType::Toggle,
-                b(s.locked))
-        .config("autoSelect", "半自动：准星对着要放的格子时，自动把对应方块拿到手上", ConfigType::Toggle,
-                b(s.autoSelect))
-        .config("printer", "打印机：自动放好身边缺的方块（用背包里的材料，方向按投影）", ConfigType::Toggle,
-                b(s.printer))
-        .config("printerSpeed", "打印机速度（每秒方块）", ConfigType::SliderInt, std::to_string(s.printerSpeed), "1",
-                "20")
-        .config("reach", "打印机距离（格，从眼睛算）", ConfigType::SliderFloat, std::to_string(s.reach), "2", "6")
-        .config("paste", "一键粘贴整个投影（直接改世界，按两次确认，先备份存档）", ConfigType::Button)
-        .config("pasteStop", "停止粘贴", ConfigType::Button)
-        .config("pasteAir", "粘贴时清掉多余方块（结构里是空气的位置）", ConfigType::Toggle, b(s.pasteAir))
-        .config("file", "结构文件", ConfigType::Radio, std::to_string(fileIndex), fileOptions)
-        .config("rescan", "重新扫描文件夹（结构文件和导入的材质）", ConfigType::Button)
-        .config("x", "位置 X", ConfigType::Text, std::to_string(p.origin.x))
-        .config("y", "位置 Y", ConfigType::Text, std::to_string(p.origin.y))
-        .config("z", "位置 Z", ConfigType::Text, std::to_string(p.origin.z))
-        .config("rot", "旋转", ConfigType::Radio, std::to_string(p.transform.rot), "0°,90°,180°,270°")
-        .config("mirrorX", "左右镜像 (X)", ConfigType::Toggle, b(p.transform.mirrorX))
-        .config("mirrorZ", "前后镜像 (Z)", ConfigType::Toggle, b(p.transform.mirrorZ))
-        .config("layerMode", "分层显示", ConfigType::Radio, std::to_string(int(p.layerMode)),
-                "全部,只显示一层,这一层及以下")
-        .config("layerUp", "上一层 ▲", ConfigType::Button)
-        .config("layerDown", "下一层 ▼", ConfigType::Button)
-        .config("layer", "层（从下往上，0 开始）", ConfigType::SliderInt,
-                std::to_string(std::min(p.layer, mLayerMax.load())), "0", std::to_string(mLayerMax.load()))
-        .config("moveHere", "把投影移到我脚下", ConfigType::Button)
-        .config("radius", "显示范围（格）", ConfigType::SliderInt, std::to_string(s.radius), "4", "48")
-        .config("lineWidth", "线宽", ConfigType::SliderFloat, std::to_string(s.lineWidth), "1", "6")
-        .config("alignTest", "对齐测试：框出脚下的方块", ConfigType::Toggle, b(s.alignTest))
-        .config("fovSource", "FOV 来源（看左上角“投影候选”）", ConfigType::Radio, std::to_string(s.fovSource),
-                "自动,手动（下面的滑块）,候选1,候选2,候选3,候选4,候选5,候选6")
-        .config("fov", "手动 FOV（纵向，度）", ConfigType::SliderInt,
-                std::to_string(int(std::lround(s.fovY))), "30", "170")
-        .config("fovHorizontal", "对不齐时试试：FOV 按水平计算", ConfigType::Toggle, b(s.fovHorizontal))
-        .config("flipForward", "对不齐时试试：前后翻转", ConfigType::Toggle, b(s.flipForward))
-        .config("debugText", "显示调试信息", ConfigType::Toggle, b(s.debugText))
-        .config("dump", "导出调试数据（发给开发者）", ConfigType::Button)
-        .config("dumpToggle", "按钮没反应时：拨一下这个开关也会导出", ConfigType::Toggle, "false")
-        .registerModule();
+        });
+    using pl::modmenu::ConfigControlTypeV2;
+    pl::modmenu::ConfigSchemaBuilder schema;
+    schema.category("place", "结构与位置", "选文件，摆好位置和方向")
+        .category("layer", "分层", "一层一层地搭")
+        .category("view", "显示", "缺的方块怎么画，屏幕上显示什么")
+        .category("build", "建造", "自动拿方块、打印机、一键粘贴")
+        .category("align", "对齐与调试", "投影和游戏画面对不齐时用")
+        .defaultCategory("place");
+    std::unordered_map<std::string, std::vector<std::string>> choices;
+    for (const auto &it : items) {
+      const bool choice = it.type == ConfigType::Radio;
+      const bool slider = it.type == ConfigType::SliderInt || it.type == ConfigType::SliderFloat;
+      menu.config(it.key, it.hint.empty() ? it.title : it.title + "（" + it.hint + "）", it.type, it.value,
+                  choice || slider ? it.min : "", slider ? it.max : "");
+      pl::modmenu::ConfigNodeV2 node;
+      node.id = it.key;
+      node.key = it.key;
+      node.category = it.category;
+      node.section = it.section;
+      node.title = it.title;
+      node.description = it.hint;
+      node.type = it.type == ConfigType::Toggle        ? ConfigControlTypeV2::Toggle
+                  : it.type == ConfigType::SliderInt   ? ConfigControlTypeV2::SliderInt
+                  : it.type == ConfigType::SliderFloat ? ConfigControlTypeV2::SliderFloat
+                  : it.type == ConfigType::Text        ? ConfigControlTypeV2::Text
+                  : it.type == ConfigType::Button      ? ConfigControlTypeV2::Button
+                                                       : ConfigControlTypeV2::Choice;
+      if (it.type != ConfigType::Button) {
+        node.defaultValue = it.value;
+        node.currentValue = it.value;
+        node.hasCurrentValue = true;
+      }
+      if (slider) {
+        node.minValue = it.min;
+        node.maxValue = it.max;
+      }
+      if (choice) {
+        auto &labels = choices[it.key];
+        std::string_view rest = it.min;
+        while (!rest.empty()) {
+          const auto comma = rest.find(',');
+          labels.emplace_back(rest.substr(0, comma));
+          rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 1);
+        }
+        for (std::size_t i = 0; i < labels.size(); i++) {
+          pl::modmenu::ConfigOptionV2 option;
+          option.value = std::to_string(i);
+          option.label = labels[i];
+          node.options.push_back(std::move(option));
+        }
+        node.choiceStyle = labels.size() > 4 ? pl::modmenu::ConfigChoiceStyleV2::Dropdown
+                                             : pl::modmenu::ConfigChoiceStyleV2::Segmented;
+      }
+      schema.node(std::move(node));
+    }
+    {
+      std::lock_guard lock(mMutex);
+      mChoiceLabels = std::move(choices);
+    }
+    if (!menu.registerModule()) return false;
+    // Looked up at run time: a launcher without category pages still loads the mod, with the plain list.
+    using SetSchemaFn = bool (*)(std::string_view, std::string_view);
+    static const auto setSchema = reinterpret_cast<SetSchemaFn>(dlsym(
+        RTLD_DEFAULT, "_ZN2pl7modmenu19setConfigSchemaJsonENSt6__ndk117basic_string_viewIcNS1_11char_traitsIcEEEES5_"));
+    if (!setSchema || !setSchema(kModuleId, schema.toJson()))
+      mSelf.getLogger().warn("Category menu not taken; the plain list stays");
+    return true;
   }
 
   /** Whether a menu value differs from the placement now (the menu may send back what it shows). mMutex held. */
@@ -358,6 +454,15 @@ private:
 
   void onConfig(std::string_view key, std::string_view value) {
     mSelf.getLogger().info("Config {} = {}", key, value);
+    // A choice comes back as its number; should a menu send the label instead, turn it into the number.
+    std::string choiceIndex;
+    if (!parseInt(value)) {
+      std::lock_guard lock(mMutex);
+      if (auto it = mChoiceLabels.find(std::string(key)); it != mChoiceLabels.end())
+        for (std::size_t i = 0; i < it->second.size(); i++)
+          if (it->second[i] == value) choiceIndex = std::to_string(i);
+    }
+    if (!choiceIndex.empty()) value = choiceIndex;
     if (key == "rescan") {
       mRescan = true; // re-registering from inside the callback is unsafe; the worker does it
       return;
