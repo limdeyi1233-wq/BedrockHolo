@@ -18,6 +18,7 @@ add_library(lamium_core STATIC
     src/render/Shapes.cpp
     src/game/CameraScan.cpp
     src/game/Memory.cpp
+    src/game/ItemNbt.cpp
     src/game/BlockTag.cpp
     src/assets/Zip.cpp
     src/assets/BrArchive.cpp

@@ -15,6 +15,7 @@
 #include "assets/Zip.h"
 #include "assets/BrArchive.h"
 #include "game/BlockReader.h"
+#include "game/ItemNbt.h"
 #include "game/Memory.h"
 #include "render/Projection.h"
 #include "render/Shapes.h"
@@ -478,6 +479,68 @@ static void testVerify() {
         CellStatus::Correct);
 }
 
+// Stand-ins with the game's RTTI names, for the NBT reader.
+struct CompoundTag { virtual ~CompoundTag() = default; };
+struct ListTag { virtual ~ListTag() = default; };
+struct StringTag { virtual ~StringTag() = default; };
+struct ByteTag { virtual ~ByteTag() = default; };
+
+static void testItemNbt() {
+  auto vptrOf = [](const auto &o) { std::uint64_t v; std::memcpy(&v, &o, 8); return v; };
+  const CompoundTag compound;
+  const ListTag list;
+  const StringTag string;
+  const ByteTag byte;
+  // libc++ layouts: a map node is left, right, parent, colour, key (std::string), value (the Tag, in a variant).
+  struct Node { std::uint64_t w[14]{}; };
+  struct Object { std::uint64_t w[4]{}; };
+  auto shortString = [](std::uint64_t *at, const char *text) {
+    auto *b = reinterpret_cast<unsigned char *>(at);
+    const auto n = std::strlen(text);
+    b[0] = static_cast<unsigned char>(n << 1);
+    std::memcpy(b + 1, text, n + 1);
+  };
+  auto key = [&](Node &node, const char *k) { shortString(&node.w[4], k); };
+  auto makeCompound = [&](Object &o, Node *root, int size) {
+    o.w[0] = vptrOf(compound);
+    o.w[2] = reinterpret_cast<std::uint64_t>(root);
+    o.w[3] = std::uint64_t(size);
+  };
+  // Two shulker entries: 30 stone, 12 oak planks (names with and without the namespace).
+  Node name[2], count[2];
+  Object entry[2];
+  const char *names[] = {"minecraft:stone", "oak_planks"};
+  const unsigned char counts[] = {30, 12};
+  for (int i = 0; i < 2; i++) {
+    key(name[i], "Name");
+    name[i].w[7] = vptrOf(string);
+    shortString(&name[i].w[8], names[i]);
+    key(count[i], "Count");
+    count[i].w[7] = vptrOf(byte);
+    reinterpret_cast<unsigned char *>(&count[i].w[8])[0] = counts[i];
+    name[i].w[0] = reinterpret_cast<std::uint64_t>(&count[i]); // Count < Name: the left child
+    makeCompound(entry[i], &name[i], 2);
+  }
+  std::uint64_t pointers[2] = {reinterpret_cast<std::uint64_t>(&entry[0]), reinterpret_cast<std::uint64_t>(&entry[1])};
+  Node items;
+  key(items, "Items");
+  items.w[7] = vptrOf(list);
+  items.w[8] = reinterpret_cast<std::uint64_t>(&pointers[0]);
+  items.w[9] = reinterpret_cast<std::uint64_t>(&pointers[2]);
+  Object user;
+  makeCompound(user, &items, 1);
+
+  game::ReadableMap map;
+  map.load();
+  std::unordered_map<std::string, int> got;
+  CHECK(game::addContainedItems(map, reinterpret_cast<std::uintptr_t>(&user), got) == 2);
+  CHECK(got["minecraft:stone"] == 30 && got["minecraft:oak_planks"] == 12);
+  // Not a CompoundTag, or no "Items": nothing.
+  CHECK(game::addContainedItems(map, reinterpret_cast<std::uintptr_t>(&entry[0]) + 8, got) == 0);
+  CHECK(game::addContainedItems(map, reinterpret_cast<std::uintptr_t>(&entry[0]), got) == 0);
+  CHECK(got.size() == 2);
+}
+
 static void testMemory() {
   game::ReadableMap map;
   map.load();
@@ -828,6 +891,7 @@ int main(int argc, char **argv) {
   testBrArchive();
   testVerify();
   testMemory();
+  testItemNbt();
   testRay();
   testParse();
   testTransforms();

@@ -17,6 +17,7 @@
 #include "game/BlockReader.h"
 #include "game/BlockTag.h"
 #include "game/GameModule.h"
+#include "game/ItemNbt.h"
 #include "game/Memory.h"
 #include "schematic/Verify.h"
 
@@ -176,6 +177,7 @@ struct Server {
   Clock::time_point lastTick{};
   std::uint64_t ticks = 0, nextDiscover = 0;
   ReadableMap map;
+  std::uint64_t mapReload = 0; // tick from which the map is read again (shulker box contents)
   bool found = false;
   // paths from the player
   std::vector<std::size_t> sourcePath; // fields followed to the BlockSource
@@ -813,8 +815,20 @@ void serverTick(void *self) {
   std::shared_ptr<InventoryCounts> carried;
   if (S.inventory && S.ticks % 10 == 0) { // for the materials list: what is collected already
     carried = std::make_shared<InventoryCounts>();
-    for (const auto &slot : readInventory())
-      if (!slot.item.empty()) (*carried)[slot.item] += slot.count;
+    for (const auto &slot : readInventory()) {
+      if (slot.item.empty()) continue;
+      (*carried)[slot.item] += slot.count;
+      // A shulker box counts with what is inside: its user data (right after the item) lists the items.
+      // ItemStackBase: item, user data, block, aux (short), count, valid: the layout found checks out.
+      if (endsWith(slot.item, "shulker_box") && gCode.stackValidOff == gCode.stackItemOff + 19) {
+        if (S.ticks >= S.mapReload) {
+          S.map.load();
+          S.mapReload = S.ticks + 40;
+        }
+        const auto user = S.map.read<std::uintptr_t>(slot.stack + gCode.stackItemOff + 8);
+        if (user && *user) addContainedItems(S.map, *user, *carried);
+      }
+    }
   }
 
   std::lock_guard lock(gMutex);
