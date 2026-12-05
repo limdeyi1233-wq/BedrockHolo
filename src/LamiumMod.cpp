@@ -39,7 +39,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.6.0";
+constexpr const char *kVersion = "0.7.0";
 constexpr const char *kModuleId = "lamium.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -236,6 +236,11 @@ private:
         .onConfigChanged([](std::string_view id, std::string_view key, std::string_view value) {
           if (id == kModuleId) instance().onConfig(key, value);
         })
+        .config("ghostStyle", "缺的方块显示成", ConfigType::Radio, std::to_string(s.ghostStyle),
+                "线框,带材质的半透明方块")
+        .config("ghostDetail", "材质细节（越细越慢）", ConfigType::Radio,
+                std::to_string(s.ghostDetail >= 4 ? 2 : s.ghostDetail - 1), "1×1（纯色）,2×2,4×4")
+        .config("ghostAlpha", "材质方块不透明度", ConfigType::SliderFloat, std::to_string(s.ghostAlpha), "0.1", "1")
         .config("preview", "显示右上角结构预览", ConfigType::Toggle, b(s.preview))
         .config("materials", "显示材料清单（跟着分层设置）", ConfigType::Toggle, b(s.materials))
         .config("showTarget", "显示准星指向的方块和材质", ConfigType::Toggle, b(s.showTarget))
@@ -327,6 +332,12 @@ private:
       if (auto v = parseInt(value)) p.transform.rot = *v & 3;
     } else if (key == "showTarget") {
       mSettings.showTarget = parseBool(value);
+    } else if (key == "ghostStyle") {
+      if (auto v = parseInt(value)) mSettings.ghostStyle = std::clamp(*v, 0, 1);
+    } else if (key == "ghostDetail") {
+      if (auto v = parseInt(value)) mSettings.ghostDetail = *v >= 2 ? 4 : *v + 1;
+    } else if (key == "ghostAlpha") {
+      mSettings.ghostAlpha = std::clamp(float(std::atof(std::string(value).c_str())), 0.1f, 1.0f);
     } else if (key == "locked") {
       mSettings.locked = parseBool(value);
       mNotice = mSettings.locked ? "投影位置已锁定" : "投影位置已解锁";
@@ -796,6 +807,7 @@ private:
       int d2;
       int priority; // 0 drawn first
       std::uint32_t color;
+      int palette;
     };
     using schematic::CellStatus;
     std::unordered_map<std::uint64_t, const Check *> byPos;
@@ -847,7 +859,7 @@ private:
       }
       if (proj.depth({c.x + 0.5, c.y + 0.5, c.z + 0.5}) < -1.0) continue;
       const int dx = c.x - cx, dy = c.y - cy, dz = c.z - cz;
-      cells.push_back({c.x, c.y, c.z, dx * dx + dy * dy + dz * dz, priority, color});
+      cells.push_back({c.x, c.y, c.z, dx * dx + dy * dy + dz * dz, priority, color, c.palette});
     }
     std::sort(cells.begin(), cells.end(), [](const Cell &a, const Cell &b) {
       return a.priority != b.priority ? a.priority < b.priority : a.d2 < b.d2;
@@ -861,8 +873,16 @@ private:
              (std::uint64_t(std::uint32_t(z - o.z) & 0xFFFFF) << 2) | std::uint64_t(axis);
     };
     const std::size_t limit = kMaxCommands - std::min(kMaxCommands, std::size_t(400)); // leave room for preview/text
+    const bool textured = s.ghostStyle == 1;
+    if (textured) {
+      std::size_t outlined = 0; // wrong / extra blocks keep their outlines: leave room for them
+      for (const auto &cell : cells) outlined += cell.priority == 0;
+      const std::size_t reserve = std::min<std::size_t>(outlined * 8, 1200);
+      drawGhostBlocks(out, s, proj, c.eye, cells, limit > reserve ? limit - reserve : 0);
+    }
     std::size_t boxes = 0;
     for (const auto &cell : cells) {
+      if (textured && cell.priority != 0) continue; // drawn as blocks
       if (out.size() >= limit || boxes >= std::size_t(s.maxBoxes)) break;
       boxes++;
       const int X = cell.x, Y = cell.y, Z = cell.z;
@@ -878,6 +898,98 @@ private:
         if (auto l = proj.segment(a, b)) line(out, *l, cell.color, cell.priority == 0 ? lw : std::max(1.0f, lw - 1));
       }
     }
+  }
+
+  /**
+   * Missing blocks as see-through blocks coloured from their textures: each face toward the camera, split into
+   * detail x detail pieces of two triangles. Nearest cells first until `budget` commands, painted far to near.
+   */
+  template <class CellT>
+  void drawGhostBlocks(std::vector<DrawCommand> &out, const Settings &s, const render::Projector &proj,
+                       const render::Vec3 &eye, const std::vector<CellT> &cells, std::size_t budget) {
+    const int d = std::clamp(s.ghostDetail, 1, 4);
+    const float alpha = std::clamp(s.ghostAlpha, 0.1f, 1.0f);
+    std::unordered_set<std::uint64_t> ghosts;
+    for (const auto &c : cells)
+      if (c.priority != 0) ghosts.insert(game::packPos(c.x, c.y, c.z));
+    struct Face {
+      int dx, dy, dz;             // outward normal
+      double ox, oy, oz;          // corner the texture's top-left sits on (offset from the cell's min corner)
+      double ux, uy, uz, vx, vy, vz; // texture right and down
+      game::BlockFace kind;
+      float shade;
+    };
+    static constexpr Face kFaces[6] = {
+        {0, 1, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, game::BlockFace::Up, 1.0f},
+        {0, -1, 0, 0, 0, 1, 1, 0, 0, 0, 0, -1, game::BlockFace::Down, 0.5f},
+        {0, 0, -1, 1, 1, 0, -1, 0, 0, 0, -1, 0, game::BlockFace::Side, 0.8f},
+        {0, 0, 1, 0, 1, 1, 1, 0, 0, 0, -1, 0, game::BlockFace::Side, 0.8f},
+        {-1, 0, 0, 0, 1, 0, 0, 0, 1, 0, -1, 0, game::BlockFace::Side, 0.6f},
+        {1, 0, 0, 1, 1, 1, 0, 0, -1, 0, -1, 0, game::BlockFace::Side, 0.6f},
+    };
+    std::unordered_map<int, std::vector<std::uint32_t>> colorCache; // palette * 3 + face kind
+    auto colorsFor = [&](int palette, game::BlockFace kind) -> const std::vector<std::uint32_t> & {
+      const int key = palette * 3 + int(kind);
+      auto it = colorCache.find(key);
+      if (it == colorCache.end()) {
+        auto colors = palette >= 0 && std::size_t(palette) < mExpected.size()
+                          ? game::blockFaceColors(mExpected[std::size_t(palette)].name, kind, d)
+                          : std::vector<std::uint32_t>{};
+        if (colors.size() != std::size_t(d * d)) colors.assign(std::size_t(d * d), kGhost); // no texture
+        it = colorCache.emplace(key, std::move(colors)).first;
+      }
+      return it->second;
+    };
+    std::vector<std::vector<DrawCommand>> perCell;
+    std::size_t used = out.size(), drawn = 0;
+    std::vector<DrawCommand> tris;
+    for (const auto &cell : cells) {
+      if (cell.priority == 0) continue;
+      if (drawn >= std::size_t(s.maxBoxes)) break;
+      tris.clear();
+      for (const auto &f : kFaces) {
+        if (ghosts.count(game::packPos(cell.x + f.dx, cell.y + f.dy, cell.z + f.dz))) continue; // inner face
+        const double cxm = cell.x + 0.5 + 0.5 * f.dx, cym = cell.y + 0.5 + 0.5 * f.dy, czm = cell.z + 0.5 + 0.5 * f.dz;
+        if ((eye.x - cxm) * f.dx + (eye.y - cym) * f.dy + (eye.z - czm) * f.dz <= 0) continue; // faces away
+        const auto &colors = colorsFor(cell.palette, f.kind);
+        for (int j = 0; j < d; j++)
+          for (int i = 0; i < d; i++) {
+            const std::uint32_t texel = colors[std::size_t(j * d + i)];
+            const std::uint32_t a = texel >> 24;
+            if (a < 8) continue; // see-through part of the texture (glass)
+            auto at = [&](double u, double v) {
+              return render::Vec3{cell.x + f.ox + f.ux * u + f.vx * v, cell.y + f.oy + f.uy * u + f.vy * v,
+                                  cell.z + f.oz + f.uz * u + f.vz * v};
+            };
+            const double u0 = double(i) / d, u1 = double(i + 1) / d, v0 = double(j) / d, v1 = double(j + 1) / d;
+            const auto poly = proj.polygon({at(u0, v0), at(u1, v0), at(u1, v1), at(u0, v1)});
+            if (poly.size() < 3) continue;
+            auto channel = [&](int shift) { return std::uint32_t(float((texel >> shift) & 255) * f.shade); };
+            const std::uint32_t outA = std::uint32_t(255.0f * alpha * (0.35f + 0.65f * float(a) / 255.0f));
+            const std::uint32_t color = outA << 24 | channel(16) << 16 | channel(8) << 8 | channel(0);
+            for (std::size_t k = 1; k + 1 < poly.size(); k++) {
+              DrawCommand t;
+              t.type = DrawCommandType::TriangleFilled;
+              t.x = poly[0][0];
+              t.y = poly[0][1];
+              t.w = poly[k][0];
+              t.h = poly[k][1];
+              t.x3 = poly[k + 1][0];
+              t.y3 = poly[k + 1][1];
+              t.color = color;
+              tris.push_back(std::move(t));
+            }
+          }
+      }
+      if (tris.empty()) continue;
+      if (used + tris.size() > budget) break;
+      used += tris.size();
+      drawn++;
+      perCell.push_back(tris);
+    }
+    // Far to near, so nearer blocks paint over farther ones.
+    for (auto it = perCell.rbegin(); it != perCell.rend(); ++it)
+      for (auto &t : *it) out.push_back(std::move(t));
   }
 
   /** Expected palette with the placement's turned / mirrored states. */

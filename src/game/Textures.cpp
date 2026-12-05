@@ -12,6 +12,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <span>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -54,6 +55,7 @@ struct Library {
   // Image files by name without folder and extension ("glass_white"): imported ones, then any in the APKs.
   std::unordered_map<std::string, FileRef> imported, inApk;
   std::unordered_map<std::string, std::string> icons; // block name -> image id ("" = none)
+  std::unordered_map<std::string, std::vector<std::uint32_t>> faces; // "name|face|d" -> colours (empty = none)
   std::string status = "材质：未加载";
   std::string apkImages;  // what image files the APK has under textures/blocks, for the debug text
   std::string report; // one line per APK looked at, for the debug file
@@ -283,8 +285,14 @@ void load(Library &lib) {
   if (apks.empty()) lib.report += "没有找到任何 APK\n";
 }
 
-/** Texture key of a block's side (or the first face given). */
-std::optional<std::string> textureKey(const Library &lib, const std::string &shortName) {
+using Faces = std::span<const char *const>;
+constexpr const char *kSideFaces[] = {"side", "north", "south", "east", "west", "up"};
+constexpr const char *kUpFaces[] = {"up", "side", "north", "down"};
+constexpr const char *kDownFaces[] = {"down", "side", "north", "up"};
+
+/** Texture key of a block's face: the first of `faces` it names, else any. */
+std::optional<std::string> textureKey(const Library &lib, const std::string &shortName,
+                                      Faces faces = kSideFaces) {
   const json *entry = nullptr;
   for (const auto &k : {shortName, "minecraft:" + shortName})
     if (auto it = lib.blocks.find(k); it != lib.blocks.end() && it->is_object()) entry = &*it;
@@ -295,7 +303,7 @@ std::optional<std::string> textureKey(const Library &lib, const std::string &sho
   if (!tex) return std::nullopt;
   if (tex->is_string()) return tex->get<std::string>();
   if (tex->is_object()) {
-    for (const char *face : {"side", "north", "south", "east", "west", "up"})
+    for (const char *face : faces)
       if (auto it = tex->find(face); it != tex->end() && it->is_string()) return it->get<std::string>();
     for (auto it = tex->begin(); it != tex->end(); ++it)
       if (it->is_string()) return it->get<std::string>();
@@ -373,6 +381,16 @@ std::string whereIs(const Library &lib, const std::string &path) {
   return out.empty() ? "（APK 里也没有同名文件）" : "（APK 里有：" + out + "）";
 }
 
+/** The texture of a block face, looked up like the icons are. */
+std::optional<assets::Image> faceImage(const Library &lib, const std::string &shortName, BlockFace face) {
+  Miss miss = Miss::None;
+  const Faces order = face == BlockFace::Up ? Faces(kUpFaces) : face == BlockFace::Down ? Faces(kDownFaces) : Faces(kSideFaces);
+  if (auto key = textureKey(lib, shortName, order))
+    if (auto path = texturePath(lib, *key))
+      if (auto img = loadTexture(lib, *path, miss)) return img;
+  return loadTexture(lib, "textures/blocks/" + shortName, miss);
+}
+
 std::set<std::string> gRegistered; // image ids given to the overlay (it refuses an id twice)
 
 std::string makeIcon(Library &lib, const std::string &blockName) {
@@ -446,6 +464,19 @@ std::string blockIcon(const std::string &blockName) {
   auto id = makeIcon(gLib, blockName);
   gLib.icons.emplace(blockName, id);
   return id;
+}
+
+std::vector<std::uint32_t> blockFaceColors(const std::string &blockName, BlockFace face, int detail) {
+  std::lock_guard lock(gMutex);
+  if (!gLib.loaded) load(gLib);
+  std::string shortName = blockName;
+  if (auto c = shortName.find(':'); c != std::string::npos) shortName.erase(0, c + 1);
+  const std::string key = shortName + "|" + std::to_string(int(face)) + "|" + std::to_string(detail);
+  if (auto it = gLib.faces.find(key); it != gLib.faces.end()) return it->second;
+  std::vector<std::uint32_t> colors;
+  if (auto img = faceImage(gLib, shortName, face)) colors = assets::texelGrid(*img, detail);
+  gLib.faces.emplace(key, colors);
+  return colors;
 }
 
 std::string texturesStatus() {

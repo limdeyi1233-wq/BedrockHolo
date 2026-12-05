@@ -69,4 +69,32 @@ Image iconFrom(const Image &t, int size) {
   return out;
 }
 
+std::vector<std::uint32_t> texelGrid(const Image &t, int d) {
+  std::vector<std::uint32_t> out;
+  const int side = std::min(t.width, t.height);
+  if (d <= 0 || side <= 0) return out;
+  out.reserve(std::size_t(d) * std::size_t(d));
+  for (int cy = 0; cy < d; cy++)
+    for (int cx = 0; cx < d; cx++) {
+      const int x0 = cx * side / d, x1 = std::max(x0 + 1, (cx + 1) * side / d);
+      const int y0 = cy * side / d, y1 = std::max(y0 + 1, (cy + 1) * side / d);
+      std::uint64_t r = 0, g = 0, b = 0, weight = 0, alpha = 0, n = 0;
+      for (int y = y0; y < y1; y++)
+        for (int x = x0; x < x1; x++) {
+          const std::uint8_t *p = &t.rgba[(std::size_t(y) * std::size_t(t.width) + std::size_t(x)) * 4];
+          r += std::uint64_t(p[0]) * p[3];
+          g += std::uint64_t(p[1]) * p[3];
+          b += std::uint64_t(p[2]) * p[3];
+          weight += p[3];
+          alpha += p[3];
+          n++;
+        }
+      const std::uint32_t a = std::uint32_t(alpha / n);
+      const std::uint32_t R = weight ? std::uint32_t(r / weight) : 0, G = weight ? std::uint32_t(g / weight) : 0,
+                          B = weight ? std::uint32_t(b / weight) : 0;
+      out.push_back(a << 24 | R << 16 | G << 8 | B);
+    }
+  return out;
+}
+
 } // namespace lamium::assets

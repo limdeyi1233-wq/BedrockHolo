@@ -219,6 +219,20 @@ static void testProjection() {
   cam.height = 500;
   cam.fovYDeg = 90;
   {
+    render::Projector p(cam);
+    // A unit square straight ahead: four corners around the centre.
+    auto sq = p.polygon({{-1, -1, 10}, {1, -1, 10}, {1, 1, 10}, {-1, 1, 10}});
+    CHECK(sq.size() == 4);
+    for (const auto &v : sq) CHECK(std::fabs(v[0] - 500) <= 26 && std::fabs(v[1] - 250) <= 26);
+    // Wholly behind: nothing.
+    CHECK(p.polygon({{-1, -1, -5}, {1, -1, -5}, {1, 1, -5}}).empty());
+    // A floor quad running from behind the eye to far ahead: cut at the near plane, kept inside the margin.
+    auto floor = p.polygon({{-50, -1, -20}, {50, -1, -20}, {50, -1, 80}, {-50, -1, 80}}, 64);
+    CHECK(floor.size() >= 3);
+    for (const auto &v : floor)
+      CHECK(v[0] >= -64.01f && v[0] <= 1064.01f && v[1] >= -64.01f && v[1] <= 564.01f);
+  }
+  {
     render::Projector p(cam); // yaw 0 looks to +Z
     auto c = p.point({0, 0, 10});
     CHECK(c && std::fabs((*c)[0] - 500) < 1e-3 && std::fabs((*c)[1] - 250) < 1e-3);
@@ -472,6 +486,15 @@ static void testZip(const char *dir) {
   CHECK(icon.rgba[4 * 4 + 1] == 255 && icon.rgba[4 * 4 + 0] == 0);
   CHECK(icon.rgba[(63u * 64u + 63u) * 4u + 2] == 0);
   CHECK(!assets::decodeImage(*hello));
+  // Top frame: red/green checker -> one cell averages to olive, alpha full; 2x2 keeps the checker mean too.
+  auto grid = assets::texelGrid(*img, 1);
+  CHECK(grid.size() == 1 && grid[0] >> 24 == 255 && ((grid[0] >> 16) & 255) == 127 && ((grid[0] >> 8) & 255) == 127 &&
+        (grid[0] & 255) == 0);
+  CHECK(assets::texelGrid(*img, 4).size() == 16);
+  // Half red, half invisible blue: the colour ignores the invisible pixels, the alpha does not.
+  assets::Image half{2, 2, {255, 0, 0, 255, 0, 0, 255, 0, 255, 0, 0, 255, 0, 0, 255, 0}};
+  auto g1 = assets::texelGrid(half, 1);
+  CHECK(g1.size() == 1 && g1[0] == 0x7FFF0000u);
 
   // Same archive with a wrapped (wrong) entry count in the end record: every entry is still found.
   std::ifstream in(std::string(dir) + "/sample.zip", std::ios::binary);

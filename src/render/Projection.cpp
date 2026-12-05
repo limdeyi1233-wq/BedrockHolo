@@ -100,6 +100,48 @@ std::optional<Line2> Projector::segment(const Vec3 &a, const Vec3 &b) const {
   return Line2{float(x0), float(y0), float(x1), float(y1)};
 }
 
+std::vector<std::array<float, 2>> Projector::polygon(const std::vector<Vec3> &corners, float margin) const {
+  // Sutherland–Hodgman: near plane in view space, then the four screen edges.
+  std::vector<Vec3> view, cut;
+  view.reserve(corners.size());
+  for (const auto &c : corners) view.push_back(toView(c));
+  for (std::size_t i = 0; i < view.size(); i++) {
+    const Vec3 &a = view[i], &b = view[(i + 1) % view.size()];
+    const bool ain = a.z >= kNear, bin = b.z >= kNear;
+    if (ain) cut.push_back(a);
+    if (ain != bin) {
+      const double t = (kNear - a.z) / (b.z - a.z);
+      cut.push_back({a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, kNear});
+    }
+  }
+  using P = std::array<double, 2>;
+  std::vector<P> poly, next;
+  for (const auto &v : cut)
+    poly.push_back({mCam.width / 2.0 + v.x / v.z * mFocal, mCam.height / 2.0 - v.y / v.z * mFocal});
+  const double lo[2] = {-margin, -margin}, hi[2] = {mCam.width + margin, mCam.height + margin};
+  for (int axis = 0; axis < 2 && !poly.empty(); axis++)
+    for (int side = 0; side < 2 && !poly.empty(); side++) {
+      const double edge = side ? hi[axis] : lo[axis];
+      auto inside = [&](const P &p) { return side ? p[axis] <= edge : p[axis] >= edge; };
+      next.clear();
+      for (std::size_t i = 0; i < poly.size(); i++) {
+        const P &a = poly[i], &b = poly[(i + 1) % poly.size()];
+        if (inside(a)) next.push_back(a);
+        if (inside(a) != inside(b)) {
+          const double t = (edge - a[axis]) / (b[axis] - a[axis]);
+          P q{a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t};
+          q[std::size_t(axis)] = edge;
+          next.push_back(q);
+        }
+      }
+      poly.swap(next);
+    }
+  std::vector<std::array<float, 2>> out;
+  if (poly.size() < 3) return out;
+  for (const auto &p : poly) out.push_back({float(p[0]), float(p[1])});
+  return out;
+}
+
 std::array<std::array<Vec3, 2>, 12> boxEdges(const Vec3 &a, const Vec3 &b) {
   const Vec3 c[8] = {{a.x, a.y, a.z}, {b.x, a.y, a.z}, {b.x, a.y, b.z}, {a.x, a.y, b.z},
                      {a.x, b.y, a.z}, {b.x, b.y, a.z}, {b.x, b.y, b.z}, {a.x, b.y, b.z}};

@@ -2,7 +2,9 @@
 #pragma once
 
 #include <filesystem>
+#include <cstdint>
 #include <string>
+#include <vector>
 
 namespace lamium::game {
 
@@ -20,6 +22,14 @@ void setTextureImportDir(const std::filesystem::path &dir);
 
 /** Read the game's and the imported textures again on the next icon request. */
 void reloadTextures();
+
+enum class BlockFace { Up, Down, Side };
+
+/**
+ * A block face's texture averaged to detail x detail colours (0xAARRGGBB, rows from the top-left); empty if
+ * the block has no texture. Cached per block, face and detail.
+ */
+std::vector<std::uint32_t> blockFaceColors(const std::string &blockName, BlockFace face, int detail);
 
 /** One line about where textures come from, for the debug text. */
 std::string texturesStatus();

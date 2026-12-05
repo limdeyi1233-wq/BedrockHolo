@@ -45,6 +45,9 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.showExtra = j.value("showExtra", s.showExtra);
   s.chineseNames = j.value("chineseNames", s.chineseNames);
   s.locked = j.value("locked", s.locked);
+  s.ghostStyle = std::clamp(j.value("ghostStyle", s.ghostStyle), 0, 1);
+  s.ghostDetail = std::clamp(j.value("ghostDetail", s.ghostDetail), 1, 4);
+  s.ghostAlpha = std::clamp(j.value("ghostAlpha", s.ghostAlpha), 0.1f, 1.0f);
   s.showTarget = j.value("showTarget", s.showTarget);
   return s;
 }
@@ -79,6 +82,9 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"showExtra", s.showExtra},
       {"chineseNames", s.chineseNames},
       {"locked", s.locked},
+      {"ghostStyle", s.ghostStyle},
+      {"ghostDetail", s.ghostDetail},
+      {"ghostAlpha", s.ghostAlpha},
       {"showTarget", s.showTarget},
   };
   std::error_code ec;

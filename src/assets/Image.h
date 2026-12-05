@@ -22,4 +22,10 @@ std::optional<std::vector<std::uint8_t>> inflateRaw(std::span<const std::uint8_t
 /** The top square of a texture (animated textures are vertical strips), scaled up without smoothing. */
 Image iconFrom(const Image &texture, int size);
 
+/**
+ * The top square of a texture averaged down to d x d cells, row by row from the top-left, as 0xAARRGGBB
+ * (straight alpha). A cell's colour is the mean of its visible pixels; its alpha is the mean alpha.
+ */
+std::vector<std::uint32_t> texelGrid(const Image &texture, int d);
+
 } // namespace lamium::assets

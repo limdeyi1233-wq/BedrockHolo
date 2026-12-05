@@ -38,6 +38,11 @@ public:
   [[nodiscard]] std::optional<Line2> segment(const Vec3 &a, const Vec3 &b) const;
   /** Screen position of a point in front of the camera. */
   [[nodiscard]] std::optional<std::array<float, 2>> point(const Vec3 &p) const;
+  /**
+   * A convex planar polygon on screen: clipped against the near plane, then against the screen grown by
+   * `margin` on every side (so no corner lands far off screen). Empty when nothing is visible.
+   */
+  [[nodiscard]] std::vector<std::array<float, 2>> polygon(const std::vector<Vec3> &corners, float margin = 64) const;
   /** Distance along the view direction (negative = behind). */
   [[nodiscard]] double depth(const Vec3 &p) const;
 
