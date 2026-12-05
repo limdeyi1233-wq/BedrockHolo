@@ -1,6 +1,7 @@
 #include "game/CameraProbe.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cinttypes>
 #include <cstdio>
@@ -64,6 +65,7 @@ std::uint64_t gLastProjectionScan = 0;
 int gProjectionMisses = 0; // full projection searches that found nothing; stop after a few (they cost frame time)
 std::vector<CameraBlock> gCandidates;
 CameraState gCamera;
+std::array<CameraState, 8> gHistory{}; // the last frames' cameras, by frame number modulo 8
 std::uint64_t gFrames = 0;
 std::uint64_t gLastScanFrame = 0;
 std::uint64_t gScans = 0;
@@ -301,6 +303,7 @@ void onFrame(void *self) {
   gCamera.zNear = b.zNear;
   gCamera.zFar = b.zFar;
   gCamera.frame = gFrames;
+  gHistory[gFrames % gHistory.size()] = gCamera;
   if (gFrames % 600 == 0) gMap.load(); // new allocations since the last scan
   blockReaderFrame(mem, gRegionLen, gMap, gModuleLo, gModuleHi, gCamera.position);
 }
@@ -362,6 +365,14 @@ bool installCameraProbe(std::string &status) {
 CameraState latestCamera() {
   std::lock_guard lock(gMutex);
   return gCamera;
+}
+
+CameraState cameraFramesAgo(int n) {
+  std::lock_guard lock(gMutex);
+  n = std::clamp(n, 0, int(gHistory.size()) - 1);
+  if (n == 0 || !gCamera.valid || gCamera.frame < std::uint64_t(n)) return gCamera;
+  const auto &old = gHistory[(gCamera.frame - std::uint64_t(n)) % gHistory.size()];
+  return old.valid && old.frame == gCamera.frame - std::uint64_t(n) ? old : gCamera;
 }
 
 CameraProbeInfo cameraProbeInfo() {

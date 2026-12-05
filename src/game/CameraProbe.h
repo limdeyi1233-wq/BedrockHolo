@@ -22,6 +22,9 @@ bool installCameraProbe(std::string &status);
 /** Latest camera; valid == false until a camera has been found. */
 CameraState latestCamera();
 
+/** The camera of n frames before the latest (the latest when that one is not kept): frames are prepared ahead. */
+CameraState cameraFramesAgo(int n);
+
 struct CameraProbeInfo {
   bool installed = false;
   bool inWorld = false;

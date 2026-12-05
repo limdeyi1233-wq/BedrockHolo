@@ -27,7 +27,7 @@ std::pair<std::string, int> itemFor(const BlockSpec &block);
 /**
  * Item the player holds to place a block, by game id: like itemFor, but with the item's own id where it
  * differs from the block's ("minecraft:redstone" for redstone_wire). {"", 0} also for blocks no item places
- * (liquids, fire, portals, piston heads).
+ * (flowing liquids, fire, portals, piston heads). Still water and lava: their buckets.
  */
 std::pair<std::string, int> heldItemFor(const BlockSpec &block);
 

@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstdio>
 #include <cstring>
 #include <string_view>
 #include <mutex>
@@ -322,6 +323,12 @@ struct SavedState {
 };
 
 /** Column-major matrix from the camera, the same projection as the overlay's (render::Projector). */
+struct Used { // what the last frame was drawn with, for the debug text
+  double fovDeg = 0, aspect = 0;
+  const char *aspectFrom = "";
+};
+Used gUsed;
+
 bool cameraMatrix(const CameraState &cam, const View &view, const double origin[3], int w, int h, float out[16]) {
   const double flip = view.flipForward ? -1.0 : 1.0;
   double f[3] = {cam.forward[0] * flip, cam.forward[1] * flip, cam.forward[2] * flip};
@@ -347,7 +354,11 @@ bool cameraMatrix(const CameraState &cam, const View &view, const double origin[
     horizontal = view.fovHorizontal;
   }
   fov = std::clamp(fov, 0.02, 3.12);
-  const double aspect = double(w) / h, t = 1.0 / std::tan(fov / 2);
+  // The overlay's aspect, which its outlines line up with; the surface's as a fallback.
+  const bool overlayAspect = view.overlayW > 0 && view.overlayH > 0;
+  const double aspect = overlayAspect ? double(view.overlayW) / view.overlayH : double(w) / h,
+               t = 1.0 / std::tan(fov / 2);
+  gUsed = {fov * 180.0 / kPi, aspect, overlayAspect ? "界面" : "画面"};
   const double fx = horizontal ? t : t / aspect, fy = horizontal ? t * aspect : t;
   constexpr double n = 0.05, far = 600.0;
   const double A = (far + n) / (far - n), B = -2 * far * n / (far - n);
@@ -457,7 +468,7 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
     view = gView;
   }
   if (!mesh || mesh->indices.empty() || !mesh->atlas || mesh->atlas->rgba.empty()) return;
-  const auto cam = latestCamera();
+  const auto cam = cameraFramesAgo(view.lagFrames);
   if (!cam.valid) return;
   // Menus: the world is not drawn and its camera stops changing (the last one stays valid).
   static std::uint64_t lastCamFrame = 0;
@@ -487,7 +498,14 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
   if (!ok && !gGL.prog) gGL.failed = true;
   if (ok) {
     gLastDrawMs = nowMs();
-    if (gFrames.fetch_add(1) == 0) setStatus("3D：正在绘制");
+    if (gFrames.fetch_add(1) % 30 == 0) {
+      char buf[400];
+      std::snprintf(buf, sizeof(buf),
+                    "3D：正在绘制 画面 %d×%d 界面 %.0f×%.0f 游戏视口 %d×%d FOV %.1f° 宽高比 %.3f（%s，游戏 %.3f） 延迟 %d 帧",
+                    w, h, double(view.overlayW), double(view.overlayH), saved.viewport[2], saved.viewport[3],
+                    gUsed.fovDeg, gUsed.aspect, gUsed.aspectFrom, double(cam.aspect), view.lagFrames);
+      setStatus(buf);
+    }
   }
 }
 

@@ -22,6 +22,12 @@ bool isReplaceable(std::string_view name);
 /** Rails: the game turns them toward their neighbours when it places them, so they may need setting again. */
 bool isRail(std::string_view name);
 
+/** "water" for water and flowing_water, "lava" for lava and flowing_lava, else empty. */
+std::string_view liquidFamily(std::string_view name);
+
+/** A still liquid block (liquid_depth 0): what a bucket places. */
+bool isLiquidSource(const BlockSpec &b);
+
 /** States that change by themselves in the world (leaf decay, updates), never compared. */
 bool isVolatileState(std::string_view key);
 

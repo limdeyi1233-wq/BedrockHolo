@@ -427,6 +427,19 @@ static void testVerify() {
   leaves.name = "minecraft:oak_leaves";
   leaves.states["persistent_bit"] = 1;
   CHECK(schematic::compareBlock(leaves, "minecraft:oak_leaves", {{"persistent_bit", 0}}) == CellStatus::Correct);
+  // Still water and lava are built with buckets: air there is missing, flowing water too.
+  schematic::BlockSpec water{"minecraft:water", {{"liquid_depth", 0}}};
+  CHECK(schematic::isLiquidSource(water) && schematic::isLiquidSource({"minecraft:lava", {}}));
+  CHECK(!schematic::isLiquidSource({"minecraft:flowing_water", {{"liquid_depth", 3}}}));
+  CHECK(schematic::compareBlock(water, "minecraft:air", {}) == CellStatus::Missing);
+  CHECK(schematic::compareBlock(water, "minecraft:water", {{"liquid_depth", 0}}) == CellStatus::Correct);
+  CHECK(schematic::compareBlock(water, "minecraft:flowing_water", {{"liquid_depth", 0}}) == CellStatus::Correct);
+  CHECK(schematic::compareBlock(water, "minecraft:flowing_water", {{"liquid_depth", 2}}) == CellStatus::Missing);
+  CHECK(schematic::compareBlock(water, "minecraft:lava", {{"liquid_depth", 0}}) == CellStatus::Missing);
+  CHECK(schematic::compareBlock(water, "minecraft:stone", {}) == CellStatus::WrongBlock);
+  // Flowing liquid in the structure: whatever flows there, nothing to place.
+  CHECK(schematic::compareBlock({"minecraft:flowing_water", {{"liquid_depth", 3}}}, "minecraft:air", {}) ==
+        CellStatus::Correct);
 }
 
 static void testMemory() {
@@ -635,7 +648,13 @@ void testHeldItem() {
   CHECK(item("minecraft:spruce_wall_sign").first == "minecraft:spruce_sign");
   CHECK(item("minecraft:wall_sign").first == "minecraft:oak_sign");
   CHECK(item("minecraft:oak_hanging_sign").first == "minecraft:oak_hanging_sign");
-  CHECK(item("minecraft:water").first.empty() && item("minecraft:air").first.empty());
+  CHECK(item("minecraft:air").first.empty());
+  CHECK(item("minecraft:water", {{"liquid_depth", 0}}).first == "minecraft:water_bucket");
+  CHECK(item("minecraft:lava").first == "minecraft:lava_bucket");
+  CHECK(item("minecraft:flowing_water", {{"liquid_depth", 0}}).first == "minecraft:water_bucket");
+  CHECK(item("minecraft:water", {{"liquid_depth", 4}}).first.empty());
+  CHECK(item("minecraft:flowing_lava", {{"liquid_depth", 1}}).first.empty());
+  CHECK(schematic::itemFor({"minecraft:water", {}}).first == "minecraft:water_bucket");
   auto slab = item("minecraft:oak_double_slab");
   CHECK(slab.first == "minecraft:oak_slab" && slab.second == 2);
   CHECK(item("minecraft:wooden_door", {{"upper_block_bit", 1}}).first.empty());

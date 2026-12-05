@@ -39,6 +39,9 @@ struct View {
   bool fovHorizontal = false;
   float alpha = 0.55f;
   bool outlines = true;
+  int lagFrames = 0; // draw with the camera of this many frames before the latest
+  // The overlay's screen size: its width / height is the aspect the overlay's outlines line up with in the game.
+  float overlayW = 0, overlayH = 0;
 };
 
 /** Worker thread: hooks the frame swap once the graphics library is loaded. True when hooked or given up. */

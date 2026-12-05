@@ -650,7 +650,17 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
     }
     if (!setBlock(src, op.place, kFlagsPrint)) continue;
     if (!free) {
-      consume(inv[std::size_t(slot)], op.count);
+      auto &used = inv[std::size_t(slot)];
+      constexpr std::string_view kBucket = "minecraft:bucket", kFull = "_bucket";
+      if (gCode.reinit && used.count == 1 && op.item.size() > kFull.size() &&
+          op.item.compare(op.item.size() - kFull.size(), kFull.size(), kFull) == 0) {
+        // A water / lava bucket is emptied, not used up, as when the player pours it.
+        auto *stack = reinterpret_cast<void *>(used.stack);
+        virtualFn<ReinitNameFn>(stack, kSlotReinitName)(stack, kBucket.data(), kBucket.size(), 1, 0);
+        used.item = std::string(kBucket);
+      } else {
+        consume(used, op.count);
+      }
       changed = true;
     }
     printed++;

@@ -46,7 +46,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.10.2";
+constexpr const char *kVersion = "0.10.3";
 constexpr const char *kModuleId = "lamium.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -288,6 +288,8 @@ private:
                 "自动（近处 16×16，远处变粗）,1×1（纯色）,2×2,4×4,16×16（原版像素，只画最近几个）")
         .config("ghostAlpha", "材质方块不透明度", ConfigType::SliderFloat, std::to_string(s.ghostAlpha), "0.1", "1")
         .config("gl3d", "3D 绘制材质方块（清楚、不限数量；不正常就关掉）", ConfigType::Toggle, b(s.gl3d))
+        .config("gl3dLag", "3D 画面延迟（帧）：转视角时方块超前就调大，落后就调小", ConfigType::SliderInt,
+                std::to_string(s.gl3dLag), "0", "4")
         .config("preview", "显示右上角结构预览", ConfigType::Toggle, b(s.preview))
         .config("materials", "显示材料清单（跟着分层设置）", ConfigType::Toggle, b(s.materials))
         .config("showTarget", "显示准星指向的方块和材质", ConfigType::Toggle, b(s.showTarget))
@@ -413,6 +415,8 @@ private:
       if (auto v = parseInt(value)) mSettings.ghostDetail = *v <= 0 ? 0 : *v >= 4 ? 16 : *v == 3 ? 4 : *v;
     } else if (key == "ghostAlpha") {
       mSettings.ghostAlpha = std::clamp(float(std::atof(std::string(value).c_str())), 0.1f, 1.0f);
+    } else if (key == "gl3dLag") {
+      if (auto v = parseInt(value)) mSettings.gl3dLag = std::clamp(*v, 0, 4);
     } else if (key == "gl3d") {
       mSettings.gl3d = parseBool(value);
       if (mSettings.gl3d) mGlCrashed = false;
@@ -823,7 +827,7 @@ private:
     text(out, x, y, game::cameraProbeStatus(), cam.valid ? kGrey : kYellow, 20);
     verify(s, lf, cam);
     planAutoPlace(s, lf, cam);
-    updateGhostScene(s, lf, s.gl3d && cam.valid);
+    updateGhostScene(s, lf, s.gl3d && cam.valid, W, H);
     if (s.printer || s.autoSelect || mPasteShown || s.debugText) {
       for (const auto &l : game::server::statusLines()) {
         y += 22;
@@ -1129,7 +1133,7 @@ private:
    * 3D: the missing blocks near the camera as one mesh for the GL renderer, rebuilt when the cells change. The
    * camera is not needed: the renderer reads it every frame.
    */
-  void updateGhostScene(const Settings &s, const LoadedFile &lf, bool want) {
+  void updateGhostScene(const Settings &s, const LoadedFile &lf, bool want, float W, float H) {
     if (!want || s.ghostStyle != 1 || !lf.structure || !projectionShown() || mExpected.empty()) {
       if (mScene) {
         game::ghostgl::setScene(nullptr, {});
@@ -1173,6 +1177,9 @@ private:
     view.fovY = s.fovY;
     view.fovHorizontal = s.fovHorizontal;
     view.alpha = s.ghostAlpha;
+    view.lagFrames = s.gl3dLag;
+    view.overlayW = W;
+    view.overlayH = H;
     if (key == mSceneKey && mScene) {
       game::ghostgl::setScene(mScene, view);
       return;
@@ -1578,6 +1585,9 @@ private:
         if (info && !schematic::isReplaceable(info->name)) break; // the crosshair stops on a block
         const auto &want = mExpected[std::size_t(idx)];
         if (want.isAir() || want.isVoid()) continue;
+        if (info && schematic::isLiquidSource(want) &&
+            schematic::compareBlock(want, info->name, info->states) == schematic::CellStatus::Correct)
+          continue; // the water is there already: look on through it
         wanted = schematic::heldItemFor(want).first;
         break;
       }
@@ -1589,6 +1599,7 @@ private:
         game::server::PrintOp op;
         int y;
         double d2;
+        bool liquid; // poured last, once the blocks that hold it are in
       };
       std::vector<Cand> cands;
       const double r2 = double(s.reach) * s.reach;
@@ -1614,7 +1625,8 @@ private:
           continue;
         auto [item, n] = schematic::heldItemFor(want);
         if (item.empty()) continue; // upper halves come with their lower half
-        Cand cand{{{c.x, c.y, c.z, mHandles[std::size_t(c.palette)]}, item, n, false, {}, fix}, c.y, d2};
+        Cand cand{{{c.x, c.y, c.z, mHandles[std::size_t(c.palette)]}, item, n, false, {}, fix}, c.y, d2,
+                  schematic::isLiquidSource(want)};
         // The other half of doors, tall plants and beds goes in with it.
         auto pair = [&](int x, int y, int z, const char *bit) {
           const int j = expectedAt(s, st, x, y, z);
@@ -1633,6 +1645,7 @@ private:
       }
       std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) {
         if (a.op.fix != b.op.fix) return b.op.fix; // turn rails back once the blocks around them are in
+        if (a.liquid != b.liquid) return b.liquid;
         return a.y != b.y ? a.y < b.y : a.d2 < b.d2;
       });
       if (cands.size() > 64) cands.resize(64);

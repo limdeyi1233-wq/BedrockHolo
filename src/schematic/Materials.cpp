@@ -1,5 +1,7 @@
 #include "schematic/Materials.h"
 
+#include "schematic/Verify.h"
+
 #include <algorithm>
 #include <string_view>
 #include <unordered_map>
@@ -20,6 +22,10 @@ bool stateIs(const BlockSpec &b, const char *key, std::int32_t value) {
 std::pair<std::string, int> itemFor(const BlockSpec &b) {
   if (b.isAir() || b.isVoid()) return {{}, 0};
   if (stateIs(b, "upper_block_bit", 1) || stateIs(b, "head_piece_bit", 1)) return {{}, 0};
+  if (const auto liquid = liquidFamily(b.name); !liquid.empty()) { // a bucket for still liquid; flowing comes by itself
+    if (!isLiquidSource(b)) return {{}, 0};
+    return {"minecraft:" + std::string(liquid) + "_bucket", 1};
+  }
   std::string name = b.name;
   // minecraft:double_stone_block_slab -> minecraft:stone_block_slab, minecraft:oak_double_slab -> minecraft:oak_slab
   if (auto p = name.find("double_stone_block_slab"); p != std::string::npos) {
@@ -79,8 +85,9 @@ std::pair<std::string, int> heldItemFor(const BlockSpec &b) {
       {"lava_cauldron", "cauldron"},
       {"powder_snow", "powder_snow_bucket"},
   };
+  if (!liquidFamily(b.name).empty()) return {name, n}; // the bucket
   static const std::string_view kNone[] = {
-      "water", "flowing_water", "lava", "flowing_lava", "fire", "soul_fire", "portal", "end_portal",
+      "fire", "soul_fire", "portal", "end_portal",
       "end_gateway", "piston_arm_collision", "sticky_piston_arm_collision", "moving_block", "bubble_column",
       "frosted_ice", "light_block", "barrier", "structure_void", "air"};
   for (auto k : kNone)
