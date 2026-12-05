@@ -23,7 +23,6 @@ struct Settings {
   bool debugText = true;
   bool showPanel = true;    // status panel, top-left
   bool materials = true;    // bill of materials under the status panel
-  bool screenButton = true; // on-screen button that shows / hides the projection
 };
 
 Settings loadSettings(const std::filesystem::path &file);

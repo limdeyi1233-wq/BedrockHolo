@@ -37,9 +37,12 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.4.0";
+constexpr const char *kVersion = "0.4.1";
 constexpr const char *kModuleId = "lamium.projection";
-constexpr const char *kButtonId = "lamium.projection.toggle";
+// The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
+// would drop the switch and reset its on/off state.
+constexpr const char *kSwitchModule = "lamium.projection.switch";
+constexpr const char *kSwitchId = "lamium.projection.switch.toggle";
 constexpr const char *kNoFiles = "（没有文件）";
 
 constexpr std::uint32_t kWhite = 0xFFFFFFFFu;
@@ -114,6 +117,7 @@ public:
       mSelf.getLogger().error("Failed to register the Mod Menu module");
       return false;
     }
+    registerSwitch();
     mRunning = true;
     mWorker = std::thread([this] { workerLoop(); });
     mSelf.getLogger().info("Enabled");
@@ -123,7 +127,8 @@ public:
   bool disable() {
     mRunning = false;
     if (mWorker.joinable()) mWorker.join();
-    pl::modmenu::unregisterButton(kButtonId);
+    pl::modmenu::unregisterButton(kSwitchId);
+    pl::modmenu::unregisterModule(kSwitchModule);
     pl::modmenu::unregisterModule(kModuleId);
     mSelf.getLogger().info("Disabled");
     return true;
@@ -146,7 +151,9 @@ private:
   std::atomic_bool mRescan{false};
   std::atomic_bool mMoveHere{false};
   std::atomic_bool mDump{false};
-  std::atomic_bool mToggleVisible{false}; // on-screen button pressed
+  std::atomic_bool mSwitchModuleOn{true}; // the switch's module is on: the switch decides visibility
+  std::atomic_bool mSwitchOn{false};       // the on-screen switch is lit (starts off, as the launcher shows it)
+  std::atomic_int mSwitchChanged{-1};      // last change for the notice: 0 / 1
   // Bill of materials for the current file and layer settings; worker thread only.
   std::string mMatKey;
   std::vector<schematic::MaterialLine> mMaterials;
@@ -163,7 +170,6 @@ private:
   std::vector<Check> mChecks;                  // cells near the camera
   std::array<int, 6> mCounts{};                // by CellStatus
   std::unordered_map<std::string, std::int64_t> mMissingNear; // item name -> missing or wrong nearby
-  bool mButtonShown = false;              // worker thread only
   bool mAutoDumpedMissing = false, mAutoDumpedFound = false; // worker thread only
   std::string mLastDump;                                      // guarded by mMutex
   std::string mNotice; // short message shown on screen, guarded by mMutex
@@ -213,8 +219,6 @@ private:
         .onConfigChanged([](std::string_view id, std::string_view key, std::string_view value) {
           if (id == kModuleId) instance().onConfig(key, value);
         })
-        .config("visible", "显示投影", ConfigType::Toggle, b(p.visible))
-        .config("screenButton", "屏幕上显示“投影”开关按钮", ConfigType::Toggle, b(s.screenButton))
         .config("preview", "显示右上角结构预览", ConfigType::Toggle, b(s.preview))
         .config("materials", "显示材料清单（跟着分层设置）", ConfigType::Toggle, b(s.materials))
         .config("showPanel", "显示左上角信息面板", ConfigType::Toggle, b(s.showPanel))
@@ -272,12 +276,8 @@ private:
       if (auto v = parseInt(value)) p.origin.z = *v;
     } else if (key == "rot") {
       if (auto v = parseInt(value)) p.transform.rot = *v & 3;
-    } else if (key == "visible") {
-      p.visible = parseBool(value);
     } else if (key == "showPanel") {
       mSettings.showPanel = parseBool(value);
-    } else if (key == "screenButton") {
-      mSettings.screenButton = parseBool(value);
     } else if (key == "mirrorX") {
       p.transform.mirrorX = parseBool(value);
     } else if (key == "mirrorZ") {
@@ -365,46 +365,37 @@ private:
     game::setProjectionChoice(s.fovSource >= 2 ? s.fovSource - 2 : -1);
   }
 
-  void toggleVisible() {
-    bool now;
-    {
-      std::lock_guard lock(mMutex);
-      now = mSettings.placement.visible = !mSettings.placement.visible;
-      saveSettings(settingsFile(), mSettings);
+  /** The on-screen "投影" switch: lit = projection shown. Turning its module off hides the switch. */
+  void registerSwitch() {
+    const bool module = pl::modmenu::ModuleBuilder(kSwitchModule, "Lamium 投影 · 屏幕开关")
+                            .modId(mSelf.getId())
+                            .description("屏幕上的「投影」开关：亮着显示投影，暗着隐藏。关掉这一项就不显示开关，投影一直显示。")
+                            .defaultEnabled(true)
+                            .onToggle([](std::string_view, bool on) {
+                              instance().mSwitchModuleOn = on;
+                              if (!on) instance().mSwitchOn = false;
+                            })
+                            .registerModule();
+    const bool button = module && pl::modmenu::ButtonBuilder(kSwitchId, "Lamium 投影开关")
+                                      .moduleId(kSwitchModule)
+                                      .modId(mSelf.getId())
+                                      .label("投影")
+                                      .behavior(pl::modmenu::ButtonBehavior::Toggle)
+                                      .stylePreset(pl::modmenu::ButtonStylePreset::Accent)
+                                      .onEvent([](std::string_view, pl::modmenu::ButtonEvent e, float value) {
+                                        if (e != pl::modmenu::ButtonEvent::StateChanged) return;
+                                        const bool on = value > 0.5f;
+                                        instance().mSwitchOn = on;
+                                        instance().mSwitchChanged = on ? 1 : 0;
+                                      })
+                                      .registerButton();
+    if (!button) {
+      mSelf.getLogger().warn("Failed to register the on-screen switch");
+      mSwitchModuleOn = false; // no switch: always show
     }
-    mRescan = true; // refresh the toggle in the menu
-    notice(now ? "投影：显示" : "投影：隐藏");
   }
 
-  /** Adds or removes the on-screen button to match the setting. */
-  void updateScreenButton() {
-    bool want;
-    {
-      std::lock_guard lock(mMutex);
-      want = mSettings.screenButton;
-    }
-    if (want == mButtonShown) return;
-    if (!want) {
-      pl::modmenu::unregisterButton(kButtonId);
-      mButtonShown = false;
-      return;
-    }
-    mButtonShown = pl::modmenu::ButtonBuilder(kButtonId, "Lamium 投影开关")
-                       .moduleId(kModuleId)
-                       .modId(mSelf.getId())
-                       .label("投影")
-                       .behavior(pl::modmenu::ButtonBehavior::Click)
-                       .stylePreset(pl::modmenu::ButtonStylePreset::Accent)
-                       .onEvent([](std::string_view, pl::modmenu::ButtonEvent e, float) {
-                         if (e == pl::modmenu::ButtonEvent::Click) instance().mToggleVisible = true;
-                       })
-                       .registerButton();
-    if (!mButtonShown) {
-      mSelf.getLogger().warn("Failed to register the on-screen button");
-      std::lock_guard lock(mMutex);
-      mSettings.screenButton = false; // do not retry every frame
-    }
-  }
+  [[nodiscard]] bool projectionShown() const { return !mSwitchModuleOn || mSwitchOn; }
 
   void notice(std::string text) {
     std::lock_guard lock(mMutex);
@@ -485,15 +476,13 @@ private:
       }
       if (mMoveHere.exchange(false)) moveToPlayer();
       if (mDump.exchange(false)) dump();
-      if (mToggleVisible.exchange(false)) toggleVisible();
+      if (int c = mSwitchChanged.exchange(-1); c >= 0) notice(c ? "投影：显示" : "投影：隐藏");
       if (hooked) autoDump();
       if (mRescan.exchange(false)) {
         scanFiles();
-        pl::modmenu::unregisterModule(kModuleId); // also removes the module's on-screen buttons
-        mButtonShown = false;
+        pl::modmenu::unregisterModule(kModuleId);
         registerMenu();
       }
-      updateScreenButton();
       if (mModuleOn) {
         Settings s;
         {
@@ -573,6 +562,10 @@ private:
          "位置 " + std::to_string(o.x) + ", " + std::to_string(o.y) + ", " + std::to_string(o.z) + "  旋转 " +
              std::to_string(s.placement.transform.rot * 90) + "°",
          kGrey, 22);
+    if (lf.structure && !projectionShown()) {
+      y += 26;
+      text(out, x, y, "投影已隐藏：点屏幕上的「投影」开关显示", kYellow, 20);
+    }
     y += 28;
     const auto cam = game::latestCamera();
     text(out, x, y, game::cameraProbeStatus(), cam.valid ? kGrey : kYellow, 20);
@@ -677,7 +670,7 @@ private:
     }
 
     const auto &p = s.placement;
-    if (!lf.structure || !p.visible) return;
+    if (!lf.structure || !projectionShown()) return;
     const auto &st = *lf.structure;
     const auto fp = schematic::footprint(st.size, p.transform.rot);
     const auto &o = p.origin;
