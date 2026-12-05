@@ -1,10 +1,14 @@
 #include "game/Textures.h"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -28,15 +32,26 @@ namespace fs = std::filesystem;
 constexpr int kIconSize = 64;
 constexpr std::string_view kPacks = "assets/resource_packs/";
 
+/** Where a file can be read from: an entry of an opened zip or a file on disk. */
+struct FileRef {
+  int zip = -1;      // index into Library::zips, or -1 for a file on disk
+  std::string name;  // entry name or file path
+  bool blocks = false; // under a .../blocks/ folder (preferred when names clash)
+};
+
 struct Library {
   bool loaded = false;
   std::chrono::steady_clock::time_point loadedAt;
-  std::vector<assets::ZipFile> zips;
+  std::vector<assets::ZipFile> zips;  // game APKs with resource packs, then imported zips
+  std::size_t gameZips = 0;           // how many of zips are the game's
   std::vector<std::pair<std::size_t, std::string>> packs; // (zip index, "assets/resource_packs/vanilla/"), search order
   json blocks = json::object();   // merged blocks.json
   json terrain = json::object();  // merged texture_data of terrain_texture.json
+  // Image files by name without folder and extension ("glass_white"): imported ones, then any in the APKs.
+  std::unordered_map<std::string, FileRef> imported, inApk;
   std::unordered_map<std::string, std::string> icons; // block name -> image id ("" = none)
   std::string status = "材质：未加载";
+  std::string apkImages;  // what image files the APK has under textures/blocks, for the debug text
   std::string report; // one line per APK looked at, for the debug file
   int iconsOk = 0, iconsFailed = 0;
   std::string lastFail;
@@ -44,6 +59,7 @@ struct Library {
 
 std::mutex gMutex;
 Library gLib;
+fs::path gUserDir; // folder for imported textures
 
 /** APK files the process has open or mapped, the split APKs next to them, and the launcher's copies. */
 std::vector<fs::path> findApks() {
@@ -104,6 +120,55 @@ void mergeInto(json &dst, const json &src) {
   for (auto it = src.begin(); it != src.end(); ++it) dst[it.key()] = it.value();
 }
 
+bool isImage(const std::string &name) {
+  auto lower = name;
+  std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) { return std::tolower(c); });
+  return lower.ends_with(".png") || lower.ends_with(".tga");
+}
+
+std::string stemOf(const std::string &name) { return fs::path(name).stem().string(); }
+
+/** Adds an image to a by-name index; a file under .../blocks/ wins over others of the same name. */
+void index(std::unordered_map<std::string, FileRef> &map, FileRef ref) {
+  ref.blocks = ref.name.find("/blocks/") != std::string::npos;
+  auto [it, added] = map.emplace(stemOf(ref.name), ref);
+  if (!added && ref.blocks && !it->second.blocks) it->second = std::move(ref);
+}
+
+/** Textures the user put in the import folder: zip/mcpack files and folders of images, any layout. */
+void loadImported(Library &lib) {
+  if (gUserDir.empty()) return;
+  std::error_code ec;
+  fs::create_directories(gUserDir, ec);
+  std::size_t files = 0, archives = 0;
+  for (auto it = fs::recursive_directory_iterator(gUserDir, ec); !ec && it != fs::recursive_directory_iterator();
+       it.increment(ec)) {
+    if (!it->is_regular_file(ec)) continue;
+    const auto path = it->path().string();
+    auto ext = it->path().extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
+    if (ext == ".zip" || ext == ".mcpack") {
+      auto zip = assets::ZipFile::open(it->path());
+      if (!zip) {
+        lib.report += "imported " + path + ": 打不开\n";
+        continue;
+      }
+      archives++;
+      const int z = int(lib.zips.size());
+      std::size_t n = 0;
+      for (const auto &name : zip->list(""))
+        if (isImage(name)) index(lib.imported, {z, name}), n++;
+      lib.report += "imported " + path + ": " + std::to_string(n) + " 张图\n";
+      lib.zips.push_back(std::move(*zip));
+    } else if (isImage(path)) {
+      index(lib.imported, {-1, path});
+      files++;
+    }
+  }
+  if (files || archives)
+    lib.report += "imported folder: " + std::to_string(files) + " 张图片文件，" + std::to_string(archives) + " 个压缩包\n";
+}
+
 void load(Library &lib) {
   lib = Library{};
   lib.loaded = true;
@@ -126,10 +191,24 @@ void load(Library &lib) {
     lib.zips.push_back(std::move(*zip));
     roots.push_back(root);
   }
+  lib.gameZips = lib.zips.size();
+  // Every image in the game APKs by name, and a count of what files sit in textures/blocks folders.
+  std::map<std::string, std::size_t> kinds;
+  for (std::size_t z = 0; z < lib.gameZips; z++)
+    for (const auto &name : lib.zips[z].list("")) {
+      if (isImage(name)) index(lib.inApk, {int(z), name});
+      if (name.find("textures/blocks/") != std::string::npos) {
+        auto ext = fs::path(name).extension().string();
+        kinds[ext.empty() ? "无后缀" : ext]++;
+      }
+    }
+  for (const auto &[ext, n] : kinds) lib.apkImages += (lib.apkImages.empty() ? "" : "，") + ext + " " + std::to_string(n);
+  if (lib.apkImages.empty()) lib.apkImages = "无";
+  lib.report += "APK textures/blocks: " + lib.apkImages + "\n";
   // Packs: "vanilla" first, then the others (version overlays such as vanilla_1.21.0) in name order,
   // so later ones win when merging and are searched first for files.
   std::vector<std::pair<std::size_t, std::string>> packs;
-  for (std::size_t z = 0; z < lib.zips.size(); z++) {
+  for (std::size_t z = 0; z < lib.gameZips; z++) {
     std::set<std::string> names;
     for (const auto &e : lib.zips[z].list(roots[z])) {
       const auto rest = e.substr(roots[z].size());
@@ -154,15 +233,15 @@ void load(Library &lib) {
     }
   }
   lib.packs.assign(packs.rbegin(), packs.rend());
-  char buf[200];
-  std::snprintf(buf, sizeof(buf), "材质：%zu 个 APK，%zu 个资源包，%zu 个方块，%zu 个贴图", lib.zips.size(), lib.packs.size(),
-                lib.blocks.size(), lib.terrain.size());
-  if (lib.zips.empty()) {
+  loadImported(lib);
+  char buf[300];
+  if (lib.gameZips == 0)
     std::snprintf(buf, sizeof(buf), "材质：没找到游戏的资源文件（找到 %zu 个 APK，%zu 个能打开）", apks.size(), opened);
-    lib.status = buf;
-  } else {
-    lib.status = buf;
-  }
+  else
+    std::snprintf(buf, sizeof(buf), "材质：%zu 个 APK，%zu 个资源包，%zu 个方块；APK 里的方块贴图：%s", lib.gameZips,
+                  lib.packs.size(), lib.blocks.size(), lib.apkImages.c_str());
+  lib.status = buf;
+  if (!lib.imported.empty()) lib.status += "；导入的图片 " + std::to_string(lib.imported.size()) + " 张";
   if (apks.empty()) lib.report += "没有找到任何 APK\n";
 }
 
@@ -206,24 +285,47 @@ std::optional<std::string> texturePath(const Library &lib, const std::string &ke
 
 enum class Miss { None, NoFile, BadImage };
 
+std::optional<std::vector<std::uint8_t>> readRef(const Library &lib, const FileRef &ref) {
+  if (ref.zip >= 0) return lib.zips[std::size_t(ref.zip)].read(ref.name);
+  std::ifstream in(ref.name, std::ios::binary);
+  if (!in) return std::nullopt;
+  std::vector<std::uint8_t> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  if (data.size() > (16u << 20)) return std::nullopt;
+  return data;
+}
+
+std::optional<assets::Image> decodeRef(const Library &lib, const FileRef &ref, Miss &miss) {
+  if (auto data = readRef(lib, ref)) {
+    if (auto img = assets::decodeImage(*data)) return img;
+    miss = Miss::BadImage;
+  }
+  return std::nullopt;
+}
+
+/** Image at a pack path ("textures/blocks/glass_white"): imported first, then the game's packs, then by name. */
 std::optional<assets::Image> loadTexture(const Library &lib, const std::string &path, Miss &miss) {
+  const auto stem = stemOf(path);
+  if (auto it = lib.imported.find(stem); it != lib.imported.end())
+    if (auto img = decodeRef(lib, it->second, miss)) return img;
   for (const auto &[z, prefix] : lib.packs)
     for (const char *ext : {".png", ".tga"})
       if (auto data = lib.zips[z].read(prefix + path + ext)) {
         if (auto img = assets::decodeImage(*data)) return img;
         miss = Miss::BadImage;
       }
+  if (auto it = lib.inApk.find(stem); it != lib.inApk.end())
+    if (auto img = decodeRef(lib, it->second, miss)) return img;
   if (miss == Miss::None) miss = Miss::NoFile;
   return std::nullopt;
 }
 
 /** Up to three zip entries whose name contains the file name of path, to see where textures really are. */
 std::string whereIs(const Library &lib, const std::string &path) {
-  const auto stem = "/" + fs::path(path).filename().string() + ".";
+  const auto stem = "/" + stemOf(path) + ".";
   std::string out;
   int n = 0;
-  for (const auto &zip : lib.zips)
-    for (const auto &name : zip.list(""))
+  for (std::size_t z = 0; z < lib.gameZips; z++)
+    for (const auto &name : lib.zips[z].list(""))
       if (name.find(stem) != std::string::npos && n++ < 3) out += " " + name;
   return out.empty() ? "（APK 里也没有同名文件）" : "（APK 里有：" + out + "）";
 }
@@ -279,10 +381,23 @@ std::string makeIcon(Library &lib, const std::string &blockName) {
 
 } // namespace
 
+void setTextureImportDir(const std::filesystem::path &dir) {
+  std::lock_guard lock(gMutex);
+  gUserDir = dir;
+  std::error_code ec;
+  fs::create_directories(dir, ec);
+}
+
+void reloadTextures() {
+  std::lock_guard lock(gMutex);
+  gLib.loaded = false;
+}
+
 std::string blockIcon(const std::string &blockName) {
   std::lock_guard lock(gMutex);
   // Nothing found: look again now and then (the game may not have opened its files yet).
-  if (!gLib.loaded || (gLib.zips.empty() && std::chrono::steady_clock::now() - gLib.loadedAt > std::chrono::seconds(20)))
+  if (!gLib.loaded || (gLib.gameZips == 0 && gLib.imported.empty() &&
+                       std::chrono::steady_clock::now() - gLib.loadedAt > std::chrono::seconds(20)))
     load(gLib);
   if (auto it = gLib.icons.find(blockName); it != gLib.icons.end()) return it->second;
   auto id = makeIcon(gLib, blockName);
@@ -300,7 +415,7 @@ std::string texturesStatus() {
 
 std::string texturesReport() {
   std::lock_guard lock(gMutex);
-  return "textures: " + gLib.status + "\n" + gLib.report;
+  return "textures: " + gLib.status + "\nimport folder: " + gUserDir.string() + "\n" + gLib.report;
 }
 
 } // namespace lamium::game

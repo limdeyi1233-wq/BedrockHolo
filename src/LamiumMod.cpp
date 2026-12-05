@@ -39,7 +39,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.5.3";
+constexpr const char *kVersion = "0.5.4";
 constexpr const char *kModuleId = "lamium.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -111,6 +111,7 @@ public:
     std::lock_guard lock(mMutex);
     mSettings = loadSettings(settingsFile());
     applyFovSource(mSettings);
+    game::setTextureImportDir(mSelf.getDataDir() / "textures");
     mSelf.getLogger().info("Loaded settings; schematics folder: {}", schematicsDir().string());
     return true;
   }
@@ -228,7 +229,8 @@ private:
 
     return pl::modmenu::ModuleBuilder(kModuleId, "Lamium 投影")
         .modId(mSelf.getId())
-        .description("把 .mcstructure 结构投影到世界里，照着搭建。结构文件放在：" + schematicsDir().string())
+        .description("把 .mcstructure 结构投影到世界里，照着搭建。结构文件放在：" + schematicsDir().string() +
+                     "；材质包（.zip/.mcpack 或 png 图片）放在：" + (mSelf.getDataDir() / "textures").string())
         .defaultEnabled(true)
         .onToggle([](std::string_view, bool on) { instance().mModuleOn = on; })
         .onConfigChanged([](std::string_view id, std::string_view key, std::string_view value) {
@@ -241,7 +243,7 @@ private:
         .config("showExtra", "标出多余的方块（结构里是空气的位置）", ConfigType::Toggle, b(s.showExtra))
         .config("showPanel", "显示左上角信息面板", ConfigType::Toggle, b(s.showPanel))
         .config("file", "结构文件", ConfigType::Radio, std::to_string(fileIndex), fileOptions)
-        .config("rescan", "重新扫描文件夹", ConfigType::Button)
+        .config("rescan", "重新扫描文件夹（结构文件和导入的材质）", ConfigType::Button)
         .config("x", "位置 X", ConfigType::Text, std::to_string(p.origin.x))
         .config("y", "位置 Y", ConfigType::Text, std::to_string(p.origin.y))
         .config("z", "位置 Z", ConfigType::Text, std::to_string(p.origin.z))
@@ -542,6 +544,8 @@ private:
       if (hooked) autoDump();
       if (mRescan.exchange(false)) {
         scanFiles();
+        game::reloadTextures();
+        std::erase_if(mIcons, [](const auto &kv) { return kv.second.empty(); });
         mMenuDirty = true;
       }
       if (mMenuDirty.exchange(false)) {
