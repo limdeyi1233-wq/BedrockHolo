@@ -14,4 +14,7 @@ std::string blockIcon(const std::string &blockName);
 /** One line about where textures come from, for the debug text. */
 std::string texturesStatus();
 
+/** Which APKs were looked at and what was in them, for the debug file. */
+std::string texturesReport();
+
 } // namespace lamium::game

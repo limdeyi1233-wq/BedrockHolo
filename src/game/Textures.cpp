@@ -1,6 +1,7 @@
 #include "game/Textures.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -29,23 +30,28 @@ constexpr std::string_view kPacks = "assets/resource_packs/";
 
 struct Library {
   bool loaded = false;
+  std::chrono::steady_clock::time_point loadedAt;
   std::vector<assets::ZipFile> zips;
   std::vector<std::pair<std::size_t, std::string>> packs; // (zip index, "assets/resource_packs/vanilla/"), search order
   json blocks = json::object();   // merged blocks.json
   json terrain = json::object();  // merged texture_data of terrain_texture.json
   std::unordered_map<std::string, std::string> icons; // block name -> image id ("" = none)
   std::string status = "材质：未加载";
+  std::string report; // one line per APK looked at, for the debug file
 };
 
 std::mutex gMutex;
 Library gLib;
 
-/** APK files the process has open or mapped, and split APKs next to them. */
+/** APK files the process has open or mapped, the split APKs next to them, and the launcher's copies. */
 std::vector<fs::path> findApks() {
   std::set<std::string> paths;
   auto consider = [&](std::string p) {
     if (auto sp = p.find(" (deleted)"); sp != std::string::npos) p.resize(sp);
-    if (p.find(".apk") != std::string::npos && p.rfind("/", 0) == 0) paths.insert(p);
+    if (p.find(".apk") == std::string::npos || p.rfind("/", 0) != 0) return;
+    for (const char *system : {"/system/", "/system_ext/", "/product/", "/vendor/", "/apex/"})
+      if (p.rfind(system, 0) == 0) return; // framework APKs
+    paths.insert(p);
   };
   if (FILE *f = std::fopen("/proc/self/maps", "re")) {
     char line[1024];
@@ -64,15 +70,31 @@ std::vector<fs::path> findApks() {
     const ssize_t n = readlink(it->path().c_str(), buf, sizeof(buf) - 1);
     if (n > 0) consider(std::string(buf, std::size_t(n)));
   }
-  std::vector<fs::path> out(paths.begin(), paths.end());
-  for (const auto &p : std::vector<fs::path>(out)) {
-    const auto splits = p.parent_path() / "splits";
-    for (auto it = fs::directory_iterator(splits, ec); !ec && it != fs::directory_iterator(); it.increment(ec))
-      if (it->path().string().find(".apk") != std::string::npos &&
-          std::find(out.begin(), out.end(), it->path()) == out.end())
-        out.push_back(it->path());
+  // Every APK in the folders of those found: split_*.apk sit next to an installed base.apk, the
+  // launcher keeps its copies in <version>/splits.
+  std::set<fs::path> dirs;
+  for (const auto &p : paths) {
+    if (fs::path(p).filename().string().rfind("base.apk", 0) != 0) continue;
+    const fs::path dir = fs::path(p).parent_path();
+    dirs.insert(dir);
+    dirs.insert(dir / "splits");
   }
-  return out;
+  for (const auto &dir : dirs)
+    for (auto it = fs::directory_iterator(dir, ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
+      const auto name = it->path().filename().string();
+      if (name.ends_with(".apk") || name.ends_with(".apk.levi")) paths.insert(it->path().string());
+    }
+  return {paths.begin(), paths.end()};
+}
+
+/** Folder inside the zip that holds the resource packs ("assets/resource_packs/"), or "". */
+std::string packRoot(const assets::ZipFile &zip) {
+  if (!zip.list(kPacks).empty()) return std::string(kPacks);
+  for (const auto &name : zip.list("")) {
+    const auto at = name.find("resource_packs/vanilla");
+    if (at != std::string::npos && name.ends_with("/blocks.json")) return name.substr(0, at + 15);
+  }
+  return {};
 }
 
 void mergeInto(json &dst, const json &src) {
@@ -81,24 +103,39 @@ void mergeInto(json &dst, const json &src) {
 }
 
 void load(Library &lib) {
+  lib = Library{};
   lib.loaded = true;
-  for (const auto &apk : findApks()) {
+  lib.loadedAt = std::chrono::steady_clock::now();
+  const auto apks = findApks();
+  std::size_t opened = 0;
+  std::vector<std::string> roots;
+  for (const auto &apk : apks) {
     auto zip = assets::ZipFile::open(apk);
-    if (!zip || zip->list(kPacks).empty()) continue;
+    std::string line = apk.string();
+    if (!zip) {
+      lib.report += line + ": 打不开\n";
+      continue;
+    }
+    opened++;
+    const auto root = packRoot(*zip);
+    lib.report += line + ": " + std::to_string(zip->list("").size()) + " 个文件" +
+                  (root.empty() ? "，没有资源包" : "，资源包在 " + root) + "\n";
+    if (root.empty()) continue;
     lib.zips.push_back(std::move(*zip));
+    roots.push_back(root);
   }
   // Packs: "vanilla" first, then the others (version overlays such as vanilla_1.21.0) in name order,
   // so later ones win when merging and are searched first for files.
   std::vector<std::pair<std::size_t, std::string>> packs;
   for (std::size_t z = 0; z < lib.zips.size(); z++) {
     std::set<std::string> names;
-    for (const auto &e : lib.zips[z].list(kPacks)) {
-      const auto rest = e.substr(kPacks.size());
+    for (const auto &e : lib.zips[z].list(roots[z])) {
+      const auto rest = e.substr(roots[z].size());
       const auto slash = rest.find('/');
       if (slash != std::string::npos) names.insert(rest.substr(0, slash));
     }
     for (const auto &n : names)
-      if (n.rfind("vanilla", 0) == 0) packs.emplace_back(z, std::string(kPacks) + n + "/");
+      if (n.rfind("vanilla", 0) == 0) packs.emplace_back(z, roots[z] + n + "/");
   }
   std::sort(packs.begin(), packs.end(), [](const auto &a, const auto &b) {
     const bool av = a.second.ends_with("/vanilla/"), bv = b.second.ends_with("/vanilla/");
@@ -118,7 +155,13 @@ void load(Library &lib) {
   char buf[200];
   std::snprintf(buf, sizeof(buf), "材质：%zu 个 APK，%zu 个资源包，%zu 个方块，%zu 个贴图", lib.zips.size(), lib.packs.size(),
                 lib.blocks.size(), lib.terrain.size());
-  lib.status = lib.zips.empty() ? "材质：没找到游戏的资源文件" : buf;
+  if (lib.zips.empty()) {
+    std::snprintf(buf, sizeof(buf), "材质：没找到游戏的资源文件（找到 %zu 个 APK，%zu 个能打开）", apks.size(), opened);
+    lib.status = buf;
+  } else {
+    lib.status = buf;
+  }
+  if (apks.empty()) lib.report += "没有找到任何 APK\n";
 }
 
 /** Texture key of a block's side (or the first face given). */
@@ -190,7 +233,9 @@ std::string makeIcon(Library &lib, const std::string &blockName) {
 
 std::string blockIcon(const std::string &blockName) {
   std::lock_guard lock(gMutex);
-  if (!gLib.loaded) load(gLib);
+  // Nothing found: look again now and then (the game may not have opened its files yet).
+  if (!gLib.loaded || (gLib.zips.empty() && std::chrono::steady_clock::now() - gLib.loadedAt > std::chrono::seconds(20)))
+    load(gLib);
   if (auto it = gLib.icons.find(blockName); it != gLib.icons.end()) return it->second;
   auto id = makeIcon(gLib, blockName);
   gLib.icons.emplace(blockName, id);
@@ -200,6 +245,11 @@ std::string blockIcon(const std::string &blockName) {
 std::string texturesStatus() {
   std::lock_guard lock(gMutex);
   return gLib.status;
+}
+
+std::string texturesReport() {
+  std::lock_guard lock(gMutex);
+  return "textures: " + gLib.status + "\n" + gLib.report;
 }
 
 } // namespace lamium::game

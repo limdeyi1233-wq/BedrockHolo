@@ -59,7 +59,10 @@ std::optional<ZipFile> ZipFile::open(const std::filesystem::path &path) {
   ZipFile zip;
   zip.mPath = path;
   std::size_t p = 0;
-  for (std::uint64_t i = 0; i < count && p + 46 <= cd.size(); i++) {
+  // The 16-bit entry count wraps in big APKs written without zip64 records, so walk the whole
+  // central directory instead of trusting it.
+  (void)count;
+  while (p + 46 <= cd.size()) {
     const std::uint8_t *h = &cd[p];
     if (u32(h) != 0x02014b50) break;
     const std::uint16_t nameLen = u16(h + 28), extraLen = u16(h + 30), commentLen = u16(h + 32);

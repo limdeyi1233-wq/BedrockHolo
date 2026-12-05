@@ -38,7 +38,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.5.0";
+constexpr const char *kVersion = "0.5.1";
 constexpr const char *kModuleId = "lamium.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -173,6 +173,7 @@ private:
   std::array<int, 6> mCounts{};                // by CellStatus
   std::unordered_map<std::string, std::int64_t> mMissingNear; // item name -> missing or wrong nearby
   std::unordered_map<std::string, std::string> mIcons;        // block name -> image id ("" = none)
+  std::chrono::steady_clock::time_point mIconMissesAt{};      // when the "" entries were made
   int mIconBudget = 0;                                        // new textures loaded per frame
   bool mAutoDumpedMissing = false, mAutoDumpedFound = false; // worker thread only
   std::string mLastDump;                                      // guarded by mMutex
@@ -873,6 +874,11 @@ private:
 
   /** Overlay image for a block's texture; loads a few new ones per frame so the first frames stay smooth. */
   std::string iconFor(const std::string &blockName) {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - mIconMissesAt > std::chrono::seconds(30)) { // forget misses: the textures may have loaded since
+      std::erase_if(mIcons, [](const auto &kv) { return kv.second.empty(); });
+      mIconMissesAt = now;
+    }
     if (auto it = mIcons.find(blockName); it != mIcons.end()) return it->second;
     if (mIconBudget <= 0) return {};
     mIconBudget--;
@@ -946,7 +952,7 @@ private:
     }
     if (!want && !have) return;
 
-    const float panelW = std::min(W * 0.46f, 640.0f), x0 = (W - panelW) / 2, y0 = 74;
+    const float panelW = std::min(W * 0.46f, 640.0f), x0 = (W - panelW) / 2, y0 = 124; // below the game's top buttons
     DrawCommand bg;
     bg.type = DrawCommandType::RectFilled;
     bg.x = x0;

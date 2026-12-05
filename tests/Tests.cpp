@@ -3,6 +3,9 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <vector>
 
@@ -467,6 +470,21 @@ static void testZip(const char *dir) {
   CHECK(icon.rgba[4 * 4 + 1] == 255 && icon.rgba[4 * 4 + 0] == 0);
   CHECK(icon.rgba[(63u * 64u + 63u) * 4u + 2] == 0);
   CHECK(!assets::decodeImage(*hello));
+
+  // Same archive with a wrapped (wrong) entry count in the end record: every entry is still found.
+  std::ifstream in(std::string(dir) + "/sample.zip", std::ios::binary);
+  std::vector<char> bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  for (std::size_t i = bytes.size() - 22; i + 1 > 0; i--)
+    if (bytes[i] == 'P' && bytes[i + 1] == 'K' && bytes[i + 2] == 5 && bytes[i + 3] == 6) {
+      bytes[i + 8] = bytes[i + 10] = 1;
+      bytes[i + 9] = bytes[i + 11] = 0;
+      break;
+    }
+  const auto wrapped = std::filesystem::temp_directory_path() / "lamium_wrapped.zip";
+  std::ofstream(wrapped, std::ios::binary).write(bytes.data(), std::streamsize(bytes.size()));
+  auto zip2 = assets::ZipFile::open(wrapped);
+  CHECK(zip2 && zip2->list("assets/resource_packs/").size() == 2 && zip2->read("hello.txt"));
+  std::filesystem::remove(wrapped);
 }
 
 static void testSampleFile(const char *dir) {
