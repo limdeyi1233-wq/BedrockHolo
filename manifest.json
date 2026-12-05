@@ -2,7 +2,7 @@
   "type": "preload-native",
   "name": "LitematicBE",
   "author": "limdeyi1233-wq",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "entry": "liblitematicbe.so",
   "minecraft_versions": []
 }

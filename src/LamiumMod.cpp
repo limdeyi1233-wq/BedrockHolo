@@ -51,7 +51,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.13.0";
+constexpr const char *kVersion = "0.13.1";
 constexpr const char *kModuleId = "litematicbe.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -223,6 +223,7 @@ private:
   std::shared_ptr<const game::ghostgl::Atlas> mAtlas;
   std::string mAtlasKey;
   std::atomic_int mTextureGen{0};                    // bumped when the textures are read again
+  std::string mMigrateNote; // what the search for the old Lamium Projection folder found (set in load)
   std::atomic_bool mOldModPresent{false};            // the old Lamium Projection is still installed
   std::atomic_bool mGlCrashed{false};                // 3D drawing was switched off after a crash
   std::unordered_map<std::string, std::vector<std::string>> mChoiceLabels; // menu choices: key -> labels; mMutex
@@ -259,32 +260,58 @@ private:
     return text.find("\"Lamium Projection\"") != std::string::npos;
   }
 
+  /** How many .mcstructure files are under dir (stops counting at limit). */
+  static int countSchematics(const std::filesystem::path &dir, int limit = 100000) {
+    std::error_code ec;
+    int n = 0;
+    for (auto it = std::filesystem::recursive_directory_iterator(dir, ec); !ec && it != decltype(it){} && n < limit;
+         it.increment(ec))
+      if (it->is_regular_file(ec) && it->path().extension() == ".mcstructure") n++;
+    return n;
+  }
+
+  /**
+   * Copies schematics, textures and settings from an old Lamium Projection folder: the mod's siblings first, then
+   * the mods of the launcher's other game versions. Runs at every start while this mod has no schematics, so it
+   * keeps trying; it only copies and never deletes.
+   */
   void migrateOldFolder() {
     namespace fs = std::filesystem;
     std::error_code ec;
     const auto root = mSelf.getModDir();
     if (root.empty()) return;
-    const auto marker = mSelf.getConfigDir() / "migrated-from-lamium";
-    const bool done = fs::exists(marker, ec);
-    for (const auto &entry : fs::directory_iterator(root.parent_path(), ec)) {
-      const auto old = entry.path();
-      if (old == root || !isOldMod(old)) continue;
-      mOldModPresent = true;
-      if (done) continue;
-      for (const char *sub : {"schematics", "textures"})
-        if (fs::is_directory(old / "data" / sub, ec))
-          fs::copy(old / "data" / sub, mSelf.getDataDir() / sub,
+    std::vector<fs::path> found;
+    const auto look = [&](const fs::path &mods) {
+      for (const auto &entry : fs::directory_iterator(mods, ec))
+        if (entry.path() != root && isOldMod(entry.path())) found.push_back(entry.path());
+    };
+    look(root.parent_path());
+    if (found.empty()) // .../minecraft/<version>/mods/<mod>: try the other versions' mods
+      for (const auto &version : fs::directory_iterator(root.parent_path().parent_path().parent_path(), ec))
+        if (version.path() != root.parent_path().parent_path()) look(version.path() / "mods");
+    for (const auto &old : found)
+      if (old.parent_path() == root.parent_path()) mOldModPresent = true;
+    std::string note = found.empty() ? "没找到旧版「Lamium 投影」的文件夹" : "";
+    const bool empty = countSchematics(schematicsDir(), 1) == 0;
+    for (const auto &old : found) {
+      const int have = countSchematics(old / "data" / "schematics");
+      if (empty && have > 0) {
+        fs::copy(old / "data" / "schematics", schematicsDir(), fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
+        if (fs::is_directory(old / "data" / "textures", ec))
+          fs::copy(old / "data" / "textures", mSelf.getDataDir() / "textures",
                    fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
-      if (fs::exists(old / "config" / "projection.json", ec) && !fs::exists(settingsFile(), ec)) {
-        fs::create_directories(settingsFile().parent_path(), ec);
-        fs::copy_file(old / "config" / "projection.json", settingsFile(), ec);
+        if (fs::exists(old / "config" / "projection.json", ec) && !fs::exists(settingsFile(), ec)) {
+          fs::create_directories(settingsFile().parent_path(), ec);
+          fs::copy_file(old / "config" / "projection.json", settingsFile(), ec);
+        }
+        mSelf.getLogger().info("Copied {} schematics from {}", have, old.string());
       }
-      mSelf.getLogger().info("Copied schematics and settings from {}", old.string());
+      note = "旧版文件夹 " + old.string() + "：" + std::to_string(have) + " 个结构文件" +
+             (empty && have > 0 ? "，已复制过来" : "");
+      if (have > 0) break;
     }
-    if (!done) {
-      fs::create_directories(marker.parent_path(), ec);
-      std::ofstream(marker) << "1\n";
-    }
+    mSelf.getLogger().info("Old folder: {}", note);
+    mMigrateNote = note;
   }
 
   [[nodiscard]] std::filesystem::path schematicsDir() const { return mSelf.getDataDir() / "schematics"; }
@@ -978,6 +1005,10 @@ private:
       if (lf.name.empty()) {
         y += 26;
         text(out, x, y, "把 .mcstructure 放到：" + schematicsDir().string(), kGrey, 18);
+        if (!mMigrateNote.empty()) {
+          y += 22;
+          text(out, x, y, mMigrateNote, kYellow, 18);
+        }
       }
     }
     y += 30;
@@ -1050,7 +1081,7 @@ private:
     }
     if (mOldModPresent) {
       y += 22;
-      text(out, x, y, "旧版「Lamium 投影」还装着，两个一起运行会冲突：请在 LeviLauncher 里删掉它（结构文件已复制过来）", kYellow,
+      text(out, x, y, "旧版「Lamium 投影」还装着，两个一起运行会冲突：先确认结构文件已经复制过来，再在 LeviLauncher 里删掉它", kYellow,
            18);
     }
     if (mGlCrashed && !s.gl3d) {
