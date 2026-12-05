@@ -1,0 +1,260 @@
+// Host-side tests for the game-independent core. Run: cmake -S . -B build-host && cmake --build build-host && ctest --test-dir build-host
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "render/Projection.h"
+#include "schematic/McStructure.h"
+#include "schematic/Placement.h"
+
+using namespace lamium;
+
+static int gFailures = 0;
+#define CHECK(cond)                                                                                                    \
+  do {                                                                                                                 \
+    if (!(cond)) {                                                                                                     \
+      std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                                                      \
+      gFailures++;                                                                                                     \
+    }                                                                                                                  \
+  } while (0)
+
+// --- tiny little-endian NBT writer -------------------------------------------------
+struct W {
+  std::vector<std::uint8_t> b;
+  template <typename T> void put(T v) {
+    std::uint8_t tmp[sizeof(T)];
+    std::memcpy(tmp, &v, sizeof(T));
+    b.insert(b.end(), tmp, tmp + sizeof(T));
+  }
+  void str(const std::string &s) {
+    put<std::uint16_t>(std::uint16_t(s.size()));
+    b.insert(b.end(), s.begin(), s.end());
+  }
+  void head(std::uint8_t type, const std::string &name) {
+    put(type);
+    str(name);
+  }
+  void end() { put<std::uint8_t>(0); }
+};
+
+static std::vector<std::uint8_t> makeStructure(int sx, int sy, int sz, const std::vector<std::int32_t> &indices) {
+  W w;
+  w.head(10, "");
+  w.head(3, "format_version");
+  w.put<std::int32_t>(1);
+  w.head(9, "size");
+  w.put<std::uint8_t>(3);
+  w.put<std::int32_t>(3);
+  w.put<std::int32_t>(sx);
+  w.put<std::int32_t>(sy);
+  w.put<std::int32_t>(sz);
+  w.head(10, "structure");
+  {
+    w.head(9, "block_indices");
+    w.put<std::uint8_t>(9); // list of lists
+    w.put<std::int32_t>(2);
+    w.put<std::uint8_t>(3);
+    w.put<std::int32_t>(std::int32_t(indices.size()));
+    for (auto i : indices) w.put<std::int32_t>(i);
+    w.put<std::uint8_t>(3);
+    w.put<std::int32_t>(std::int32_t(indices.size()));
+    for (std::size_t i = 0; i < indices.size(); i++) w.put<std::int32_t>(-1);
+
+    w.head(9, "entities");
+    w.put<std::uint8_t>(10);
+    w.put<std::int32_t>(0);
+
+    w.head(10, "palette");
+    w.head(10, "default");
+    w.head(9, "block_palette");
+    w.put<std::uint8_t>(10);
+    w.put<std::int32_t>(3);
+    // 0: stone
+    w.head(8, "name");
+    w.str("minecraft:stone");
+    w.head(10, "states");
+    w.end();
+    w.head(3, "version");
+    w.put<std::int32_t>(18168865);
+    w.end();
+    // 1: air
+    w.head(8, "name");
+    w.str("minecraft:air");
+    w.head(10, "states");
+    w.end();
+    w.end();
+    // 2: oak stairs facing east, upside down (byte state)
+    w.head(8, "name");
+    w.str("minecraft:oak_stairs");
+    w.head(10, "states");
+    w.head(3, "weirdo_direction");
+    w.put<std::int32_t>(0);
+    w.head(1, "upside_down_bit");
+    w.put<std::int8_t>(1);
+    w.end();
+    w.end();
+    w.head(10, "block_position_data");
+    w.end();
+    w.end(); // default
+    w.end(); // palette
+  }
+  w.end(); // structure
+  w.head(9, "structure_world_origin");
+  w.put<std::uint8_t>(3);
+  w.put<std::int32_t>(3);
+  w.put<std::int32_t>(0);
+  w.put<std::int32_t>(0);
+  w.put<std::int32_t>(0);
+  w.end(); // root
+  return w.b;
+}
+
+static void testParse() {
+  const int sx = 2, sy = 3, sz = 4;
+  std::vector<std::int32_t> idx(std::size_t(sx * sy * sz), 1);
+  auto at = [&](int x, int y, int z) -> std::int32_t & { return idx[std::size_t((x * sy + y) * sz + z)]; };
+  at(0, 0, 0) = 0;
+  at(1, 2, 3) = 2;
+  at(1, 0, 2) = -1;
+  auto data = makeStructure(sx, sy, sz, idx);
+  auto s = schematic::parseMcStructure(data);
+  CHECK(s.size.x == 2 && s.size.y == 3 && s.size.z == 4);
+  CHECK(s.palette.size() == 3);
+  CHECK(s.palette[0].name == "minecraft:stone");
+  CHECK(s.at(0, 0, 0) == 0);
+  CHECK(s.at(1, 2, 3) == 2);
+  CHECK(s.at(1, 0, 2) == schematic::McStructure::kVoid);
+  CHECK(s.blockCount() == 2);
+  CHECK(s.expectsBlock(0, 0, 0) && !s.expectsBlock(0, 1, 0));
+  CHECK(std::get<std::int32_t>(s.palette[2].states.at("upside_down_bit")) == 1);
+  CHECK(std::get<std::int32_t>(s.palette[2].states.at("weirdo_direction")) == 0);
+  CHECK(s.waterLayer.size() == idx.size());
+
+  // Truncated data must fail cleanly.
+  data.resize(data.size() / 2);
+  bool threw = false;
+  try {
+    schematic::parseMcStructure(data);
+  } catch (const schematic::LoadError &) {
+    threw = true;
+  }
+  CHECK(threw);
+}
+
+static void testTransforms() {
+  const schematic::Size size{3, 2, 5};
+  for (int rot = 0; rot < 4; rot++)
+    for (int m = 0; m < 4; m++) {
+      schematic::Transform t{rot, bool(m & 1), bool(m & 2)};
+      auto fp = schematic::footprint(size, rot);
+      int seen = 0;
+      for (int x = 0; x < size.x; x++)
+        for (int y = 0; y < size.y; y++)
+          for (int z = 0; z < size.z; z++) {
+            auto p = schematic::toPlaced(x, y, z, size, t);
+            CHECK(p.x >= 0 && p.x < fp.x && p.z >= 0 && p.z < fp.z);
+            auto back = schematic::toLocal(p.x, p.y, p.z, size, t);
+            CHECK(back && back->x == x && back->y == y && back->z == z);
+            seen++;
+          }
+      CHECK(seen == size.x * size.y * size.z);
+      CHECK(!schematic::toLocal(-1, 0, 0, size, t));
+      CHECK(!schematic::toLocal(fp.x, 0, 0, size, t));
+    }
+  // A quarter turn clockwise sends +X to +Z.
+  schematic::Transform q{1, false, false};
+  auto a = schematic::toPlaced(0, 0, 0, size, q);
+  auto b = schematic::toPlaced(1, 0, 0, size, q);
+  CHECK(b.z - a.z == 1 && b.x == a.x);
+}
+
+static void testStates() {
+  using schematic::StateMap;
+  StateMap stairs{{"weirdo_direction", 0}, {"upside_down_bit", 1}};   // east
+  StateMap card{{"minecraft:cardinal_direction", std::string("north")}};
+  StateMap log{{"pillar_axis", std::string("x")}};
+  StateMap sign{{"ground_sign_direction", 0}};                        // south
+  StateMap facing{{"facing_direction", 2}};                           // north
+
+  schematic::Transform r1{1, false, false};
+  CHECK(std::get<std::int32_t>(schematic::transformStates(stairs, r1).at("weirdo_direction")) == 2); // east -> south
+  CHECK(std::get<std::int32_t>(schematic::transformStates(stairs, r1).at("upside_down_bit")) == 1);
+  CHECK(std::get<std::string>(schematic::transformStates(card, r1).at("minecraft:cardinal_direction")) == "east");
+  CHECK(std::get<std::string>(schematic::transformStates(log, r1).at("pillar_axis")) == "z");
+  CHECK(std::get<std::int32_t>(schematic::transformStates(sign, r1).at("ground_sign_direction")) == 4); // west
+  CHECK(std::get<std::int32_t>(schematic::transformStates(facing, r1).at("facing_direction")) == 5);    // east
+
+  schematic::Transform mx{0, true, false};
+  CHECK(std::get<std::int32_t>(schematic::transformStates(stairs, mx).at("weirdo_direction")) == 1); // east -> west
+  CHECK(std::get<std::string>(schematic::transformStates(card, mx).at("minecraft:cardinal_direction")) == "north");
+  schematic::Transform mz{0, false, true};
+  CHECK(std::get<std::string>(schematic::transformStates(card, mz).at("minecraft:cardinal_direction")) == "south");
+  CHECK(std::get<std::int32_t>(schematic::transformStates(sign, mz).at("ground_sign_direction")) == 8);
+
+  // Four quarter turns are the identity.
+  StateMap s = stairs;
+  for (int i = 0; i < 4; i++) s = schematic::transformStates(s, r1);
+  CHECK(s == stairs);
+}
+
+static void testProjection() {
+  render::Camera cam;
+  cam.eye = {0, 0, 0};
+  cam.width = 1000;
+  cam.height = 500;
+  cam.fovYDeg = 90;
+  {
+    render::Projector p(cam); // yaw 0 looks to +Z
+    auto c = p.point({0, 0, 10});
+    CHECK(c && std::fabs((*c)[0] - 500) < 1e-3 && std::fabs((*c)[1] - 250) < 1e-3);
+    CHECK(!p.point({0, 0, -10}));
+    auto r = p.point({-10, 0, 10}); // facing south, west (-X) is on the right
+    CHECK(r && (*r)[0] > 500);
+    auto u = p.point({0, 5, 10});
+    CHECK(u && (*u)[1] < 250 && std::fabs((*u)[1] - 125) < 1e-3); // 45° half-fov: y=5 at z=10 is half way up
+  }
+  {
+    cam.yawDeg = 90; // looks to -X
+    render::Projector p(cam);
+    auto c = p.point({-10, 0, 0});
+    CHECK(c && std::fabs((*c)[0] - 500) < 1e-3);
+  }
+  {
+    cam.yawDeg = 0;
+    cam.pitchDeg = 90; // straight down
+    render::Projector p(cam);
+    auto c = p.point({0, -10, 0});
+    CHECK(c && std::fabs((*c)[0] - 500) < 1e-3 && std::fabs((*c)[1] - 250) < 1e-3);
+  }
+  {
+    cam.pitchDeg = 0;
+    render::Projector p(cam);
+    // Segment crossing the near plane is cut, and the visible half is clipped to the screen.
+    auto l = p.segment({0, 0, -5}, {0, 0, 5});
+    CHECK(l.has_value());
+    auto off = p.segment({1000, 0, 1}, {2000, 0, 1});
+    CHECK(!off.has_value());
+    auto e = render::boxEdges({0, 0, 0}, {1, 1, 1});
+    int len1 = 0;
+    for (auto &edge : e) {
+      double d = std::fabs(edge[0].x - edge[1].x) + std::fabs(edge[0].y - edge[1].y) + std::fabs(edge[0].z - edge[1].z);
+      if (std::fabs(d - 1) < 1e-9) len1++;
+    }
+    CHECK(len1 == 12);
+  }
+}
+
+int main() {
+  testParse();
+  testTransforms();
+  testStates();
+  testProjection();
+  if (gFailures) {
+    std::printf("%d check(s) failed\n", gFailures);
+    return 1;
+  }
+  std::printf("all tests passed\n");
+  return 0;
+}

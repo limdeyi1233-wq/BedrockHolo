@@ -1,0 +1,52 @@
+cmake_minimum_required(VERSION 3.22)
+project(lamium_projection LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Game-independent core: structure files, placement maths, projection.
+add_library(lamium_core STATIC
+    src/nbt/Nbt.cpp
+    src/schematic/McStructure.cpp
+    src/schematic/Placement.cpp
+    src/render/Projection.cpp)
+target_include_directories(lamium_core PUBLIC src)
+set_target_properties(lamium_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+if(NOT ANDROID)
+    # Host build: unit tests only.
+    enable_testing()
+    add_executable(lamium_tests tests/Tests.cpp)
+    target_link_libraries(lamium_tests PRIVATE lamium_core)
+    add_test(NAME lamium_tests COMMAND lamium_tests)
+    return()
+endif()
+
+include(FetchContent)
+
+# The preloader the launcher ships (LeviLauncher-Android pins this commit).
+set(PRELOADER_ANDROID_COMMIT cc08b40a31471d3e2dedb267f5f17b28da2b0604)
+if(NOT PRELOADER_ANDROID_ROOT)
+    FetchContent_Declare(preloader_android
+        GIT_REPOSITORY https://github.com/LiteLDev/preloader-android.git
+        GIT_TAG ${PRELOADER_ANDROID_COMMIT})
+    FetchContent_GetProperties(preloader_android)
+    if(NOT preloader_android_POPULATED)
+        FetchContent_Populate(preloader_android)
+    endif()
+    set(PRELOADER_ANDROID_ROOT "${preloader_android_SOURCE_DIR}")
+endif()
+
+# Builds the preloader target, which also fetches fmt, nlohmann_json, etc.
+add_subdirectory("${PRELOADER_ANDROID_ROOT}" "${CMAKE_BINARY_DIR}/_preloader")
+
+find_library(LOG_LIB log)
+
+add_library(lamium_projection SHARED
+    src/LamiumMod.cpp
+    src/Settings.cpp)
+target_include_directories(lamium_projection PRIVATE src "${PRELOADER_ANDROID_ROOT}/include")
+target_link_libraries(lamium_projection PRIVATE lamium_core preloader nlohmann_json::nlohmann_json fmt::fmt ${LOG_LIB})
+target_compile_options(lamium_projection PRIVATE -Wall -Wextra -fvisibility=hidden -fvisibility-inlines-hidden)
+target_link_options(lamium_projection PRIVATE -Wl,--gc-sections -Wl,-z,max-page-size=16384)

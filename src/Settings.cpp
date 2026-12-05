@@ -1,0 +1,75 @@
+#include "Settings.h"
+
+#include <algorithm>
+#include <fstream>
+
+#include <nlohmann/json.hpp>
+
+namespace lamium {
+
+using nlohmann::json;
+
+Settings loadSettings(const std::filesystem::path &file) {
+  Settings s;
+  std::ifstream in(file);
+  if (!in) return s;
+  json j = json::parse(in, nullptr, false);
+  if (j.is_discarded() || !j.is_object()) return s;
+  auto &p = s.placement;
+  if (auto it = j.find("placement"); it != j.end() && it->is_object()) {
+    const json &q = *it;
+    p.file = q.value("file", p.file);
+    p.dimension = q.value("dimension", p.dimension);
+    p.origin.x = q.value("x", 0);
+    p.origin.y = q.value("y", 64);
+    p.origin.z = q.value("z", 0);
+    p.transform.rot = q.value("rot", 0) & 3;
+    p.transform.mirrorX = q.value("mirrorX", false);
+    p.transform.mirrorZ = q.value("mirrorZ", false);
+    p.visible = q.value("visible", true);
+    p.layerMode = static_cast<schematic::LayerMode>(std::clamp(q.value("layerMode", 0), 0, 2));
+    p.layer = std::max(0, q.value("layer", 0));
+  }
+  s.preview = j.value("preview", s.preview);
+  s.maxBoxes = std::clamp(j.value("maxBoxes", s.maxBoxes), 10, 340);
+  s.radius = std::clamp(j.value("radius", s.radius), 2, 64);
+  s.fovY = std::clamp(j.value("fovY", s.fovY), 30.0f, 140.0f);
+  s.lineWidth = std::clamp(j.value("lineWidth", s.lineWidth), 1.0f, 8.0f);
+  return s;
+}
+
+bool saveSettings(const std::filesystem::path &file, const Settings &s) {
+  const auto &p = s.placement;
+  json j = {
+      {"placement",
+       {{"file", p.file},
+        {"dimension", p.dimension},
+        {"x", p.origin.x},
+        {"y", p.origin.y},
+        {"z", p.origin.z},
+        {"rot", p.transform.rot},
+        {"mirrorX", p.transform.mirrorX},
+        {"mirrorZ", p.transform.mirrorZ},
+        {"visible", p.visible},
+        {"layerMode", static_cast<int>(p.layerMode)},
+        {"layer", p.layer}}},
+      {"preview", s.preview},
+      {"maxBoxes", s.maxBoxes},
+      {"radius", s.radius},
+      {"fovY", s.fovY},
+      {"lineWidth", s.lineWidth},
+  };
+  std::error_code ec;
+  std::filesystem::create_directories(file.parent_path(), ec);
+  const auto tmp = file.string() + ".tmp";
+  {
+    std::ofstream out(tmp, std::ios::trunc);
+    if (!out) return false;
+    out << j.dump(2);
+    if (!out) return false;
+  }
+  std::filesystem::rename(tmp, file, ec);
+  return !ec;
+}
+
+} // namespace lamium

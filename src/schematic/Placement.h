@@ -1,0 +1,56 @@
+// Where a structure sits in the world and how it is turned.
+// Order: mirror in the structure's own space, then turn clockwise (seen from
+// above) in quarter turns. `origin` is the minimum corner of the turned footprint.
+#pragma once
+
+#include <optional>
+#include <string>
+
+#include "schematic/McStructure.h"
+
+namespace lamium::schematic {
+
+struct Vec3i {
+  int x = 0, y = 0, z = 0;
+  bool operator==(const Vec3i &) const = default;
+};
+
+enum class LayerMode { All = 0, Single = 1, Below = 2 };
+
+struct Transform {
+  int rot = 0; // 0..3 clockwise quarter turns
+  bool mirrorX = false;
+  bool mirrorZ = false;
+
+  [[nodiscard]] bool isIdentity() const { return rot == 0 && !mirrorX && !mirrorZ; }
+};
+
+struct Placement {
+  std::string file; // relative to the schematics folder
+  std::string dimension = "overworld";
+  Vec3i origin;
+  Transform transform;
+  bool visible = true;
+  LayerMode layerMode = LayerMode::All;
+  int layer = 0;
+};
+
+/** Footprint size after turning. */
+Size footprint(const Size &size, int rot);
+
+/** Offset inside the placed footprint -> cell in the structure, if inside. */
+std::optional<Vec3i> toLocal(int u, int y, int v, const Size &size, const Transform &t);
+
+/** Cell in the structure -> offset inside the placed footprint. */
+Vec3i toPlaced(int x, int y, int z, const Size &size, const Transform &t);
+
+/** Whether a structure layer (0 = bottom) is shown under the placement's layer mode. */
+bool layerShown(const Placement &p, int y);
+
+/** Block states as they must look in the world after the transform. */
+StateMap transformStates(const StateMap &states, const Transform &t);
+
+/** True for states we cannot turn yet; they are skipped when the placement is turned. */
+bool isUnturnableState(std::string_view name);
+
+} // namespace lamium::schematic

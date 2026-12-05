@@ -1,0 +1,453 @@
+// Lamium Projection for LeviLauncher (Android).
+//
+// Milestone 1: loads in the launcher, lists and reads .mcstructure files,
+// keeps the placement settings in the Mod Menu and draws a rotating 3D
+// preview of the chosen structure. Drawing the projection in the world needs
+// the camera and block access from the game, which comes next.
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <thread>
+#include <unordered_set>
+#include <vector>
+
+#include <pl/Mod.hpp>
+#include <pl/ModMenu.hpp>
+
+#include "Settings.h"
+#include "render/Projection.h"
+#include "schematic/McStructure.h"
+#include "schematic/Placement.h"
+
+namespace {
+
+using namespace lamium;
+using pl::modmenu::ConfigType;
+using pl::modmenu::DrawCommand;
+using pl::modmenu::DrawCommandType;
+
+constexpr const char *kVersion = "0.1.0";
+constexpr const char *kModuleId = "lamium.projection";
+constexpr const char *kNoFiles = "（没有文件）";
+
+constexpr std::uint32_t kWhite = 0xFFFFFFFFu;
+constexpr std::uint32_t kGrey = 0xFFB0B0B0u;
+constexpr std::uint32_t kCyan = 0xFF4CE0FFu;
+constexpr std::uint32_t kRed = 0xFFFF5050u;
+constexpr std::uint32_t kYellow = 0xFFFFE066u;
+constexpr std::uint32_t kPanelBg = 0x99000000u;
+
+struct LoadedFile {
+  std::string name;
+  std::shared_ptr<const schematic::McStructure> structure;
+  std::string error;
+  // Cells with at least one open side, for the preview: x, y, z.
+  std::vector<std::array<int, 3>> shell;
+};
+
+std::string joinOptions(const std::vector<std::string> &names) {
+  std::string out;
+  for (const auto &n : names) {
+    if (!out.empty()) out += ',';
+    std::string clean = n;
+    std::replace(clean.begin(), clean.end(), ',', '_');
+    out += clean;
+  }
+  return out;
+}
+
+std::optional<int> parseInt(std::string_view v) {
+  std::string s(v);
+  char *end = nullptr;
+  long n = std::strtol(s.c_str(), &end, 10);
+  if (end == s.c_str() || *end != '\0') return std::nullopt;
+  return int(std::clamp<long>(n, -30'000'000, 30'000'000));
+}
+
+bool parseBool(std::string_view v) { return v == "true" || v == "1" || v == "on"; }
+
+class LamiumMod {
+public:
+  static LamiumMod &instance() {
+    static LamiumMod mod;
+    return mod;
+  }
+
+  LamiumMod() : mSelf(*ll::mod::NativeMod::current()) {}
+
+  [[nodiscard]] ll::mod::NativeMod &getSelf() const { return mSelf; }
+
+  bool load() {
+    std::error_code ec;
+    std::filesystem::create_directories(schematicsDir(), ec);
+    if (ec) mSelf.getLogger().warn("Cannot create {}: {}", schematicsDir().string(), ec.message());
+    std::lock_guard lock(mMutex);
+    mSettings = loadSettings(settingsFile());
+    mSelf.getLogger().info("Loaded settings; schematics folder: {}", schematicsDir().string());
+    return true;
+  }
+
+  bool enable() {
+    scanFiles();
+    if (!registerMenu()) {
+      mSelf.getLogger().error("Failed to register the Mod Menu module");
+      return false;
+    }
+    mRunning = true;
+    mWorker = std::thread([this] { workerLoop(); });
+    mSelf.getLogger().info("Enabled");
+    return true;
+  }
+
+  bool disable() {
+    mRunning = false;
+    if (mWorker.joinable()) mWorker.join();
+    pl::modmenu::unregisterModule(kModuleId);
+    mSelf.getLogger().info("Disabled");
+    return true;
+  }
+
+  bool unload() {
+    std::lock_guard lock(mMutex);
+    saveSettings(settingsFile(), mSettings);
+    return true;
+  }
+
+private:
+  ll::mod::NativeMod &mSelf;
+  std::mutex mMutex; // guards everything below
+  Settings mSettings;
+  std::vector<std::string> mFiles;
+  std::shared_ptr<LoadedFile> mLoaded;
+  std::atomic_bool mModuleOn{true};
+  std::atomic_bool mRunning{false};
+  std::atomic_bool mRescan{false};
+  std::thread mWorker;
+
+  [[nodiscard]] std::filesystem::path schematicsDir() const { return mSelf.getDataDir() / "schematics"; }
+  [[nodiscard]] std::filesystem::path settingsFile() const { return mSelf.getConfigDir() / "projection.json"; }
+
+  void scanFiles() {
+    std::vector<std::string> files;
+    std::error_code ec;
+    const auto root = schematicsDir();
+    for (auto it = std::filesystem::recursive_directory_iterator(root, ec);
+         !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+      if (!it->is_regular_file(ec)) continue;
+      auto ext = it->path().extension().string();
+      std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
+      if (ext == ".mcstructure") files.push_back(std::filesystem::relative(it->path(), root, ec).generic_string());
+    }
+    std::sort(files.begin(), files.end());
+    std::lock_guard lock(mMutex);
+    mFiles = std::move(files);
+    if (mSettings.placement.file.empty() && !mFiles.empty()) mSettings.placement.file = mFiles.front();
+  }
+
+  bool registerMenu() {
+    Settings s;
+    std::vector<std::string> files;
+    {
+      std::lock_guard lock(mMutex);
+      s = mSettings;
+      files = mFiles;
+    }
+    const auto &p = s.placement;
+    int fileIndex = 0;
+    for (std::size_t i = 0; i < files.size(); i++)
+      if (files[i] == p.file) fileIndex = int(i);
+    const std::string fileOptions = files.empty() ? kNoFiles : joinOptions(files);
+    auto b = [](bool v) { return std::string(v ? "true" : "false"); };
+
+    return pl::modmenu::ModuleBuilder(kModuleId, "Lamium 投影")
+        .modId(mSelf.getId())
+        .description("把 .mcstructure 结构投影到世界里，照着搭建。结构文件放在：" + schematicsDir().string())
+        .defaultEnabled(true)
+        .onToggle([](std::string_view, bool on) { instance().mModuleOn = on; })
+        .onConfigChanged([](std::string_view id, std::string_view key, std::string_view value) {
+          if (id == kModuleId) instance().onConfig(key, value);
+        })
+        .config("file", "结构文件", ConfigType::Radio, std::to_string(fileIndex), fileOptions)
+        .config("rescan", "重新扫描文件夹", ConfigType::Button)
+        .config("x", "位置 X", ConfigType::Text, std::to_string(p.origin.x))
+        .config("y", "位置 Y", ConfigType::Text, std::to_string(p.origin.y))
+        .config("z", "位置 Z", ConfigType::Text, std::to_string(p.origin.z))
+        .config("rot", "旋转", ConfigType::Radio, std::to_string(p.transform.rot), "0°,90°,180°,270°")
+        .config("mirrorX", "左右镜像 (X)", ConfigType::Toggle, b(p.transform.mirrorX))
+        .config("mirrorZ", "前后镜像 (Z)", ConfigType::Toggle, b(p.transform.mirrorZ))
+        .config("layerMode", "分层显示", ConfigType::Radio, std::to_string(int(p.layerMode)),
+                "全部,只显示一层,这一层及以下")
+        .config("layer", "层（从下往上，0 开始）", ConfigType::SliderInt, std::to_string(p.layer), "0", "383")
+        .config("preview", "显示结构预览", ConfigType::Toggle, b(s.preview))
+        .config("fovY", "视野 FOV（对齐用）", ConfigType::SliderInt, std::to_string(int(s.fovY)), "30", "140")
+        .config("lineWidth", "线宽", ConfigType::SliderFloat, std::to_string(s.lineWidth), "1", "6")
+        .registerModule();
+  }
+
+  void onConfig(std::string_view key, std::string_view value) {
+    if (key == "rescan") {
+      mRescan = true; // re-registering from inside the callback is unsafe; the worker does it
+      return;
+    }
+    std::lock_guard lock(mMutex);
+    auto &p = mSettings.placement;
+    if (key == "file") {
+      if (auto i = parseInt(value); i && *i >= 0 && std::size_t(*i) < mFiles.size()) p.file = mFiles[std::size_t(*i)];
+    } else if (key == "x") {
+      if (auto v = parseInt(value)) p.origin.x = *v;
+    } else if (key == "y") {
+      if (auto v = parseInt(value)) p.origin.y = *v;
+    } else if (key == "z") {
+      if (auto v = parseInt(value)) p.origin.z = *v;
+    } else if (key == "rot") {
+      if (auto v = parseInt(value)) p.transform.rot = *v & 3;
+    } else if (key == "mirrorX") {
+      p.transform.mirrorX = parseBool(value);
+    } else if (key == "mirrorZ") {
+      p.transform.mirrorZ = parseBool(value);
+    } else if (key == "layerMode") {
+      if (auto v = parseInt(value)) p.layerMode = static_cast<schematic::LayerMode>(std::clamp(*v, 0, 2));
+    } else if (key == "layer") {
+      if (auto v = parseInt(value)) p.layer = std::max(0, *v);
+    } else if (key == "preview") {
+      mSettings.preview = parseBool(value);
+    } else if (key == "fovY") {
+      if (auto v = parseInt(value)) mSettings.fovY = float(std::clamp(*v, 30, 140));
+    } else if (key == "lineWidth") {
+      mSettings.lineWidth = std::clamp(float(std::atof(std::string(value).c_str())), 1.0f, 8.0f);
+    } else {
+      return;
+    }
+    saveSettings(settingsFile(), mSettings);
+  }
+
+  std::shared_ptr<LoadedFile> ensureLoaded(const std::string &file) {
+    {
+      std::lock_guard lock(mMutex);
+      if (mLoaded && mLoaded->name == file) return mLoaded;
+    }
+    auto lf = std::make_shared<LoadedFile>();
+    lf->name = file;
+    if (file.empty()) {
+      lf->error = "还没有结构文件";
+    } else {
+      try {
+        auto t0 = std::chrono::steady_clock::now();
+        auto s = std::make_shared<schematic::McStructure>(schematic::loadMcStructure(schematicsDir() / file));
+        lf->shell = shellCells(*s);
+        lf->structure = std::move(s);
+        auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        mSelf.getLogger().info("Loaded {} in {} ms", file, ms);
+      } catch (const std::exception &e) {
+        lf->error = e.what();
+        mSelf.getLogger().warn("Cannot load {}: {}", file, e.what());
+      }
+    }
+    std::lock_guard lock(mMutex);
+    mLoaded = lf;
+    return lf;
+  }
+
+  static std::vector<std::array<int, 3>> shellCells(const schematic::McStructure &s) {
+    std::vector<std::array<int, 3>> out;
+    auto solid = [&](int x, int y, int z) {
+      if (x < 0 || y < 0 || z < 0 || x >= s.size.x || y >= s.size.y || z >= s.size.z) return false;
+      return s.expectsBlock(x, y, z);
+    };
+    for (int x = 0; x < s.size.x; x++)
+      for (int y = 0; y < s.size.y; y++)
+        for (int z = 0; z < s.size.z; z++) {
+          if (!solid(x, y, z)) continue;
+          if (solid(x + 1, y, z) && solid(x - 1, y, z) && solid(x, y + 1, z) && solid(x, y - 1, z) &&
+              solid(x, y, z + 1) && solid(x, y, z - 1))
+            continue;
+          out.push_back({x, y, z});
+          if (out.size() >= 200'000) return out;
+        }
+    return out;
+  }
+
+  void workerLoop() {
+    using namespace std::chrono;
+    const auto start = steady_clock::now();
+    while (mRunning) {
+      if (mRescan.exchange(false)) {
+        scanFiles();
+        pl::modmenu::unregisterModule(kModuleId);
+        registerMenu();
+      }
+      if (mModuleOn) {
+        Settings s;
+        {
+          std::lock_guard lock(mMutex);
+          s = mSettings;
+        }
+        auto lf = ensureLoaded(s.placement.file);
+        const double t = duration<double>(steady_clock::now() - start).count();
+        auto cmds = buildFrame(s, *lf, t);
+        pl::modmenu::submitDrawCommands(kModuleId, cmds);
+      }
+      std::this_thread::sleep_for(milliseconds(50));
+    }
+    pl::modmenu::submitDrawCommands(kModuleId, {});
+  }
+
+  static void text(std::vector<DrawCommand> &out, float x, float y, std::string s, std::uint32_t color,
+                   float size = 26.0f) {
+    DrawCommand c;
+    c.type = DrawCommandType::Text;
+    c.x = x;
+    c.y = y;
+    c.text = std::move(s);
+    c.color = color;
+    c.size = size;
+    out.push_back(std::move(c));
+  }
+
+  static void line(std::vector<DrawCommand> &out, const render::Line2 &l, std::uint32_t color, float width) {
+    DrawCommand c;
+    c.type = DrawCommandType::Line;
+    c.x = l.x0;
+    c.y = l.y0;
+    c.w = l.x1 - l.x0; // the overlay takes the end point as an offset
+    c.h = l.y1 - l.y0;
+    c.color = color;
+    c.size = width;
+    out.push_back(std::move(c));
+  }
+
+  std::vector<DrawCommand> buildFrame(const Settings &s, const LoadedFile &lf, double t) {
+    std::vector<DrawCommand> out;
+    const auto surface = pl::modmenu::getHudSurfaceSize();
+    const float W = surface.width > 0 ? surface.width : 1920.0f;
+    const float H = surface.height > 0 ? surface.height : 1080.0f;
+
+    // Status panel, top-left.
+    float x = 24, y = 90;
+    DrawCommand bg;
+    bg.type = DrawCommandType::RectFilled;
+    bg.x = 12;
+    bg.y = 56;
+    bg.w = std::min(W * 0.5f, 760.0f);
+    bg.h = 150;
+    bg.color = kPanelBg;
+    bg.x3 = 10;
+    out.push_back(bg);
+    text(out, x, y, std::string("Lamium 投影 ") + kVersion, kCyan, 28);
+    y += 32;
+    if (lf.structure) {
+      const auto &st = *lf.structure;
+      const auto fp = schematic::footprint(st.size, s.placement.transform.rot);
+      text(out, x, y,
+           lf.name + "  " + std::to_string(fp.x) + "×" + std::to_string(fp.y) + "×" + std::to_string(fp.z) + "  " +
+               std::to_string(st.blockCount()) + " 个方块",
+           kWhite, 24);
+    } else {
+      text(out, x, y, lf.error.empty() ? "读取中…" : "结构：" + lf.error, kRed, 24);
+      if (lf.name.empty()) {
+        y += 26;
+        text(out, x, y, "把 .mcstructure 放到：" + schematicsDir().string(), kGrey, 18);
+      }
+    }
+    y += 30;
+    const auto &o = s.placement.origin;
+    text(out, x, y,
+         "位置 " + std::to_string(o.x) + ", " + std::to_string(o.y) + ", " + std::to_string(o.z) + "  旋转 " +
+             std::to_string(s.placement.transform.rot * 90) + "°",
+         kGrey, 22);
+    y += 28;
+    text(out, x, y, "世界内投影：下一版接入（需要游戏相机和方块数据）", kYellow, 20);
+
+    if (s.preview && lf.structure) drawPreview(out, s, lf, t, W, H);
+    return out;
+  }
+
+  void drawPreview(std::vector<DrawCommand> &out, const Settings &s, const LoadedFile &lf, double t, float W,
+                   float H) {
+    const auto &st = *lf.structure;
+    const float size = std::min({W, H}) * 0.42f;
+    const float px = W - size - 24, py = 56;
+    DrawCommand bg;
+    bg.type = DrawCommandType::RectFilled;
+    bg.x = px;
+    bg.y = py;
+    bg.w = size;
+    bg.h = size;
+    bg.color = kPanelBg;
+    bg.x3 = 10;
+    out.push_back(bg);
+
+    const auto fp = schematic::footprint(st.size, s.placement.transform.rot);
+    const double radius = 0.5 * std::sqrt(double(fp.x) * fp.x + double(fp.y) * fp.y + double(fp.z) * fp.z);
+    const render::Vec3 center{fp.x / 2.0, fp.y / 2.0, fp.z / 2.0};
+    const double yaw = std::fmod(t * 25.0, 360.0);
+    const double pitch = 30.0;
+    const double fov = 40.0;
+    const double dist = radius / std::sin(fov * 3.14159265358979 / 360.0) * 1.05;
+    const double yr = yaw * 3.14159265358979 / 180.0, pr = pitch * 3.14159265358979 / 180.0;
+    // Eye behind the look direction.
+    render::Camera cam;
+    cam.eye = {center.x + std::sin(yr) * std::cos(pr) * dist, center.y + std::sin(pr) * dist,
+               center.z - std::cos(yr) * std::cos(pr) * dist};
+    cam.yawDeg = float(yaw);
+    cam.pitchDeg = float(pitch);
+    cam.fovYDeg = float(fov);
+    cam.width = size;
+    cam.height = size;
+    render::Projector proj(cam);
+
+    auto emit = [&](const render::Vec3 &a, const render::Vec3 &b, std::uint32_t color, float width) {
+      if (auto l = proj.segment(a, b)) {
+        render::Line2 m{l->x0 + px, l->y0 + py, l->x1 + px, l->y1 + py};
+        line(out, m, color, width);
+      }
+    };
+    for (const auto &e : render::boxEdges({0, 0, 0}, {double(fp.x), double(fp.y), double(fp.z)}))
+      emit(e[0], e[1], kCyan, 2.0f);
+
+    // Unique edges of the outer blocks, nearest first, within the overlay's budget.
+    struct Edge {
+      render::Vec3 a, b;
+      double d;
+    };
+    std::vector<Edge> edges;
+    std::unordered_set<std::uint64_t> seen;
+    const std::size_t budget = 3500;
+    const std::size_t step = std::max<std::size_t>(1, lf.shell.size() / 4000);
+    for (std::size_t i = 0; i < lf.shell.size(); i += step) {
+      const auto &c = lf.shell[i];
+      if (!schematic::layerShown(s.placement, c[1])) continue;
+      const auto pc = schematic::toPlaced(c[0], c[1], c[2], st.size, s.placement.transform);
+      for (const auto &e : render::boxEdges({double(pc.x), double(pc.y), double(pc.z)},
+                                            {pc.x + 1.0, pc.y + 1.0, pc.z + 1.0})) {
+        auto key = [](const render::Vec3 &v) {
+          return (std::uint64_t(std::int64_t(v.x) & 0xFFFFF) << 40) | (std::uint64_t(std::int64_t(v.y) & 0xFFFFF) << 20) |
+                 std::uint64_t(std::int64_t(v.z) & 0xFFFFF);
+        };
+        std::uint64_t ka = key(e[0]), kb = key(e[1]);
+        std::uint64_t k = (ka < kb ? ka : kb) * 1000003u ^ (ka < kb ? kb : ka);
+        if (!seen.insert(k).second) continue;
+        render::Vec3 mid{(e[0].x + e[1].x) / 2, (e[0].y + e[1].y) / 2, (e[0].z + e[1].z) / 2};
+        edges.push_back({e[0], e[1], proj.depth(mid)});
+      }
+    }
+    if (edges.size() > budget) {
+      std::nth_element(edges.begin(), edges.begin() + long(budget), edges.end(),
+                       [](const Edge &a, const Edge &b) { return a.d < b.d; });
+      edges.resize(budget);
+    }
+    for (const auto &e : edges) emit(e.a, e.b, 0xCCFFFFFFu, 1.0f);
+    text(out, px + 12, py + size - 14, "预览（自动旋转）", kGrey, 18);
+  }
+};
+
+} // namespace
+
+PL_REGISTER_MOD(LamiumMod, LamiumMod::instance())

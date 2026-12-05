@@ -1,0 +1,25 @@
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+      - name: Host tests
+        run: |
+          cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined"
+          cmake --build build-host
+          ./build-host/lamium_tests
+      - name: Android build
+        run: tools/build.sh "$ANDROID_NDK_LATEST_HOME"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lamium-projection-levipack
+          path: dist/lamium-projection.levipack
