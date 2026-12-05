@@ -40,7 +40,7 @@
 
 ## 自己编译
 
-需要 Android NDK（r27 测试过）、CMake 3.22+、Ninja、Python 3。
+需要 Android NDK r27（r30 编译不过：preloader 用的 fmt 11.2 不兼容）、CMake 3.22+、Ninja、Python 3。
 
 ```bash
 tools/build.sh /path/to/android-ndk

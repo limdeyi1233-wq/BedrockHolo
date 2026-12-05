@@ -17,8 +17,15 @@ jobs:
           cmake -S . -B build-host -G Ninja -DCMAKE_BUILD_TYPE=Debug -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined"
           cmake --build build-host
           ./build-host/lamium_tests tests/data
+      # fmt 11.2 (used by the preloader) does not build with NDK r30; use the NDK this project is tested with.
+      - name: Install Android NDK r27c
+        id: ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r27c
+          add-to-path: false
       - name: Android build
-        run: tools/build.sh "$ANDROID_NDK_LATEST_HOME"
+        run: tools/build.sh "${{ steps.ndk.outputs.ndk-path }}"
       - uses: actions/upload-artifact@v4
         with:
           name: lamium-projection-levipack
