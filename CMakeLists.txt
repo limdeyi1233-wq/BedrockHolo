@@ -62,8 +62,9 @@ add_library(lamium_projection SHARED
     src/game/CameraProbe.cpp
     src/game/BlockReader.cpp
     src/game/ServerBridge.cpp
+    src/game/GhostGL.cpp
     src/game/Textures.cpp)
 target_include_directories(lamium_projection PRIVATE src "${PRELOADER_ANDROID_ROOT}/include")
-target_link_libraries(lamium_projection PRIVATE lamium_core preloader nlohmann_json::nlohmann_json fmt::fmt ${LOG_LIB})
+target_link_libraries(lamium_projection PRIVATE lamium_core preloader nlohmann_json::nlohmann_json fmt::fmt ${LOG_LIB} EGL GLESv3)
 target_compile_options(lamium_projection PRIVATE -Wall -Wextra -fvisibility=hidden -fvisibility-inlines-hidden)
 target_link_options(lamium_projection PRIVATE -Wl,--gc-sections -Wl,-z,max-page-size=16384)

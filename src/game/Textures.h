@@ -2,9 +2,12 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
 #include <cstdint>
 #include <string>
 #include <vector>
+
+#include "assets/Image.h"
 
 namespace lamium::game {
 
@@ -30,6 +33,9 @@ enum class BlockFace { Up, Down, Side };
  * the block has no texture. Cached per block, face and detail.
  */
 std::vector<std::uint32_t> blockFaceColors(const std::string &blockName, BlockFace face, int detail);
+
+/** A block face's texture (the top square of animated strips); nullopt if the block has none. */
+std::optional<assets::Image> blockFaceImage(const std::string &blockName, BlockFace face);
 
 /** One line about where textures come from, for the debug text. */
 std::string texturesStatus();

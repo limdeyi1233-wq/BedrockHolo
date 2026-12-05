@@ -466,6 +466,19 @@ std::string blockIcon(const std::string &blockName) {
   return id;
 }
 
+std::optional<assets::Image> blockFaceImage(const std::string &blockName, BlockFace face) {
+  std::lock_guard lock(gMutex);
+  if (!gLib.loaded) load(gLib);
+  std::string shortName = blockName;
+  if (auto c = shortName.find(':'); c != std::string::npos) shortName.erase(0, c + 1);
+  auto img = faceImage(gLib, shortName, face);
+  if (!img || img->width <= 0 || img->height <= 0) return std::nullopt;
+  const int side = std::min(img->width, img->height);
+  if (img->height > side) img->rgba.resize(std::size_t(side) * std::size_t(img->width) * 4); // first frame
+  img->height = side;
+  return img;
+}
+
 std::vector<std::uint32_t> blockFaceColors(const std::string &blockName, BlockFace face, int detail) {
   std::lock_guard lock(gMutex);
   if (!gLib.loaded) load(gLib);

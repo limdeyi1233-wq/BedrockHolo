@@ -48,6 +48,7 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.ghostStyle = std::clamp(j.value("ghostStyle", s.ghostStyle), 0, 1);
   s.ghostDetail = std::clamp(j.value("ghostDetail", s.ghostDetail), 0, 16);
   s.ghostAlpha = std::clamp(j.value("ghostAlpha", s.ghostAlpha), 0.1f, 1.0f);
+  s.gl3d = j.value("gl3d", s.gl3d);
   s.showTarget = j.value("showTarget", s.showTarget);
   s.autoSelect = j.value("autoSelect", s.autoSelect);
   s.printer = j.value("printer", s.printer);
@@ -90,6 +91,7 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"ghostStyle", s.ghostStyle},
       {"ghostDetail", s.ghostDetail},
       {"ghostAlpha", s.ghostAlpha},
+      {"gl3d", s.gl3d},
       {"showTarget", s.showTarget},
       {"autoSelect", s.autoSelect},
       {"printer", s.printer},

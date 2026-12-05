@@ -1,0 +1,544 @@
+#include "game/GhostGL.h"
+
+#include <EGL/egl.h>
+#include <EGL/eglext.h>
+#include <GLES3/gl3.h>
+#include <dlfcn.h>
+
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <mutex>
+#include <thread>
+
+#include <pl/memory/Hook.hpp>
+
+#include "game/CameraProbe.h"
+
+namespace lamium::game::ghostgl {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+using SwapFn = EGLBoolean (*)(EGLDisplay, EGLSurface);
+using SwapDamageFn = EGLBoolean (*)(EGLDisplay, EGLSurface, EGLint *, EGLint);
+
+void *gOrigSwap = nullptr, *gOrigSwapDamage = nullptr; // written by the hook library
+bool gInstalled = false;                                 // worker thread
+
+std::mutex gMutex;
+std::shared_ptr<const Mesh> gMesh;
+View gView;
+std::string gStatus = "3D：未启动";
+std::atomic<std::int64_t> gLastDrawMs{0};
+std::atomic<std::uint64_t> gFrames{0};
+
+std::int64_t nowMs() {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count();
+}
+
+void setStatus(std::string s) {
+  std::lock_guard lock(gMutex);
+  gStatus = std::move(s);
+}
+
+// ---- render thread ----
+
+constexpr const char *kMeshVs = R"(#version 300 es
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec2 aLocal;
+layout(location = 2) in vec2 aTile;
+layout(location = 3) in float aShade;
+layout(location = 4) in vec2 aEdge;
+layout(location = 5) in vec2 aSize;
+uniform mat4 uMvp;
+out vec2 vLocal;
+out vec2 vTile;
+out float vShade;
+out vec2 vEdge;
+out vec2 vSize;
+void main() {
+  gl_Position = uMvp * vec4(aPos, 1.0);
+  vLocal = aLocal;
+  vTile = aTile;
+  vShade = aShade;
+  vEdge = aEdge;
+  vSize = aSize;
+}
+)";
+
+constexpr const char *kMeshFs = R"(#version 300 es
+precision highp float;
+uniform sampler2D uTex;
+uniform vec2 uTileSize;
+uniform float uOutline;
+in vec2 vLocal;
+in vec2 vTile;
+in float vShade;
+in vec2 vEdge;
+in vec2 vSize;
+out vec4 oColor;
+void main() {
+  vec2 l = clamp(vLocal, vec2(0.001), vec2(0.999));
+  vec4 c = texture(uTex, vTile + l * uTileSize);
+  if (c.a < 0.5) discard;
+  vec3 rgb = c.rgb * vShade;
+  vec2 d = min(vEdge, vSize - vEdge);
+  if (uOutline > 0.5 && min(d.x, d.y) < 0.03) rgb *= 0.4;
+  oColor = vec4(rgb, 1.0);
+}
+)";
+
+constexpr const char *kCompVs = R"(#version 300 es
+out vec2 vUv;
+void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  vUv = p;
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+)";
+
+constexpr const char *kCompFs = R"(#version 300 es
+precision mediump float;
+uniform sampler2D uScene;
+uniform float uAlpha;
+in vec2 vUv;
+out vec4 oColor;
+void main() {
+  vec4 c = texture(uScene, vUv);
+  if (c.a < 0.5) discard;
+  oColor = vec4(c.rgb, uAlpha);
+}
+)";
+
+struct GL {
+  EGLContext ctx = EGL_NO_CONTEXT;
+  bool failed = false;
+  GLuint prog = 0, comp = 0, vao = 0, emptyVao = 0, vbo = 0, ibo = 0, atlasTex = 0;
+  GLint uMvp = -1, uTex = -1, uTileSize = -1, uOutline = -1, uScene = -1, uAlpha = -1;
+  GLuint fbo = 0, colorTex = 0, depthRb = 0;
+  int fbW = 0, fbH = 0;
+  const Mesh *mesh = nullptr; // uploaded (kept alive by meshKeep)
+  std::shared_ptr<const Mesh> meshKeep;
+  const Atlas *atlas = nullptr;
+  std::shared_ptr<const Atlas> atlasKeep;
+};
+GL gGL;
+
+GLuint compile(GLenum type, const char *src, std::string &err) {
+  GLuint s = glCreateShader(type);
+  glShaderSource(s, 1, &src, nullptr);
+  glCompileShader(s);
+  GLint ok = 0;
+  glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+  if (!ok) {
+    char log[512] = {};
+    glGetShaderInfoLog(s, sizeof(log) - 1, nullptr, log);
+    err = log;
+    glDeleteShader(s);
+    return 0;
+  }
+  return s;
+}
+
+GLuint link(const char *vs, const char *fs, std::string &err) {
+  GLuint v = compile(GL_VERTEX_SHADER, vs, err);
+  if (!v) return 0;
+  GLuint f = compile(GL_FRAGMENT_SHADER, fs, err);
+  if (!f) {
+    glDeleteShader(v);
+    return 0;
+  }
+  GLuint p = glCreateProgram();
+  glAttachShader(p, v);
+  glAttachShader(p, f);
+  glLinkProgram(p);
+  glDeleteShader(v);
+  glDeleteShader(f);
+  GLint ok = 0;
+  glGetProgramiv(p, GL_LINK_STATUS, &ok);
+  if (!ok) {
+    char log[512] = {};
+    glGetProgramInfoLog(p, sizeof(log) - 1, nullptr, log);
+    err = log;
+    glDeleteProgram(p);
+    return 0;
+  }
+  return p;
+}
+
+bool initGL() {
+  std::string err;
+  gGL.prog = link(kMeshVs, kMeshFs, err);
+  if (gGL.prog) gGL.comp = link(kCompVs, kCompFs, err);
+  if (!gGL.prog || !gGL.comp) {
+    setStatus("3D：着色器出错 " + err.substr(0, 120));
+    return false;
+  }
+  gGL.uMvp = glGetUniformLocation(gGL.prog, "uMvp");
+  gGL.uTex = glGetUniformLocation(gGL.prog, "uTex");
+  gGL.uTileSize = glGetUniformLocation(gGL.prog, "uTileSize");
+  gGL.uOutline = glGetUniformLocation(gGL.prog, "uOutline");
+  gGL.uScene = glGetUniformLocation(gGL.comp, "uScene");
+  gGL.uAlpha = glGetUniformLocation(gGL.comp, "uAlpha");
+  glGenVertexArrays(1, &gGL.vao);
+  glGenVertexArrays(1, &gGL.emptyVao);
+  glGenBuffers(1, &gGL.vbo);
+  glGenBuffers(1, &gGL.ibo);
+  glBindVertexArray(gGL.vao);
+  glBindBuffer(GL_ARRAY_BUFFER, gGL.vbo);
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gGL.ibo);
+  const auto stride = GLsizei(sizeof(Vertex));
+  auto attr = [&](GLuint i, GLint n, std::size_t off) {
+    glEnableVertexAttribArray(i);
+    glVertexAttribPointer(i, n, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void *>(off));
+  };
+  attr(0, 3, offsetof(Vertex, pos));
+  attr(1, 2, offsetof(Vertex, local));
+  attr(2, 2, offsetof(Vertex, tile));
+  attr(3, 1, offsetof(Vertex, shade));
+  attr(4, 2, offsetof(Vertex, edge));
+  attr(5, 2, offsetof(Vertex, size));
+  glGenTextures(1, &gGL.atlasTex);
+  return true;
+}
+
+bool ensureTarget(int w, int h) {
+  if (gGL.fbo && gGL.fbW == w && gGL.fbH == h) return true;
+  if (!gGL.fbo) {
+    glGenFramebuffers(1, &gGL.fbo);
+    glGenTextures(1, &gGL.colorTex);
+    glGenRenderbuffers(1, &gGL.depthRb);
+  }
+  glBindTexture(GL_TEXTURE_2D, gGL.colorTex);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  glBindRenderbuffer(GL_RENDERBUFFER, gGL.depthRb);
+  glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, w, h);
+  glBindFramebuffer(GL_FRAMEBUFFER, gGL.fbo);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, gGL.colorTex, 0);
+  glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, gGL.depthRb);
+  if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+    setStatus("3D：离屏缓冲不可用");
+    return false;
+  }
+  gGL.fbW = w;
+  gGL.fbH = h;
+  return true;
+}
+
+/** Everything the drawing below changes, put back afterwards: the game caches its own GL state. */
+struct SavedState {
+  GLint program, vao, arrayBuf, activeTex, tex0, sampler0, drawFbo, readFbo, rbo, viewport[4];
+  GLint blendSrcRgb, blendDstRgb, blendSrcA, blendDstA, blendEqRgb, blendEqA, depthFunc, unpackAlign, unpackBuf,
+      unpackRow, unpackSkipPx, unpackSkipRows;
+  GLboolean blend, depthTest, cull, scissor, stencil, dither, polyOffset, alphaCoverage, rasterDiscard, depthMask,
+      colorMask[4];
+  GLfloat clearColor[4], clearDepth;
+
+  void save() {
+    glGetIntegerv(GL_CURRENT_PROGRAM, &program);
+    glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+    glGetIntegerv(GL_ARRAY_BUFFER_BINDING, &arrayBuf);
+    glGetIntegerv(GL_ACTIVE_TEXTURE, &activeTex);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex0);
+    glGetIntegerv(GL_SAMPLER_BINDING, &sampler0);
+    glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &drawFbo);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &readFbo);
+    glGetIntegerv(GL_RENDERBUFFER_BINDING, &rbo);
+    glGetIntegerv(GL_VIEWPORT, viewport);
+    glGetIntegerv(GL_BLEND_SRC_RGB, &blendSrcRgb);
+    glGetIntegerv(GL_BLEND_DST_RGB, &blendDstRgb);
+    glGetIntegerv(GL_BLEND_SRC_ALPHA, &blendSrcA);
+    glGetIntegerv(GL_BLEND_DST_ALPHA, &blendDstA);
+    glGetIntegerv(GL_BLEND_EQUATION_RGB, &blendEqRgb);
+    glGetIntegerv(GL_BLEND_EQUATION_ALPHA, &blendEqA);
+    glGetIntegerv(GL_DEPTH_FUNC, &depthFunc);
+    glGetIntegerv(GL_UNPACK_ALIGNMENT, &unpackAlign);
+    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &unpackBuf);
+    glGetIntegerv(GL_UNPACK_ROW_LENGTH, &unpackRow);
+    glGetIntegerv(GL_UNPACK_SKIP_PIXELS, &unpackSkipPx);
+    glGetIntegerv(GL_UNPACK_SKIP_ROWS, &unpackSkipRows);
+    blend = glIsEnabled(GL_BLEND);
+    depthTest = glIsEnabled(GL_DEPTH_TEST);
+    cull = glIsEnabled(GL_CULL_FACE);
+    scissor = glIsEnabled(GL_SCISSOR_TEST);
+    stencil = glIsEnabled(GL_STENCIL_TEST);
+    dither = glIsEnabled(GL_DITHER);
+    polyOffset = glIsEnabled(GL_POLYGON_OFFSET_FILL);
+    alphaCoverage = glIsEnabled(GL_SAMPLE_ALPHA_TO_COVERAGE);
+    rasterDiscard = glIsEnabled(GL_RASTERIZER_DISCARD);
+    glGetBooleanv(GL_DEPTH_WRITEMASK, &depthMask);
+    glGetBooleanv(GL_COLOR_WRITEMASK, colorMask);
+    glGetFloatv(GL_COLOR_CLEAR_VALUE, clearColor);
+    glGetFloatv(GL_DEPTH_CLEAR_VALUE, &clearDepth);
+  }
+
+  static void set(GLenum cap, GLboolean on) { on ? glEnable(cap) : glDisable(cap); }
+
+  void restore() const {
+    glUseProgram(GLuint(program));
+    glBindVertexArray(GLuint(vao));
+    glBindBuffer(GL_ARRAY_BUFFER, GLuint(arrayBuf));
+    glActiveTexture(GL_TEXTURE0);
+    glBindTexture(GL_TEXTURE_2D, GLuint(tex0));
+    glBindSampler(0, GLuint(sampler0));
+    glActiveTexture(GLenum(activeTex));
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, GLuint(drawFbo));
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, GLuint(readFbo));
+    glBindRenderbuffer(GL_RENDERBUFFER, GLuint(rbo));
+    glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    glBlendFuncSeparate(GLenum(blendSrcRgb), GLenum(blendDstRgb), GLenum(blendSrcA), GLenum(blendDstA));
+    glBlendEquationSeparate(GLenum(blendEqRgb), GLenum(blendEqA));
+    glDepthFunc(GLenum(depthFunc));
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, GLuint(unpackBuf));
+    glPixelStorei(GL_UNPACK_ALIGNMENT, unpackAlign);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, unpackRow);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, unpackSkipPx);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, unpackSkipRows);
+    set(GL_BLEND, blend);
+    set(GL_DEPTH_TEST, depthTest);
+    set(GL_CULL_FACE, cull);
+    set(GL_SCISSOR_TEST, scissor);
+    set(GL_STENCIL_TEST, stencil);
+    set(GL_DITHER, dither);
+    set(GL_POLYGON_OFFSET_FILL, polyOffset);
+    set(GL_SAMPLE_ALPHA_TO_COVERAGE, alphaCoverage);
+    set(GL_RASTERIZER_DISCARD, rasterDiscard);
+    glDepthMask(depthMask);
+    glColorMask(colorMask[0], colorMask[1], colorMask[2], colorMask[3]);
+    glClearColor(clearColor[0], clearColor[1], clearColor[2], clearColor[3]);
+    glClearDepthf(clearDepth);
+  }
+};
+
+/** Column-major matrix from the camera, the same projection as the overlay's (render::Projector). */
+bool cameraMatrix(const CameraState &cam, const View &view, const double origin[3], int w, int h, float out[16]) {
+  const double flip = view.flipForward ? -1.0 : 1.0;
+  double f[3] = {cam.forward[0] * flip, cam.forward[1] * flip, cam.forward[2] * flip};
+  double fl = std::sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]);
+  if (fl < 1e-9) return false;
+  for (double &v : f) v /= fl;
+  double r[3] = {-f[2], 0, f[0]}; // forward x world up
+  double rl = std::sqrt(r[0] * r[0] + r[2] * r[2]);
+  if (rl < 1e-9) {
+    r[0] = cam.right[0], r[1] = cam.right[1], r[2] = cam.right[2];
+    rl = std::sqrt(r[0] * r[0] + r[1] * r[1] + r[2] * r[2]);
+    if (rl < 1e-9) return false;
+  }
+  for (double &v : r) v /= rl;
+  const double u[3] = {r[1] * f[2] - r[2] * f[1], r[2] * f[0] - r[0] * f[2], r[0] * f[1] - r[1] * f[0]};
+  constexpr double kPi = 3.14159265358979323846;
+  double fov;
+  bool horizontal = false;
+  if (view.gameFov && cam.fov > 0) {
+    fov = cam.fov > 3.2f ? cam.fov * kPi / 180.0 : cam.fov;
+  } else {
+    fov = view.fovY * kPi / 180.0;
+    horizontal = view.fovHorizontal;
+  }
+  fov = std::clamp(fov, 0.02, 3.12);
+  const double aspect = double(w) / h, t = 1.0 / std::tan(fov / 2);
+  const double fx = horizontal ? t : t / aspect, fy = horizontal ? t * aspect : t;
+  constexpr double n = 0.05, far = 600.0;
+  const double A = (far + n) / (far - n), B = -2 * far * n / (far - n);
+  const double e[3] = {cam.position[0] - origin[0], cam.position[1] - origin[1], cam.position[2] - origin[2]};
+  auto dotE = [&](const double a[3]) { return a[0] * e[0] + a[1] * e[1] + a[2] * e[2]; };
+  const double rows[4][4] = {
+      {fx * r[0], fx * r[1], fx * r[2], -fx * dotE(r)},
+      {fy * u[0], fy * u[1], fy * u[2], -fy * dotE(u)},
+      {A * f[0], A * f[1], A * f[2], -A * dotE(f) + B},
+      {f[0], f[1], f[2], -dotE(f)},
+  };
+  for (int c = 0; c < 4; c++)
+    for (int rr = 0; rr < 4; rr++) out[c * 4 + rr] = float(rows[rr][c]);
+  return true;
+}
+
+bool render(const Mesh &mesh, const std::shared_ptr<const Mesh> &meshPtr, const View &view, const CameraState &cam,
+            int w, int h) {
+  if (!gGL.prog && !initGL()) return false;
+  if (gGL.mesh != &mesh) {
+    glBindVertexArray(gGL.vao);
+    glBindBuffer(GL_ARRAY_BUFFER, gGL.vbo);
+    glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(mesh.vertices.size() * sizeof(Vertex)), mesh.vertices.data(),
+                 GL_STATIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gGL.ibo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(mesh.indices.size() * sizeof(std::uint32_t)),
+                 mesh.indices.data(), GL_STATIC_DRAW);
+    gGL.mesh = &mesh;
+    gGL.meshKeep = meshPtr;
+  }
+  if (gGL.atlas != mesh.atlas.get()) {
+    const auto &a = *mesh.atlas;
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+    glBindTexture(GL_TEXTURE_2D, gGL.atlasTex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, a.width, a.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, a.rgba.data());
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    gGL.atlas = mesh.atlas.get();
+    gGL.atlasKeep = mesh.atlas;
+  }
+  float mvp[16];
+  if (!cameraMatrix(cam, view, mesh.origin, w, h, mvp)) return false;
+  if (!ensureTarget(w, h)) return false;
+
+  // The blocks, nearest surface only, into our own buffer.
+  glBindFramebuffer(GL_FRAMEBUFFER, gGL.fbo);
+  glViewport(0, 0, w, h);
+  glDisable(GL_SCISSOR_TEST);
+  glDisable(GL_STENCIL_TEST);
+  glDisable(GL_BLEND);
+  glDisable(GL_CULL_FACE);
+  glDisable(GL_DITHER);
+  glDisable(GL_POLYGON_OFFSET_FILL);
+  glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+  glDisable(GL_RASTERIZER_DISCARD);
+  glEnable(GL_DEPTH_TEST);
+  glDepthFunc(GL_LEQUAL);
+  glDepthMask(GL_TRUE);
+  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+  glClearColor(0, 0, 0, 0);
+  glClearDepthf(1);
+  glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+  glUseProgram(gGL.prog);
+  glUniformMatrix4fv(gGL.uMvp, 1, GL_FALSE, mvp);
+  glUniform1i(gGL.uTex, 0);
+  const auto &a = *mesh.atlas;
+  glUniform2f(gGL.uTileSize, float(a.tile) / float(a.width), float(a.tile) / float(a.height));
+  glUniform1f(gGL.uOutline, view.outlines ? 1.0f : 0.0f);
+  glActiveTexture(GL_TEXTURE0);
+  glBindSampler(0, 0);
+  glBindTexture(GL_TEXTURE_2D, gGL.atlasTex);
+  glBindVertexArray(gGL.vao);
+  glDrawElements(GL_TRIANGLES, GLsizei(mesh.indices.size()), GL_UNSIGNED_INT, nullptr);
+
+  // Then over the finished frame, see-through.
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glViewport(0, 0, w, h);
+  glDisable(GL_DEPTH_TEST);
+  glDepthMask(GL_FALSE);
+  glEnable(GL_BLEND);
+  glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+  glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+  glUseProgram(gGL.comp);
+  glUniform1i(gGL.uScene, 0);
+  glUniform1f(gGL.uAlpha, std::clamp(view.alpha, 0.1f, 1.0f));
+  glBindTexture(GL_TEXTURE_2D, gGL.colorTex);
+  glBindVertexArray(gGL.emptyVao);
+  glDrawArrays(GL_TRIANGLES, 0, 3);
+  return true;
+}
+
+thread_local bool tInSwap = false;
+
+void drawFrame(EGLDisplay dpy, EGLSurface surf) {
+  if (tInSwap) return; // one swap calling the other
+  std::shared_ptr<const Mesh> mesh;
+  View view;
+  {
+    std::lock_guard lock(gMutex);
+    mesh = gMesh;
+    view = gView;
+  }
+  if (!mesh || mesh->indices.empty() || !mesh->atlas || mesh->atlas->rgba.empty()) return;
+  const auto cam = latestCamera();
+  if (!cam.valid) return;
+  const EGLContext ctx = eglGetCurrentContext();
+  if (ctx == EGL_NO_CONTEXT) return;
+  EGLint w = 0, h = 0;
+  if (!eglQuerySurface(dpy, surf, EGL_WIDTH, &w) || !eglQuerySurface(dpy, surf, EGL_HEIGHT, &h) || w <= 0 || h <= 0)
+    return;
+  if (ctx != gGL.ctx) { // a new context: the old objects went with the old one
+    gGL = GL{};
+    gGL.ctx = ctx;
+  }
+  if (gGL.failed) return;
+  while (glGetError() != GL_NO_ERROR) {
+  }
+  SavedState saved;
+  saved.save();
+  const bool ok = render(*mesh, mesh, view, cam, w, h);
+  saved.restore();
+  if (!ok && !gGL.prog) gGL.failed = true;
+  if (ok) {
+    gLastDrawMs = nowMs();
+    if (gFrames.fetch_add(1) == 0) setStatus("3D：正在绘制");
+  }
+}
+
+EGLBoolean swapDetour(EGLDisplay dpy, EGLSurface surf) {
+  void *orig;
+  while (!(orig = __atomic_load_n(&gOrigSwap, __ATOMIC_ACQUIRE))) std::this_thread::yield();
+  drawFrame(dpy, surf);
+  tInSwap = true;
+  const auto r = reinterpret_cast<SwapFn>(orig)(dpy, surf);
+  tInSwap = false;
+  return r;
+}
+
+EGLBoolean swapDamageDetour(EGLDisplay dpy, EGLSurface surf, EGLint *rects, EGLint n) {
+  void *orig;
+  while (!(orig = __atomic_load_n(&gOrigSwapDamage, __ATOMIC_ACQUIRE))) std::this_thread::yield();
+  drawFrame(dpy, surf);
+  tInSwap = true;
+  const auto r = reinterpret_cast<SwapDamageFn>(orig)(dpy, surf, rects, n);
+  tInSwap = false;
+  return r;
+}
+
+} // namespace
+
+bool install(std::string &status) {
+  if (gInstalled) return true;
+  void *egl = dlopen("libEGL.so", RTLD_NOW | RTLD_NOLOAD);
+  if (!egl) {
+    status = "3D：图形库还没加载";
+    return false;
+  }
+  void *swap = dlsym(egl, "eglSwapBuffers");
+  if (!swap) {
+    status = "3D：找不到 eglSwapBuffers";
+    setStatus(status);
+    gInstalled = true;
+    return true;
+  }
+  if (pl::memory::hook(swap, reinterpret_cast<void *>(&swapDetour), &gOrigSwap) != 0) {
+    status = "3D：挂钩失败";
+    setStatus(status);
+    gInstalled = true;
+    return true;
+  }
+  if (void *damage = dlsym(egl, "eglSwapBuffersWithDamageKHR"))
+    pl::memory::hook(damage, reinterpret_cast<void *>(&swapDamageDetour), &gOrigSwapDamage);
+  gInstalled = true;
+  status = "3D：已挂钩，等待画面";
+  setStatus(status);
+  return true;
+}
+
+void setScene(std::shared_ptr<const Mesh> mesh, const View &view) {
+  std::lock_guard lock(gMutex);
+  gMesh = std::move(mesh);
+  gView = view;
+}
+
+bool active() { return gInstalled && nowMs() - gLastDrawMs.load() < 1000; }
+
+std::string status() {
+  std::lock_guard lock(gMutex);
+  return gStatus + "  帧 " + std::to_string(gFrames.load());
+}
+
+} // namespace lamium::game::ghostgl

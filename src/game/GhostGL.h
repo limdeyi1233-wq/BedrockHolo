@@ -1,0 +1,56 @@
+// Draws the see-through ghost blocks with OpenGL ES inside the game's own frame: hooks eglSwapBuffers, renders
+// the blocks with a depth buffer into a texture of its own, then blends it over the finished frame. No limit on
+// the number of blocks and full texture detail, unlike the overlay's draw commands.
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace lamium::game::ghostgl {
+
+struct Vertex {
+  float pos[3];   // relative to Mesh::origin
+  float local[2]; // 0..1 across the texture tile
+  float tile[2];  // the tile's top-left corner in the atlas (0..1)
+  float shade;    // face light
+  float edge[2];  // distance along the quad's two edges (blocks), for the outline
+  float size[2];  // the quad's edge lengths (blocks)
+};
+
+struct Atlas {
+  int width = 0, height = 0; // pixels
+  int tile = 16;             // tile side in pixels
+  std::vector<std::uint8_t> rgba;
+};
+
+struct Mesh {
+  double origin[3]{};
+  std::vector<Vertex> vertices;
+  std::vector<std::uint32_t> indices; // two triangles per quad
+  std::shared_ptr<const Atlas> atlas;
+};
+
+struct View {
+  bool flipForward = false;
+  bool gameFov = true; // the game's projection matrix (else fovY / fovHorizontal)
+  float fovY = 70;
+  bool fovHorizontal = false;
+  float alpha = 0.55f;
+  bool outlines = true;
+};
+
+/** Worker thread: hooks the frame swap once the graphics library is loaded. True when hooked or given up. */
+bool install(std::string &status);
+
+/** What to draw from the next frame on; a null mesh draws nothing. */
+void setScene(std::shared_ptr<const Mesh> mesh, const View &view);
+
+/** Whether frames were drawn in the last second (else the overlay draws the blocks). */
+bool active();
+
+/** One line for the debug text. */
+std::string status();
+
+} // namespace lamium::game::ghostgl
