@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "schematic/PaletteIndex.h"
@@ -48,6 +49,13 @@ void setPrinterPlan(std::vector<PrintOp> ops);
 /** C: puts this item in the hand (from the hotbar, or swapped in from the inventory) when it changes. */
 void setAutoSelect(bool on);
 void setWantedItem(const std::string &item);
+
+/** Item name -> how many the player carries (the 36 slots), read every half second; null until read. */
+using InventoryCounts = std::unordered_map<std::string, int>;
+std::shared_ptr<const InventoryCounts> inventoryCounts();
+
+/** Whether the player is in creative mode (as of the last server tick). */
+bool creativeMode();
 
 /** Whether any feature is wanted: the server side only looks for the game objects then. */
 void setActive(bool active);

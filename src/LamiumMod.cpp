@@ -49,7 +49,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.11.1";
+constexpr const char *kVersion = "0.11.2";
 constexpr const char *kModuleId = "lamium.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -848,7 +848,7 @@ private:
         game::server::setPrinter(s.printer, s.printerSpeed);
         game::server::setAutoSelect(s.autoSelect);
         const auto nowMs = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-        game::server::setActive(s.printer || s.autoSelect || mPasteShown || nowMs < mPasteArmedUntil.load());
+        game::server::setActive(s.printer || s.autoSelect || s.materials || mPasteShown || nowMs < mPasteArmedUntil.load());
         if (mPasteRequest.exchange(false)) startPaste(s, *lf);
         const double t = duration<double>(steady_clock::now() - start).count();
         auto cmds = buildFrame(s, *lf, t);
@@ -2010,15 +2010,33 @@ private:
     if (y0 == y1) title += "（第 " + std::to_string(y0) + " 层）";
     else if (y0 != 0 || y1 != st.size.y - 1) title += "（第 0–" + std::to_string(y1) + " 层）";
     title += "  共 " + std::to_string(mMatTotal) + " 个，" + std::to_string(mMaterials.size()) + " 种";
+    // What the player carries (survival): enough of an item turns its line green.
+    const auto carried = game::server::creativeMode() ? nullptr : game::server::inventoryCounts();
+    auto haveOf = [&](const schematic::MaterialLine &m) -> std::int64_t {
+      if (!carried) return 0;
+      const auto item = schematic::heldItemFor(schematic::BlockSpec{m.name, {}}).first;
+      const auto it = carried->find(item.empty() ? m.name : item);
+      return it == carried->end() ? 0 : it->second;
+    };
+    if (carried) {
+      std::size_t done = 0;
+      for (const auto &m : mMaterials) done += haveOf(m) >= m.count;
+      title += "，已收集 " + std::to_string(done) + " 种";
+    }
     text(out, 24, top + 26, title, kCyan, 20);
     for (std::size_t i = 0; i < shown; i++) {
+      const auto &m = mMaterials[i];
       const int col = int(i) / rows, row = int(i) % rows;
-      std::string line = shortName(mMaterials[i].name) + "  " + schematic::stacksText(mMaterials[i].count, schematic::stackSize(mMaterials[i].name));
-      if (auto it = mMissingNear.find(mMaterials[i].name); it != mMissingNear.end())
-        line += "  附近缺 " + std::to_string(it->second);
+      const int stack = schematic::stackSize(m.name);
+      std::string line = shortName(m.name) + "  " + schematic::stacksText(m.count, stack);
+      const auto have = haveOf(m);
+      const bool collected = carried && have >= m.count;
+      if (collected) line += "  已收集";
+      else if (have > 0) line += "  已有 " + schematic::stacksText(have, stack);
+      if (auto it = mMissingNear.find(m.name); it != mMissingNear.end()) line += "  附近缺 " + std::to_string(it->second);
       const float lx = 24 + colW * float(col), ly = top + 36 + lineH * float(row + 1) - 4;
-      if (auto id = iconFor(mMaterials[i].name); !id.empty()) image(out, lx, ly - 15, 18, id);
-      text(out, lx + 22, ly, line, mMissingNear.count(mMaterials[i].name) ? kYellow : kWhite, 17);
+      if (auto id = iconFor(m.name); !id.empty()) image(out, lx, ly - 15, 18, id);
+      text(out, lx + 22, ly, line, collected ? kGreen : mMissingNear.count(m.name) ? kYellow : kWhite, 17);
     }
     if (mMaterials.size() > shown)
       text(out, 24, top + 36 + lineH * float(usedRows + 1) - 4,

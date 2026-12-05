@@ -120,6 +120,7 @@ struct PasteStatus {
   std::size_t total = 0, placed = 0, same = 0, waiting = 0, outside = 0;
 } gPasteStatus;
 std::uint64_t gPrinted = 0;
+std::shared_ptr<const InventoryCounts> gInventory; // what the player carries, for the materials list
 std::string gPrintMissing, gSelectNote;
 // Water put into blocks (second layer) by the printer: set and read back, or refused / not taken.
 std::atomic<std::uint64_t> gWaterSet{0}, gWaterRefused{0};
@@ -809,11 +810,18 @@ void serverTick(void *self) {
   if (printerOn) runPrinter(src, plan, rate, replaceable, rails.get(), missing, printed);
   if (autoSelect && S.inventory) runSelect(wanted, note);
   else S.lastWanted.clear();
+  std::shared_ptr<InventoryCounts> carried;
+  if (S.inventory && S.ticks % 10 == 0) { // for the materials list: what is collected already
+    carried = std::make_shared<InventoryCounts>();
+    for (const auto &slot : readInventory())
+      if (!slot.item.empty()) (*carried)[slot.item] += slot.count;
+  }
 
   std::lock_guard lock(gMutex);
   gPasteStatus = S.paste;
   gPrinted += printed;
   gCreative = creative();
+  if (carried) gInventory = std::move(carried);
   if (printerOn && (S.ticks % 20 == 0 || !missing.empty())) gPrintMissing = missing;
   if (!note.empty()) gSelectNote = note + "：" + wanted;
 }
@@ -1007,6 +1015,16 @@ void setWantedItem(const std::string &item) {
 bool inLocalWorld() {
   std::lock_guard lock(gMutex);
   return gLastTick != Clock::time_point{} && Clock::now() - gLastTick < std::chrono::seconds(2);
+}
+
+std::shared_ptr<const InventoryCounts> inventoryCounts() {
+  std::lock_guard lock(gMutex);
+  return gInventory;
+}
+
+bool creativeMode() {
+  std::lock_guard lock(gMutex);
+  return gCreative;
 }
 
 std::vector<std::string> statusLines() {
