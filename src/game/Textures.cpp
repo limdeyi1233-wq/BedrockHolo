@@ -38,6 +38,8 @@ struct Library {
   std::unordered_map<std::string, std::string> icons; // block name -> image id ("" = none)
   std::string status = "材质：未加载";
   std::string report; // one line per APK looked at, for the debug file
+  int iconsOk = 0, iconsFailed = 0;
+  std::string lastFail;
 };
 
 std::mutex gMutex;
@@ -202,30 +204,76 @@ std::optional<std::string> texturePath(const Library &lib, const std::string &ke
   return std::nullopt;
 }
 
-std::optional<assets::Image> loadTexture(const Library &lib, const std::string &path) {
+enum class Miss { None, NoFile, BadImage };
+
+std::optional<assets::Image> loadTexture(const Library &lib, const std::string &path, Miss &miss) {
   for (const auto &[z, prefix] : lib.packs)
     for (const char *ext : {".png", ".tga"})
-      if (auto data = lib.zips[z].read(prefix + path + ext))
+      if (auto data = lib.zips[z].read(prefix + path + ext)) {
         if (auto img = assets::decodeImage(*data)) return img;
+        miss = Miss::BadImage;
+      }
+  if (miss == Miss::None) miss = Miss::NoFile;
   return std::nullopt;
 }
+
+/** Up to three zip entries whose name contains the file name of path, to see where textures really are. */
+std::string whereIs(const Library &lib, const std::string &path) {
+  const auto stem = "/" + fs::path(path).filename().string() + ".";
+  std::string out;
+  int n = 0;
+  for (const auto &zip : lib.zips)
+    for (const auto &name : zip.list(""))
+      if (name.find(stem) != std::string::npos && n++ < 3) out += " " + name;
+  return out.empty() ? "（APK 里也没有同名文件）" : "（APK 里有：" + out + "）";
+}
+
+std::set<std::string> gRegistered; // image ids given to the overlay (it refuses an id twice)
 
 std::string makeIcon(Library &lib, const std::string &blockName) {
   std::string shortName = blockName;
   if (auto c = shortName.find(':'); c != std::string::npos) shortName.erase(0, c + 1);
+  const std::string id = "lamium.tex." + shortName;
+  auto fail = [&](const std::string &why) {
+    lib.iconsFailed++;
+    lib.lastFail = shortName + " " + why;
+    if (lib.iconsFailed <= 40) lib.report += "icon " + lib.lastFail + "\n";
+    return std::string();
+  };
+  if (gRegistered.count(id)) {
+    lib.iconsOk++;
+    return id;
+  }
   std::optional<assets::Image> img;
-  if (auto key = textureKey(lib, shortName))
-    if (auto path = texturePath(lib, *key)) img = loadTexture(lib, *path);
-  if (!img) img = loadTexture(lib, "textures/blocks/" + shortName); // newer blocks named after their texture
-  if (!img) return {};
+  Miss miss = Miss::None;
+  std::string tried;
+  if (auto key = textureKey(lib, shortName)) {
+    if (auto path = texturePath(lib, *key)) {
+      tried = *path;
+      img = loadTexture(lib, *path, miss);
+    } else {
+      tried = "贴图名 " + *key + " 不在 terrain_texture.json";
+    }
+  }
+  if (!img) { // newer blocks named after their texture
+    Miss m2 = Miss::None;
+    img = loadTexture(lib, "textures/blocks/" + shortName, m2);
+    if (miss == Miss::None) miss = m2;
+  }
+  if (!img) {
+    if (miss == Miss::BadImage) return fail("图片解不开：" + tried);
+    if (tried.empty()) return fail("blocks.json 里没有");
+    return fail("找不到文件 " + tried + (lib.iconsFailed < 5 ? whereIs(lib, tried) : ""));
+  }
   auto icon = assets::iconFrom(*img, kIconSize);
   // Android bitmaps take premultiplied alpha.
   for (std::size_t i = 0; i + 3 < icon.rgba.size(); i += 4) {
     const unsigned a = icon.rgba[i + 3];
     for (int c = 0; c < 3; c++) icon.rgba[i + std::size_t(c)] = std::uint8_t(icon.rgba[i + std::size_t(c)] * a / 255);
   }
-  const std::string id = "lamium.tex." + shortName;
-  if (!pl::modmenu::registerImage(id, icon.rgba, icon.width, icon.height)) return {};
+  if (!pl::modmenu::registerImage(id, icon.rgba, icon.width, icon.height)) return fail("登记图片失败");
+  gRegistered.insert(id);
+  lib.iconsOk++;
   return id;
 }
 
@@ -244,7 +292,10 @@ std::string blockIcon(const std::string &blockName) {
 
 std::string texturesStatus() {
   std::lock_guard lock(gMutex);
-  return gLib.status;
+  if (gLib.iconsOk + gLib.iconsFailed == 0) return gLib.status;
+  std::string s = gLib.status + "；图标 " + std::to_string(gLib.iconsOk) + " 个成功";
+  if (gLib.iconsFailed) s += "，" + std::to_string(gLib.iconsFailed) + " 个失败（最后：" + gLib.lastFail + "）";
+  return s;
 }
 
 std::string texturesReport() {

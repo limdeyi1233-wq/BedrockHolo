@@ -39,12 +39,14 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.5.2";
+constexpr const char *kVersion = "0.5.3";
 constexpr const char *kModuleId = "lamium.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
 constexpr const char *kSwitchModule = "lamium.projection.switch";
 constexpr const char *kSwitchId = "lamium.projection.switch.toggle";
+constexpr const char *kMatSwitchModule = "lamium.projection.matswitch";
+constexpr const char *kMatSwitchId = "lamium.projection.matswitch.toggle";
 constexpr const char *kNoFiles = "（没有文件）";
 
 constexpr std::uint32_t kWhite = 0xFFFFFFFFu;
@@ -120,6 +122,7 @@ public:
       return false;
     }
     registerSwitch();
+    registerMaterialsSwitch();
     mRunning = true;
     mWorker = std::thread([this] { workerLoop(); });
     mSelf.getLogger().info("Enabled");
@@ -131,6 +134,8 @@ public:
     if (mWorker.joinable()) mWorker.join();
     pl::modmenu::unregisterButton(kSwitchId);
     pl::modmenu::unregisterModule(kSwitchModule);
+    pl::modmenu::unregisterButton(kMatSwitchId);
+    pl::modmenu::unregisterModule(kMatSwitchModule);
     pl::modmenu::unregisterModule(kModuleId);
     mSelf.getLogger().info("Disabled");
     return true;
@@ -151,6 +156,10 @@ private:
   std::atomic_bool mModuleOn{true};
   std::atomic_bool mRunning{false};
   std::atomic_bool mRescan{false};
+  std::atomic_bool mMenuDirty{false};       // re-register the menu (layer changed by a button, new height)
+  std::atomic_int mLayerMax{383};           // top layer of the loaded structure, for the slider
+  std::atomic_bool mMatModuleOn{true};      // the materials switch's module is on: the switch decides
+  std::atomic_bool mMatSwitchOn{false};
   std::atomic_bool mMoveHere{false};
   std::atomic_bool mDump{false};
   std::atomic_bool mSwitchModuleOn{true}; // the switch's module is on: the switch decides visibility
@@ -241,7 +250,10 @@ private:
         .config("mirrorZ", "前后镜像 (Z)", ConfigType::Toggle, b(p.transform.mirrorZ))
         .config("layerMode", "分层显示", ConfigType::Radio, std::to_string(int(p.layerMode)),
                 "全部,只显示一层,这一层及以下")
-        .config("layer", "层（从下往上，0 开始）", ConfigType::SliderInt, std::to_string(p.layer), "0", "383")
+        .config("layerUp", "上一层 ▲", ConfigType::Button)
+        .config("layerDown", "下一层 ▼", ConfigType::Button)
+        .config("layer", "层（从下往上，0 开始）", ConfigType::SliderInt,
+                std::to_string(std::min(p.layer, mLayerMax.load())), "0", std::to_string(mLayerMax.load()))
         .config("moveHere", "把投影移到我脚下", ConfigType::Button)
         .config("radius", "显示范围（格）", ConfigType::SliderInt, std::to_string(s.radius), "4", "48")
         .config("lineWidth", "线宽", ConfigType::SliderFloat, std::to_string(s.lineWidth), "1", "6")
@@ -299,8 +311,15 @@ private:
       p.transform.mirrorZ = parseBool(value);
     } else if (key == "layerMode") {
       if (auto v = parseInt(value)) p.layerMode = static_cast<schematic::LayerMode>(std::clamp(*v, 0, 2));
+    } else if (key == "layerUp" || key == "layerDown") {
+      // Building goes bottom up: from "all", start showing this layer and below.
+      if (p.layerMode == schematic::LayerMode::All) p.layerMode = schematic::LayerMode::Below;
+      p.layer = std::clamp(p.layer + (key == "layerUp" ? 1 : -1), 0, mLayerMax.load());
+      mMenuDirty = true; // the slider shows the new value once the menu is rebuilt
+      mNotice = "第 " + std::to_string(p.layer) + " 层"; // mMutex is held: no notice()
+      mNoticeUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     } else if (key == "layer") {
-      if (auto v = parseInt(value)) p.layer = std::max(0, *v);
+      if (auto v = parseInt(value)) p.layer = std::clamp(*v, 0, mLayerMax.load());
     } else if (key == "materials") {
       mSettings.materials = parseBool(value);
     } else if (key == "preview") {
@@ -410,6 +429,34 @@ private:
     }
   }
 
+  /** The on-screen "材料" switch: lit = materials list shown. Turning its module off leaves the menu setting alone. */
+  void registerMaterialsSwitch() {
+    const bool module = pl::modmenu::ModuleBuilder(kMatSwitchModule, "Lamium 投影 · 材料清单开关")
+                            .modId(mSelf.getId())
+                            .description("屏幕上的「材料」开关：亮着显示材料清单，暗着隐藏。关掉这一项就不显示开关，由菜单里的设置决定。")
+                            .defaultEnabled(true)
+                            .onToggle([](std::string_view, bool on) {
+                              instance().mMatModuleOn = on;
+                              if (!on) instance().mMatSwitchOn = false;
+                            })
+                            .registerModule();
+    const bool button = module && pl::modmenu::ButtonBuilder(kMatSwitchId, "Lamium 材料清单开关")
+                                      .moduleId(kMatSwitchModule)
+                                      .modId(mSelf.getId())
+                                      .label("材料")
+                                      .behavior(pl::modmenu::ButtonBehavior::Toggle)
+                                      .stylePreset(pl::modmenu::ButtonStylePreset::Accent)
+                                      .onEvent([](std::string_view, pl::modmenu::ButtonEvent e, float value) {
+                                        if (e == pl::modmenu::ButtonEvent::StateChanged)
+                                          instance().mMatSwitchOn = value > 0.5f;
+                                      })
+                                      .registerButton();
+    if (!button) {
+      mSelf.getLogger().warn("Failed to register the materials switch");
+      mMatModuleOn = false;
+    }
+  }
+
   [[nodiscard]] bool projectionShown() const { return !mSwitchModuleOn || mSwitchOn; }
 
   void notice(std::string text) {
@@ -495,6 +542,9 @@ private:
       if (hooked) autoDump();
       if (mRescan.exchange(false)) {
         scanFiles();
+        mMenuDirty = true;
+      }
+      if (mMenuDirty.exchange(false)) {
         pl::modmenu::unregisterModule(kModuleId);
         registerMenu();
       }
@@ -505,6 +555,10 @@ private:
           s = mSettings;
         }
         auto lf = ensureLoaded(s.placement.file);
+        if (lf->structure) { // the layer slider ends at the structure's top layer
+          const int top = schematic::footprint(lf->structure->size, s.placement.transform.rot).y - 1;
+          if (top >= 0 && mLayerMax.exchange(top) != top) mMenuDirty = true;
+        }
         const double t = duration<double>(steady_clock::now() - start).count();
         auto cmds = buildFrame(s, *lf, t);
         pl::modmenu::submitDrawCommands(kModuleId, cmds);
@@ -650,7 +704,7 @@ private:
       }
     }
     mIconBudget = 6;
-    if (s.materials && lf.structure) drawMaterials(out, s, lf, bottom + 10, W, H);
+    if (s.materials && (!mMatModuleOn || mMatSwitchOn) && lf.structure) drawMaterials(out, s, lf, bottom + 10, W, H);
     if (s.showTarget && cam.valid && lf.structure) drawTarget(out, s, lf, cam, W);
 
     if (cam.valid) drawWorld(out, s, lf, cam, W, H);
