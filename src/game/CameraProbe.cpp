@@ -46,7 +46,8 @@ void buildDiagnostics(const std::uint8_t *mem, std::size_t len) {
   char buf[256];
   auto triples = scanOrthonormalTriples(mem, len, 6);
   auto mats = scanRotationMatrices(mem, len, 4);
-  std::snprintf(buf, sizeof(buf), "诊断：对象 %zu 字节，正交向量组 %zu 个，旋转矩阵 %zu 个", len, triples.size(), mats.size());
+  std::snprintf(buf, sizeof(buf), "诊断：对象 %p，可读 %zu 字节，正交向量组 %zu 个，旋转矩阵 %zu 个", static_cast<const void *>(mem), len,
+                triples.size(), mats.size());
   gDiagnostics.emplace_back(buf);
   for (auto off : triples) {
     float f[13]{};
@@ -64,8 +65,12 @@ void buildDiagnostics(const std::uint8_t *mem, std::size_t len) {
   }
 }
 
-/** Readable bytes from addr up to `want`, using /proc/self/maps. */
+/**
+ * Readable bytes from addr up to `want`, using /proc/self/maps.
+ * Android heap pointers carry a tag in the top byte (TBI / MTE); /proc/self/maps lists untagged addresses.
+ */
 std::size_t readableFrom(std::uintptr_t addr, std::size_t want) {
+  addr &= 0x00FFFFFFFFFFFFFFull;
   FILE *f = std::fopen("/proc/self/maps", "re");
   if (!f) return 0;
   char line[512];

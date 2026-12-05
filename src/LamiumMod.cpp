@@ -33,7 +33,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.2.1";
+constexpr const char *kVersion = "0.2.2";
 constexpr const char *kModuleId = "lamium.projection";
 constexpr const char *kNoFiles = "（没有文件）";
 
