@@ -11,10 +11,15 @@ namespace lamium {
 struct Settings {
   schematic::Placement placement; // single placement for now
   bool preview = true;            // rotating preview panel
-  int maxBoxes = 300;             // overlay is limited to 4096 lines
+  int maxBoxes = 1000;            // block outlines near the camera; the overlay also caps lines at 4096
   int radius = 16;
   float fovY = 70.0f;
   float lineWidth = 2.0f;
+  // Alignment while the camera reading is being worked out.
+  bool fovHorizontal = false;
+  bool flipForward = false;
+  bool alignTest = true; // box around the block under the player's feet
+  bool debugText = true;
 };
 
 Settings loadSettings(const std::filesystem::path &file);

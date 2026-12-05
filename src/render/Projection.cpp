@@ -53,7 +53,9 @@ bool clip2d(double &x0, double &y0, double &x1, double &y1, double xmin, double 
 Projector::Projector(const Camera &cam) : mCam(cam) {
   const double yaw = cam.yawDeg * kPi / 180.0;
   const double pitch = cam.pitchDeg * kPi / 180.0;
-  mForward = normalize({-std::sin(yaw) * std::cos(pitch), -std::sin(pitch), std::cos(yaw) * std::cos(pitch)});
+  mForward = cam.useForward
+                 ? normalize(cam.forward)
+                 : normalize({-std::sin(yaw) * std::cos(pitch), -std::sin(pitch), std::cos(yaw) * std::cos(pitch)});
   Vec3 worldUp{0, 1, 0};
   Vec3 right = cross(mForward, worldUp);
   if (dot(right, right) < 1e-12) {
@@ -63,7 +65,7 @@ Projector::Projector(const Camera &cam) : mCam(cam) {
   mRight = normalize(right);
   mUp = normalize(cross(mRight, mForward));
   const double fov = std::clamp(double(cam.fovYDeg), 1.0, 179.0) * kPi / 180.0;
-  mFocal = (cam.height / 2.0) / std::tan(fov / 2.0);
+  mFocal = ((cam.fovHorizontal ? cam.width : cam.height) / 2.0) / std::tan(fov / 2.0);
 }
 
 Vec3 Projector::toView(const Vec3 &p) const {

@@ -16,7 +16,11 @@ struct Camera {
   Vec3 eye;
   float yawDeg = 0;
   float pitchDeg = 0;
-  float fovYDeg = 70; // vertical field of view
+  float fovYDeg = 70; // field of view, vertical unless fovHorizontal
+  bool fovHorizontal = false;
+  /** When set, `forward` is used instead of yaw/pitch (right and up are derived from it). */
+  bool useForward = false;
+  Vec3 forward{0, 0, 1};
   float width = 1;    // screen size in overlay pixels
   float height = 1;
 };

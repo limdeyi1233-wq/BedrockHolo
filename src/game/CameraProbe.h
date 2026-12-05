@@ -1,0 +1,30 @@
+// Hooks LevelRendererPlayer::frameUpdate and reads the camera it holds each frame.
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <string>
+
+namespace lamium::game {
+
+struct CameraState {
+  bool valid = false;
+  float position[3]{};
+  float right[3]{}, up[3]{}, forward[3]{};
+  float aspect = 0, fov = 0, zNear = 0, zFar = 0;
+  std::uint64_t frame = 0;
+};
+
+/** Installs the hook once the game library is loaded. Safe to call repeatedly; returns true when installed. */
+bool installCameraProbe(std::string &status);
+
+/** Latest camera; valid == false until a camera has been found. */
+CameraState latestCamera();
+
+/** One-line status for the overlay. */
+std::string cameraProbeStatus();
+
+/** Writes the renderer object's memory and what was found to a text file, for working out offsets. */
+bool dumpCameraProbe(const std::filesystem::path &file, std::string &error);
+
+} // namespace lamium::game

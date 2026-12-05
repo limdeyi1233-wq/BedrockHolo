@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "game/CameraScan.h"
 #include "render/Projection.h"
 #include "schematic/McStructure.h"
 #include "schematic/Placement.h"
@@ -246,7 +247,47 @@ static void testProjection() {
   }
 }
 
+static void testCameraScan() {
+  // Fake object: noise, then a camera block at 0x1a4, then noise.
+  std::vector<std::uint8_t> mem(0x400);
+  for (std::size_t i = 0; i < mem.size(); i++) mem[i] = std::uint8_t(i * 37 + 11);
+  const float s2 = std::sqrt(0.5f);
+  const float block[16] = {-s2, 0, s2, 0, 1, 0, -s2, 0, -s2, 120.5f, 70.62f, -33.25f, 2.1667f, 1.2217f, 0.025f, 2500.0f};
+  std::memcpy(mem.data() + 0x1a4, block, sizeof(block));
+  auto found = game::scanCameraBlocks(mem.data(), mem.size());
+  CHECK(found.size() == 1);
+  CHECK(!found.empty() && found[0].offset == 0x1a4);
+  CHECK(!found.empty() && std::fabs(found[0].position[1] - 70.62f) < 1e-4 && std::fabs(found[0].fov - 1.2217f) < 1e-5);
+  game::CameraBlock b;
+  CHECK(game::readCameraBlock(mem.data(), mem.size(), 0x1a4, b));
+  CHECK(!game::readCameraBlock(mem.data(), mem.size(), 0x1a8, b));
+  CHECK(!game::readCameraBlock(mem.data(), mem.size(), 0x3f0, b)); // past the end
+
+  // An all-zero region has no camera.
+  std::vector<std::uint8_t> zeros(0x200);
+  CHECK(game::scanCameraBlocks(zeros.data(), zeros.size()).empty());
+
+  // The forward-vector camera agrees with the yaw/pitch one.
+  render::Camera a;
+  a.eye = {1, 2, 3};
+  a.yawDeg = 30;
+  a.pitchDeg = 20;
+  a.width = 800;
+  a.height = 600;
+  render::Camera b2 = a;
+  b2.useForward = true;
+  const double yr = 30 * 3.14159265358979 / 180, pr = 20 * 3.14159265358979 / 180;
+  b2.forward = {-std::sin(yr) * std::cos(pr), -std::sin(pr), std::cos(yr) * std::cos(pr)};
+  render::Projector pa(a), pb(b2);
+  for (render::Vec3 p : {render::Vec3{0, 0, 10}, render::Vec3{-5, 1, 8}, render::Vec3{3, -2, 12}}) {
+    auto qa = pa.point(p), qb = pb.point(p);
+    CHECK(qa.has_value() == qb.has_value());
+    if (qa && qb) CHECK(std::fabs((*qa)[0] - (*qb)[0]) < 1e-3 && std::fabs((*qa)[1] - (*qb)[1]) < 1e-3);
+  }
+}
+
 int main() {
+  testCameraScan();
   testParse();
   testTransforms();
   testStates();

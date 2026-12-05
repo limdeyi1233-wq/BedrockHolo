@@ -1,9 +1,8 @@
 // Lamium Projection for LeviLauncher (Android).
 //
-// Milestone 1: loads in the launcher, lists and reads .mcstructure files,
-// keeps the placement settings in the Mod Menu and draws a rotating 3D
-// preview of the chosen structure. Drawing the projection in the world needs
-// the camera and block access from the game, which comes next.
+// Lists and reads .mcstructure files, keeps the placement settings in the
+// Mod Menu, and draws the projection over the game using the camera read from
+// LevelRendererPlayer (game/CameraProbe). Checking placed blocks comes later.
 
 #include <algorithm>
 #include <atomic>
@@ -22,6 +21,7 @@
 #include <pl/ModMenu.hpp>
 
 #include "Settings.h"
+#include "game/CameraProbe.h"
 #include "render/Projection.h"
 #include "schematic/McStructure.h"
 #include "schematic/Placement.h"
@@ -33,7 +33,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.1.0";
+constexpr const char *kVersion = "0.2.0";
 constexpr const char *kModuleId = "lamium.projection";
 constexpr const char *kNoFiles = "（没有文件）";
 
@@ -43,6 +43,8 @@ constexpr std::uint32_t kCyan = 0xFF4CE0FFu;
 constexpr std::uint32_t kRed = 0xFFFF5050u;
 constexpr std::uint32_t kYellow = 0xFFFFE066u;
 constexpr std::uint32_t kPanelBg = 0x99000000u;
+constexpr std::uint32_t kGhost = 0xE04CE0FFu;
+constexpr std::size_t kMaxCommands = 4000; // the overlay accepts 4096 per module
 
 struct LoadedFile {
   std::string name;
@@ -50,6 +52,8 @@ struct LoadedFile {
   std::string error;
   // Cells with at least one open side, for the preview: x, y, z.
   std::vector<std::array<int, 3>> shell;
+  // Same, as one bit per structure cell (McStructure::index); empty = treat every block as exposed.
+  std::vector<bool> exposed;
 };
 
 std::string joinOptions(const std::vector<std::string> &names) {
@@ -129,6 +133,10 @@ private:
   std::atomic_bool mModuleOn{true};
   std::atomic_bool mRunning{false};
   std::atomic_bool mRescan{false};
+  std::atomic_bool mMoveHere{false};
+  std::atomic_bool mDump{false};
+  std::string mNotice; // short message shown on screen, guarded by mMutex
+  std::chrono::steady_clock::time_point mNoticeUntil{};
   std::thread mWorker;
 
   [[nodiscard]] std::filesystem::path schematicsDir() const { return mSelf.getDataDir() / "schematics"; }
@@ -185,15 +193,29 @@ private:
         .config("layerMode", "分层显示", ConfigType::Radio, std::to_string(int(p.layerMode)),
                 "全部,只显示一层,这一层及以下")
         .config("layer", "层（从下往上，0 开始）", ConfigType::SliderInt, std::to_string(p.layer), "0", "383")
-        .config("preview", "显示结构预览", ConfigType::Toggle, b(s.preview))
-        .config("fovY", "视野 FOV（对齐用）", ConfigType::SliderInt, std::to_string(int(s.fovY)), "30", "140")
+        .config("moveHere", "把投影移到我脚下", ConfigType::Button)
+        .config("radius", "显示范围（格）", ConfigType::SliderInt, std::to_string(s.radius), "4", "48")
         .config("lineWidth", "线宽", ConfigType::SliderFloat, std::to_string(s.lineWidth), "1", "6")
+        .config("preview", "显示结构预览", ConfigType::Toggle, b(s.preview))
+        .config("alignTest", "对齐测试：框出脚下的方块", ConfigType::Toggle, b(s.alignTest))
+        .config("fovHorizontal", "对不齐时试试：FOV 按水平计算", ConfigType::Toggle, b(s.fovHorizontal))
+        .config("flipForward", "对不齐时试试：前后翻转", ConfigType::Toggle, b(s.flipForward))
+        .config("debugText", "显示调试信息", ConfigType::Toggle, b(s.debugText))
+        .config("dump", "导出调试数据（发给开发者）", ConfigType::Button)
         .registerModule();
   }
 
   void onConfig(std::string_view key, std::string_view value) {
     if (key == "rescan") {
       mRescan = true; // re-registering from inside the callback is unsafe; the worker does it
+      return;
+    }
+    if (key == "moveHere") {
+      mMoveHere = true;
+      return;
+    }
+    if (key == "dump") {
+      mDump = true;
       return;
     }
     std::lock_guard lock(mMutex);
@@ -218,8 +240,16 @@ private:
       if (auto v = parseInt(value)) p.layer = std::max(0, *v);
     } else if (key == "preview") {
       mSettings.preview = parseBool(value);
-    } else if (key == "fovY") {
-      if (auto v = parseInt(value)) mSettings.fovY = float(std::clamp(*v, 30, 140));
+    } else if (key == "radius") {
+      if (auto v = parseInt(value)) mSettings.radius = std::clamp(*v, 2, 64);
+    } else if (key == "alignTest") {
+      mSettings.alignTest = parseBool(value);
+    } else if (key == "fovHorizontal") {
+      mSettings.fovHorizontal = parseBool(value);
+    } else if (key == "flipForward") {
+      mSettings.flipForward = parseBool(value);
+    } else if (key == "debugText") {
+      mSettings.debugText = parseBool(value);
     } else if (key == "lineWidth") {
       mSettings.lineWidth = std::clamp(float(std::atof(std::string(value).c_str())), 1.0f, 8.0f);
     } else {
@@ -241,7 +271,7 @@ private:
       try {
         auto t0 = std::chrono::steady_clock::now();
         auto s = std::make_shared<schematic::McStructure>(schematic::loadMcStructure(schematicsDir() / file));
-        lf->shell = shellCells(*s);
+        computeShell(*s, *lf);
         lf->structure = std::move(s);
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
         mSelf.getLogger().info("Loaded {} in {} ms", file, ms);
@@ -255,8 +285,11 @@ private:
     return lf;
   }
 
-  static std::vector<std::array<int, 3>> shellCells(const schematic::McStructure &s) {
-    std::vector<std::array<int, 3>> out;
+  static void computeShell(const schematic::McStructure &s, LoadedFile &lf) {
+    constexpr std::size_t kMaxPreviewCells = 200'000;
+    auto &out = lf.shell;
+    const bool mask = s.size.volume() <= 32'000'000;
+    if (mask) lf.exposed.assign(std::size_t(s.size.volume()), false);
     auto solid = [&](int x, int y, int z) {
       if (x < 0 || y < 0 || z < 0 || x >= s.size.x || y >= s.size.y || z >= s.size.z) return false;
       return s.expectsBlock(x, y, z);
@@ -268,16 +301,65 @@ private:
           if (solid(x + 1, y, z) && solid(x - 1, y, z) && solid(x, y + 1, z) && solid(x, y - 1, z) &&
               solid(x, y, z + 1) && solid(x, y, z - 1))
             continue;
-          out.push_back({x, y, z});
-          if (out.size() >= 200'000) return out;
+          if (mask) lf.exposed[s.index(x, y, z)] = true;
+          if (out.size() < kMaxPreviewCells) out.push_back({x, y, z});
         }
-    return out;
+  }
+
+  void notice(std::string text) {
+    std::lock_guard lock(mMutex);
+    mNotice = std::move(text);
+    mNoticeUntil = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+  }
+
+  /** Block the player stands on: one below the feet, which are about 1.62 under the eye. */
+  static schematic::Vec3i feetBlock(const game::CameraState &c) {
+    return {int(std::floor(c.position[0])), int(std::floor(c.position[1] - 1.62f + 0.01f)) - 1,
+            int(std::floor(c.position[2]))};
+  }
+
+  void moveToPlayer() {
+    const auto cam = game::latestCamera();
+    if (!cam.valid) {
+      notice("还没拿到相机位置，无法移动");
+      return;
+    }
+    auto f = feetBlock(cam);
+    {
+      std::lock_guard lock(mMutex);
+      mSettings.placement.origin = {f.x, f.y + 1, f.z}; // bottom layer at the feet
+      saveSettings(settingsFile(), mSettings);
+    }
+    mRescan = true; // refresh the X/Y/Z fields in the menu
+    notice("投影已移到 " + std::to_string(f.x) + ", " + std::to_string(f.y + 1) + ", " + std::to_string(f.z));
+  }
+
+  void dump() {
+    auto stamp = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    auto file = mSelf.getDataDir() / "debug" / ("camera-" + std::to_string(stamp) + ".txt");
+    std::string error;
+    if (game::dumpCameraProbe(file, error)) {
+      mSelf.getLogger().info("Wrote {}", file.string());
+      notice("已导出：" + file.string());
+    } else {
+      notice("导出失败：" + error);
+    }
   }
 
   void workerLoop() {
     using namespace std::chrono;
     const auto start = steady_clock::now();
+    auto nextInstall = steady_clock::now();
+    bool hooked = false;
     while (mRunning) {
+      if (!hooked && steady_clock::now() >= nextInstall) {
+        std::string status;
+        hooked = game::installCameraProbe(status);
+        mSelf.getLogger().info("Camera probe: {}", status);
+        nextInstall = steady_clock::now() + seconds(2);
+      }
+      if (mMoveHere.exchange(false)) moveToPlayer();
+      if (mDump.exchange(false)) dump();
       if (mRescan.exchange(false)) {
         scanFiles();
         pl::modmenu::unregisterModule(kModuleId);
@@ -294,7 +376,7 @@ private:
         auto cmds = buildFrame(s, *lf, t);
         pl::modmenu::submitDrawCommands(kModuleId, cmds);
       }
-      std::this_thread::sleep_for(milliseconds(50));
+      std::this_thread::sleep_for(milliseconds(33));
     }
     pl::modmenu::submitDrawCommands(kModuleId, {});
   }
@@ -336,7 +418,7 @@ private:
     bg.x = 12;
     bg.y = 56;
     bg.w = std::min(W * 0.5f, 760.0f);
-    bg.h = 150;
+    bg.h = 200;
     bg.color = kPanelBg;
     bg.x3 = 10;
     out.push_back(bg);
@@ -363,10 +445,118 @@ private:
              std::to_string(s.placement.transform.rot * 90) + "°",
          kGrey, 22);
     y += 28;
-    text(out, x, y, "世界内投影：下一版接入（需要游戏相机和方块数据）", kYellow, 20);
+    const auto cam = game::latestCamera();
+    text(out, x, y, game::cameraProbeStatus(), cam.valid ? kGrey : kYellow, 20);
+    if (s.debugText && cam.valid) {
+      y += 24;
+      char buf[200];
+      std::snprintf(buf, sizeof(buf), "相机 %.2f, %.2f, %.2f  朝向 %.2f, %.2f, %.2f", cam.position[0], cam.position[1],
+                    cam.position[2], cam.forward[0], cam.forward[1], cam.forward[2]);
+      text(out, x, y, buf, kGrey, 18);
+    }
+    {
+      std::lock_guard lock(mMutex);
+      if (!mNotice.empty() && std::chrono::steady_clock::now() < mNoticeUntil) {
+        y += 26;
+        text(out, x, y, mNotice, kYellow, 20);
+      }
+    }
 
+    if (cam.valid) drawWorld(out, s, lf, cam, W, H);
     if (s.preview && lf.structure) drawPreview(out, s, lf, t, W, H);
     return out;
+  }
+
+  /** Projection in the world: placement frame, the outer faces' block outlines near the camera, alignment box. */
+  void drawWorld(std::vector<DrawCommand> &out, const Settings &s, const LoadedFile &lf, const game::CameraState &cam,
+                 float W, float H) {
+    render::Camera c;
+    c.eye = {cam.position[0], cam.position[1], cam.position[2]};
+    c.useForward = true;
+    const double flip = s.flipForward ? -1.0 : 1.0;
+    c.forward = {cam.forward[0] * flip, cam.forward[1] * flip, cam.forward[2] * flip};
+    c.fovYDeg = cam.fov > 3.2f ? cam.fov : float(cam.fov * 180.0 / 3.14159265358979);
+    c.fovHorizontal = s.fovHorizontal;
+    c.width = W;
+    c.height = H;
+    render::Projector proj(c);
+    const float lw = s.lineWidth;
+
+    auto box = [&](const render::Vec3 &a, const render::Vec3 &b, std::uint32_t color, float width) {
+      for (const auto &e : render::boxEdges(a, b))
+        if (auto l = proj.segment(e[0], e[1])) line(out, *l, color, width);
+    };
+
+    if (s.alignTest) {
+      auto f = feetBlock(cam);
+      box({double(f.x), double(f.y), double(f.z)}, {f.x + 1.0, f.y + 1.0, f.z + 1.0}, kYellow, lw + 1);
+    }
+
+    const auto &p = s.placement;
+    if (!lf.structure || !p.visible) return;
+    const auto &st = *lf.structure;
+    const auto fp = schematic::footprint(st.size, p.transform.rot);
+    const auto &o = p.origin;
+    box({double(o.x), double(o.y), double(o.z)}, {double(o.x + fp.x), double(o.y + fp.y), double(o.z + fp.z)}, kCyan,
+        lw);
+    if (p.layerMode != schematic::LayerMode::All && p.layer < fp.y) {
+      const double ly = o.y + p.layer;
+      box({double(o.x), ly, double(o.z)}, {double(o.x + fp.x), ly + 1, double(o.z + fp.z)}, kYellow, lw);
+    }
+
+    // Cells to outline: expected blocks with an open side, within the radius, in front of the camera.
+    const int R = s.radius;
+    const int cx = int(std::floor(cam.position[0])), cy = int(std::floor(cam.position[1])),
+              cz = int(std::floor(cam.position[2]));
+    struct Cell {
+      int x, y, z;
+      int d2;
+    };
+    std::vector<Cell> cells;
+    for (int y = std::max(o.y, cy - R); y <= std::min(o.y + fp.y - 1, cy + R); y++) {
+      if (!schematic::layerShown(p, y - o.y)) continue;
+      for (int z = std::max(o.z, cz - R); z <= std::min(o.z + fp.z - 1, cz + R); z++)
+        for (int x = std::max(o.x, cx - R); x <= std::min(o.x + fp.x - 1, cx + R); x++) {
+          const int dx = x - cx, dy = y - cy, dz = z - cz;
+          const int d2 = dx * dx + dy * dy + dz * dz;
+          if (d2 > R * R) continue;
+          auto local = schematic::toLocal(x - o.x, y - o.y, z - o.z, st.size, p.transform);
+          if (!local || !st.expectsBlock(local->x, local->y, local->z)) continue;
+          // In single-layer mode every block of the layer is shown; otherwise only the outer ones.
+          if (p.layerMode != schematic::LayerMode::Single && !lf.exposed.empty() &&
+              !lf.exposed[st.index(local->x, local->y, local->z)])
+            continue;
+          if (proj.depth({x + 0.5, y + 0.5, z + 0.5}) < -1.0) continue;
+          cells.push_back({x, y, z, d2});
+        }
+    }
+    std::sort(cells.begin(), cells.end(), [](const Cell &a, const Cell &b) { return a.d2 < b.d2; });
+
+    // Shared edges are drawn once. Key: min corner relative to the origin + axis.
+    std::unordered_set<std::uint64_t> seen;
+    auto edgeKey = [&](int x, int y, int z, int axis) {
+      return (std::uint64_t(std::uint32_t(x - o.x) & 0x1FFFFF) << 43) |
+             (std::uint64_t(std::uint32_t(y - o.y) & 0x1FFFFF) << 22) |
+             (std::uint64_t(std::uint32_t(z - o.z) & 0xFFFFF) << 2) | std::uint64_t(axis);
+    };
+    const std::size_t limit = kMaxCommands - std::min(kMaxCommands, std::size_t(400)); // leave room for preview/text
+    std::size_t boxes = 0;
+    for (const auto &cell : cells) {
+      if (out.size() >= limit || boxes >= std::size_t(s.maxBoxes)) break;
+      boxes++;
+      const int X = cell.x, Y = cell.y, Z = cell.z;
+      // 12 edges as (start corner, axis): axis 0 = x, 1 = y, 2 = z.
+      const int edges[12][4] = {{X, Y, Z, 0},         {X, Y + 1, Z, 0},     {X, Y, Z + 1, 0},     {X, Y + 1, Z + 1, 0},
+                                {X, Y, Z, 1},         {X + 1, Y, Z, 1},     {X, Y, Z + 1, 1},     {X + 1, Y, Z + 1, 1},
+                                {X, Y, Z, 2},         {X + 1, Y, Z, 2},     {X, Y + 1, Z, 2},     {X + 1, Y + 1, Z, 2}};
+      for (const auto &e : edges) {
+        if (!seen.insert(edgeKey(e[0], e[1], e[2], e[3])).second) continue;
+        render::Vec3 a{double(e[0]), double(e[1]), double(e[2])};
+        render::Vec3 b = a;
+        (e[3] == 0 ? b.x : e[3] == 1 ? b.y : b.z) += 1;
+        if (auto l = proj.segment(a, b)) line(out, *l, kGhost, std::max(1.0f, lw - 1));
+      }
+    }
   }
 
   void drawPreview(std::vector<DrawCommand> &out, const Settings &s, const LoadedFile &lf, double t, float W,
@@ -419,7 +609,7 @@ private:
     };
     std::vector<Edge> edges;
     std::unordered_set<std::uint64_t> seen;
-    const std::size_t budget = 3500;
+    const std::size_t budget = out.size() + 40 < kMaxCommands ? kMaxCommands - out.size() - 40 : 0;
     const std::size_t step = std::max<std::size_t>(1, lf.shell.size() / 4000);
     for (std::size_t i = 0; i < lf.shell.size(); i += step) {
       const auto &c = lf.shell[i];

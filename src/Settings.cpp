@@ -31,10 +31,14 @@ Settings loadSettings(const std::filesystem::path &file) {
     p.layer = std::max(0, q.value("layer", 0));
   }
   s.preview = j.value("preview", s.preview);
-  s.maxBoxes = std::clamp(j.value("maxBoxes", s.maxBoxes), 10, 340);
+  s.maxBoxes = std::clamp(j.value("maxBoxes", s.maxBoxes), 10, 2000);
   s.radius = std::clamp(j.value("radius", s.radius), 2, 64);
   s.fovY = std::clamp(j.value("fovY", s.fovY), 30.0f, 140.0f);
   s.lineWidth = std::clamp(j.value("lineWidth", s.lineWidth), 1.0f, 8.0f);
+  s.fovHorizontal = j.value("fovHorizontal", s.fovHorizontal);
+  s.flipForward = j.value("flipForward", s.flipForward);
+  s.alignTest = j.value("alignTest", s.alignTest);
+  s.debugText = j.value("debugText", s.debugText);
   return s;
 }
 
@@ -58,6 +62,10 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"radius", s.radius},
       {"fovY", s.fovY},
       {"lineWidth", s.lineWidth},
+      {"fovHorizontal", s.fovHorizontal},
+      {"flipForward", s.flipForward},
+      {"alignTest", s.alignTest},
+      {"debugText", s.debugText},
   };
   std::error_code ec;
   std::filesystem::create_directories(file.parent_path(), ec);

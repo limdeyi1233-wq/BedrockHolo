@@ -2,7 +2,7 @@
   "type": "preload-native",
   "name": "Lamium Projection",
   "author": "limdeyi1233-wq",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "entry": "liblamium_projection.so",
   "minecraft_versions": []
 }
