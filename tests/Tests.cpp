@@ -416,6 +416,11 @@ static void testMaterials() {
   for (auto &l : wet)
     if (l.name == "minecraft:water_bucket") buckets = l.count;
   CHECK(buckets == 2);
+  s.palette.push_back(spec("minecraft:bubble_column", {{"drag_down", 0}}));
+  s.blocks[2] = 7; // a bubble column holds its water in the second layer too
+  CHECK(schematic::waterIn(s, 1, 0, 0) == 5);
+  s.blocks[2] = 5; // water itself does not
+  CHECK(schematic::waterIn(s, 1, 0, 0) == -1);
   s.blocks[0] = 0; // air does not hold water
   CHECK(schematic::waterIn(s, 0, 0, 0) == -1);
 }

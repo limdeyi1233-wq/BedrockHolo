@@ -28,6 +28,7 @@ struct PrintOp {
   bool hasCompanion = false;
   PlaceOp companion; // upper half of a door / tall plant, head of a bed: placed with it, no item taken
   bool fix = false;  // a rail turned the wrong way: set it again, no item taken
+  std::uintptr_t water = 0; // a bubble column: this water goes into its second layer with it
 };
 
 /** The game's blocks by name and states; null until a local world was entered and read (worker thread). */

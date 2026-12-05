@@ -121,6 +121,8 @@ struct PasteStatus {
 } gPasteStatus;
 std::uint64_t gPrinted = 0;
 std::string gPrintMissing, gSelectNote;
+// Water put into blocks (second layer) by the printer: set and read back, or refused / not taken.
+std::atomic<std::uint64_t> gWaterSet{0}, gWaterRefused{0};
 
 // ---- reading code ----------------------------------------------------------------------------------------
 
@@ -663,7 +665,16 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
       if (missing.empty()) missing = op.item;
       continue;
     }
-    if (!setBlock(src, op.place, kFlagsPrint)) continue;
+    if (!setBlock(src, op.place, kFlagsPrint)) {
+      if (op.place.extra) gWaterRefused++;
+      continue;
+    }
+    // The water of a bubble column, which the game keeps in its second layer.
+    if (op.water) setBlock(src, {op.place.x, op.place.y, op.place.z, op.water, true}, kFlagsPrint);
+    if (op.place.extra || op.water) {
+      PlaceOp water{op.place.x, op.place.y, op.place.z, op.place.extra ? op.place.block : op.water, true};
+      (getBlock(src, water) == reinterpret_cast<const void *>(water.block) ? gWaterSet : gWaterRefused)++;
+    }
     if (!free) {
       auto &used = inv[std::size_t(slot)];
       constexpr std::string_view kBucket = "minecraft:bucket", kFull = "_bucket";
@@ -1034,6 +1045,9 @@ std::vector<std::string> statusLines() {
     std::string line = "打印机：已放 " + std::to_string(gPrinted) + (gCreative ? "（创造模式，不消耗材料）" : "");
     if (!gPrintMissing.empty()) line += "  缺材料：" + gPrintMissing;
     out.push_back(line);
+    if (gWaterSet || gWaterRefused)
+      out.push_back("  往方块里灌水：成功 " + std::to_string(gWaterSet.load()) + "，没灌上 " +
+                    std::to_string(gWaterRefused.load()) + (gCode.extra ? "" : "（游戏函数不一致，不能灌水）"));
   }
   if (gAutoSelect && !gSelectNote.empty()) out.push_back("自动切换：" + gSelectNote);
   if (out.empty()) out.push_back("自动放置：就绪（方块表 " + std::to_string(gPalette->size()) + " 种）");

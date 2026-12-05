@@ -46,7 +46,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.10.4";
+constexpr const char *kVersion = "0.10.5";
 constexpr const char *kModuleId = "lamium.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -185,6 +185,7 @@ private:
   std::shared_ptr<const schematic::PaletteIndex> mHandlesFrom;
   std::string mHandlesKey;
   std::vector<std::uintptr_t> mHandles;
+  std::uintptr_t mWaterHandle = 0; // the game's still water: the second layer of bubble columns
   std::size_t mInexact = 0, mUnknown = 0;
   std::chrono::steady_clock::time_point mNextPlan{};
   bool mPlanned = false;
@@ -835,6 +836,20 @@ private:
       for (const auto &l : game::server::statusLines()) {
         y += 22;
         text(out, x, y, l, kGreen, 18);
+      }
+      // Waterlogged blocks near the camera: how many, how many still dry, whether their water layer was read.
+      std::size_t wet = 0, dry = 0;
+      for (const auto &c : mChecks) {
+        wet += c.water >= 0;
+        dry += c.needWater;
+      }
+      if (wet || (s.debugText && lf.structure && !lf.structure->waterLayer.empty())) {
+        y += 22;
+        const auto layer = game::extraSnapshot();
+        text(out, x, y,
+             "含水方块：附近 " + std::to_string(wet) + " 格，还没水 " + std::to_string(dry) + " 格（第二层已读 " +
+                 std::to_string(layer ? layer->size() : 0) + " 格）",
+             dry ? kYellow : kGreen, 18);
       }
       if (mInexact && (s.printer || mPasteShown)) {
         y += 22;
@@ -1489,6 +1504,8 @@ private:
     mHandlesKey = mExpectedKey;
     mHandles.assign(mExpected.size(), 0);
     mInexact = mUnknown = 0;
+    const auto water = pal->find(schematic::BlockSpec{"minecraft:water", {{"liquid_depth", 0}}});
+    mWaterHandle = water ? water->handle : 0;
     for (std::size_t i = 0; i < mExpected.size(); i++) {
       if (mExpected[i].isVoid()) continue;
       auto m = pal->find(mExpected[i]);
@@ -1513,6 +1530,8 @@ private:
     const auto idx = st.at(local->x, local->y, local->z);
     return idx >= 0 && std::size_t(idx) < st.palette.size() ? int(idx) : -1;
   }
+
+  static bool isBubbleColumn(const schematic::BlockSpec &b) { return b.name == "minecraft:bubble_column"; }
 
   static bool stateIs(const schematic::BlockSpec &b, const char *key, std::int32_t v) {
     auto it = b.states.find(key);
@@ -1559,6 +1578,8 @@ private:
           ops.push_back({p.origin.x + x, p.origin.y + y, p.origin.z + z, h});
           if (const auto w = schematic::waterIn(st, local->x, local->y, local->z); w >= 0 && mHandles[std::size_t(w)])
             waterOps.push_back({p.origin.x + x, p.origin.y + y, p.origin.z + z, mHandles[std::size_t(w)], true});
+          else if (isBubbleColumn(want) && mWaterHandle)
+            waterOps.push_back({p.origin.x + x, p.origin.y + y, p.origin.z + z, mWaterHandle, true});
           if (ops.size() >= 8'000'000) break;
         }
     }
@@ -1665,6 +1686,7 @@ private:
         if (item.empty()) continue; // upper halves come with their lower half
         Cand cand{{{c.x, c.y, c.z, mHandles[std::size_t(c.palette)]}, item, n, false, {}, fix}, c.y, d2,
                   schematic::isLiquidSource(want)};
+        if (isBubbleColumn(want)) cand.op.water = mWaterHandle;
         // The other half of doors, tall plants and beds goes in with it.
         auto pair = [&](int x, int y, int z, const char *bit) {
           const int j = expectedAt(s, st, x, y, z);
@@ -1686,7 +1708,9 @@ private:
         if (a.liquid != b.liquid) return b.liquid;
         return a.y != b.y ? a.y < b.y : a.d2 < b.d2;
       });
-      if (cands.size() > 64) cands.resize(64);
+      // At most 64 blocks and 32 liquids: the water is not crowded out by blocks still missing elsewhere.
+      std::size_t blocks = 0, liquids = 0;
+      std::erase_if(cands, [&](const Cand &c) { return c.liquid ? ++liquids > 32 : ++blocks > 64; });
       std::vector<game::server::PrintOp> plan;
       plan.reserve(cands.size());
       for (auto &c : cands) plan.push_back(std::move(c.op));

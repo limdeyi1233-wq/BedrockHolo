@@ -36,6 +36,11 @@ std::string_view liquidFamily(std::string_view name) {
   return {};
 }
 
+bool isLiquidBlock(std::string_view name) {
+  const auto n = shortName(name);
+  return n == "water" || n == "flowing_water" || n == "lava" || n == "flowing_lava";
+}
+
 namespace {
 
 bool sourceDepth(const StateMap &states) {
@@ -53,7 +58,7 @@ std::int32_t waterIn(const McStructure &s, int x, int y, int z) {
   const auto e = s.extraAt(x, y, z), b = s.at(x, y, z);
   if (e < 0 || std::size_t(e) >= s.palette.size() || b < 0 || std::size_t(b) >= s.palette.size()) return -1;
   const auto &main = s.palette[std::size_t(b)];
-  if (main.isAir() || main.isVoid() || !liquidFamily(main.name).empty()) return -1;
+  if (main.isAir() || main.isVoid() || isLiquidBlock(main.name)) return -1;
   const auto &w = s.palette[std::size_t(e)];
   return liquidFamily(w.name) == "water" && isLiquidSource(w) ? e : -1;
 }
