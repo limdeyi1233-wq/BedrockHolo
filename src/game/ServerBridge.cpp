@@ -34,6 +34,7 @@ constexpr std::size_t kSlotRemoveBlock = 33;    // removeBlock(pos, ctx): setBlo
 constexpr std::size_t kSlotMinHeight = 34, kSlotMaxHeight = 35;
 constexpr std::size_t kSlotSetNull = 5; // ItemStack::setNull(std::optional<std::string>)
 constexpr std::size_t kSlotIsValid = 6; // ItemStack::operator bool: reads mValid and mItem
+constexpr std::size_t kSlotReinitName = 4; // ItemStack::reinit(std::string_view name, int count, int aux)
 
 constexpr int kFlagsPaste = 2; // network only: no neighbour updates, like a structure block
 constexpr int kFlagsPrint = 3; // neighbours and network, like a player placing
@@ -48,6 +49,7 @@ constexpr std::uint32_t kMovW3_1 = 0x52800023;       // mov w3, #1
 constexpr std::uint32_t kMovW3_3 = 0x52800063;       // mov w3, #3
 constexpr std::uint32_t kLdrX6SetBlock = 0xF9407D06; // ldr x6, [x8, #0xf8]: slot 31
 constexpr std::uint32_t kLdrbW8X1_18 = 0x39406028;   // ldrb w8, [x1, #0x18]: optional<string> engaged flag
+constexpr std::uint32_t kMovX5Zero = 0xAA1F03E5;     // mov x5, xzr: no user data for the new stack
 
 struct BlockPos {
   int x, y, z;
@@ -59,6 +61,7 @@ using SetBlockFn = bool (*)(void *source, const BlockPos *pos, const void *block
 using SendInventoryFn = void (*)(void *player, bool shouldSelectSlot);
 using SendSelectedFn = void (*)(void *player);
 using SetNullFn = void (*)(void *stack, void *optionalReason);
+using ReinitNameFn = void (*)(void *stack, const char *name, std::size_t nameLen, int count, int aux);
 
 /** What the game code told us at install; fixed afterwards. */
 struct Code {
@@ -69,7 +72,8 @@ struct Code {
   std::size_t stackItemOff = 0;  // ItemStack -> WeakPtr<Item> (counter whose first field is the Item*)
   std::size_t stackValidOff = 0; // ItemStack::mValid; mCount is the byte before
   std::size_t minHeightOff = 0, maxHeightOff = 0; // shorts in BlockSource (0 = unknown)
-  bool place = false, select = false, sendInventory = false, stacks = false;
+  std::uintptr_t survivalVt = 0; // SurvivalMode: the player's GameMode in survival; other modes use plain GameMode
+  bool place = false, select = false, sendInventory = false, stacks = false, reinit = false;
 };
 
 std::mutex gMutex; // everything in this block
@@ -89,6 +93,7 @@ bool gAutoSelect = false;
 std::string gWanted;
 std::atomic_bool gActive{false};
 bool gPaletteFailed = false;
+bool gCreative = false;
 // server -> worker
 struct PaletteSource {
   std::uintptr_t palette = 0;
@@ -166,6 +171,7 @@ struct Server {
   // paths from the player
   std::vector<std::size_t> sourcePath; // fields followed to the BlockSource
   std::size_t levelOff = 0;
+  std::size_t gameModeOff = 0; // ServerPlayer -> GameMode*
   std::size_t invFieldOff = 0, vecOff = 0, stride = 0; // PlayerInventory -> Inventory -> std::vector<ItemStack>
   bool inventory = false;
   std::unordered_map<std::uintptr_t, std::string> itemNames; // Item* -> "minecraft:stone"
@@ -405,6 +411,17 @@ void discover(void *player) {
   const bool palette = findPalette(p, rep);
   const bool source = gCode.place && findSource(p, rep);
   S.inventory = gCode.stacks && gCode.suppliesOff && findInventory(p, rep);
+  S.gameModeOff = 0;
+  for (std::size_t o = 0; o < kPlayerScan && gCode.survivalVt; o += 8) {
+    auto g = S.map.read<std::uintptr_t>(p + o);
+    if (!g || !heapPtr(*g)) continue;
+    const auto type = typeNameOf(S.map, *g);
+    if (type == "12SurvivalMode" || type == "8GameMode") {
+      S.gameModeOff = o;
+      rep += "game mode: player+0x" + std::to_string(o) + " " + type + "\n";
+      break;
+    }
+  }
   S.found = source && palette;
   std::string problem;
   if (!gCode.place) problem = "放方块的函数和预期不一致";
@@ -502,6 +519,13 @@ int selectedSlot() {
   return s >= 0 && s < kHotbarSlots ? s : -1;
 }
 
+/** Creative (or another mode without survival rules): the player's GameMode is not a SurvivalMode. */
+bool creative() {
+  if (!S.gameModeOff) return false;
+  const auto g = rd(reinterpret_cast<std::uintptr_t>(S.player) + S.gameModeOff);
+  return heapPtr(g) && rd(g) != gCode.survivalVt;
+}
+
 void runPaste(void *src, const std::shared_ptr<const std::vector<PlaceOp>> &ops, std::uint64_t gen, bool stop) {
   if (gen != S.pasteGen) {
     S.pasteGen = gen;
@@ -561,10 +585,15 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
                 const std::shared_ptr<const std::unordered_set<std::uintptr_t>> &replaceable, std::string &missing,
                 std::uint64_t &printed) {
   S.printBudget = std::min(S.printBudget + rate / 20.0, rate / 20.0 + 2.0);
-  if (S.printBudget < 1 || !plan || plan->empty() || !replaceable || !gCode.sendInventory) return;
-  auto inv = readInventory();
-  if (inv.empty()) return;
-  const int selected = selectedSlot();
+  if (S.printBudget < 1 || !plan || plan->empty() || !replaceable) return;
+  const bool free = creative(); // creative: nothing is taken from the inventory
+  std::vector<InvSlot> inv;
+  if (!free) {
+    if (!S.inventory || !gCode.sendInventory) return;
+    inv = readInventory();
+    if (inv.empty()) return;
+  }
+  const int selected = free ? -1 : selectedSlot();
   bool changed = false;
   for (const auto &op : *plan) {
     if (S.printBudget < 1) break;
@@ -572,14 +601,16 @@ void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &pl
     if (now == reinterpret_cast<const void *>(op.place.block) ||
         !replaceable->count(reinterpret_cast<std::uintptr_t>(now)))
       continue;
-    const int slot = findItem(inv, op.item, op.count, selected);
-    if (slot < 0) {
+    const int slot = free ? -1 : findItem(inv, op.item, op.count, selected);
+    if (!free && slot < 0) {
       if (missing.empty()) missing = op.item;
       continue;
     }
     if (!setBlock(src, op.place, kFlagsPrint)) continue;
-    consume(inv[std::size_t(slot)], op.count);
-    changed = true;
+    if (!free) {
+      consume(inv[std::size_t(slot)], op.count);
+      changed = true;
+    }
     printed++;
     S.printBudget -= 1;
     if (op.hasCompanion) {
@@ -620,6 +651,26 @@ void runSelect(const std::string &wanted, std::string &note) {
       note = "从背包换到手上";
       return;
     }
+  if (creative() && gCode.reinit && gCode.sendInventory) {
+    // Like picking a block in creative: into the first empty hotbar slot, else the one in hand.
+    int target = selected;
+    for (int i = 0; i < kHotbarSlots; i++)
+      if (inv[std::size_t(i)].item.empty()) {
+        target = i;
+        break;
+      }
+    auto *stack = reinterpret_cast<void *>(inv[std::size_t(target)].stack);
+    virtualFn<ReinitNameFn>(stack, kSlotReinitName)(stack, wanted.data(), wanted.size(), 1, 0);
+    const auto inv0 = rd(reinterpret_cast<std::uintptr_t>(S.player) + gCode.suppliesOff);
+    *reinterpret_cast<std::int32_t *>(inv0 + gCode.selectedOff) = target;
+    virtualFn<SendInventoryFn>(S.player, kSlotSendInventory)(S.player, true);
+    if (target != selected) virtualFn<SendSelectedFn>(S.player, kSlotSendSelected)(S.player);
+    const auto after = readInventory();
+    note = !after.empty() && after[std::size_t(target)].item == wanted
+               ? "创造模式：拿到第 " + std::to_string(target + 1) + " 格"
+               : "游戏里没有这个物品";
+    return;
+  }
   note = "背包里没有";
 }
 
@@ -676,13 +727,14 @@ void serverTick(void *self) {
   runPaste(src, pasteOps, pasteGen, stop);
   std::string missing, note;
   std::uint64_t printed = 0;
-  if (printerOn && S.inventory) runPrinter(src, plan, rate, replaceable, missing, printed);
+  if (printerOn) runPrinter(src, plan, rate, replaceable, missing, printed);
   if (autoSelect && S.inventory) runSelect(wanted, note);
   else S.lastWanted.clear();
 
   std::lock_guard lock(gMutex);
   gPasteStatus = S.paste;
   gPrinted += printed;
+  gCreative = creative();
   if (printerOn && (S.ticks % 20 == 0 || !missing.empty())) gPrintMissing = missing;
   if (!note.empty()) gSelectNote = note + "：" + wanted;
 }
@@ -724,6 +776,7 @@ bool install(std::string &status) {
   c.sourceVt = mod->findVtable("BlockSource");
   c.invVt = mod->findVtable("PlayerInventory");
   c.stackVt = mod->findVtable("ItemStack");
+  c.survivalVt = mod->findVtable("SurvivalMode");
   if (!c.playerVt || !c.sourceVt) {
     if (++gInstallTries < 3) {
       status = gInstallStatus = "自动放置：等待游戏加载";
@@ -776,6 +829,8 @@ bool install(std::string &status) {
         c.stackValidOff = *valid;
         c.stackItemOff = *item;
         c.stacks = true;
+        const auto reinitFn = slotOf(c.stackVt, kSlotReinitName);
+        c.reinit = mod->isCode(reinitFn) && hasWord(*mod, reinitFn, 10, kMovX5Zero);
       }
     }
   }
@@ -788,9 +843,9 @@ bool install(std::string &status) {
   gInstallDone = true;
   char buf[512];
   std::snprintf(buf, sizeof(buf),
-                "server: tick=+%s place=%d select=%d sendInventory=%d stacks=%d supplies=0x%zx selected=0x%zx "
+                "server: tick=+%s place=%d select=%d sendInventory=%d stacks=%d reinit=%d survivalVt=%d supplies=0x%zx selected=0x%zx "
                 "container=0x%zx stackItem=0x%zx stackValid=0x%zx height=0x%zx/0x%zx\n",
-                hex(tickFn - base).c_str(), c.place, c.select, c.sendInventory, c.stacks, c.suppliesOff,
+                hex(tickFn - base).c_str(), c.place, c.select, c.sendInventory, c.stacks, c.reinit, c.survivalVt != 0, c.suppliesOff,
                 c.selectedOff, c.containerOff, c.stackItemOff, c.stackValidOff, c.minHeightOff, c.maxHeightOff);
   gInstallReport = buf;
   gInstallStatus = "自动放置：已挂钩";
@@ -903,7 +958,7 @@ std::vector<std::string> statusLines() {
     if (p.outside) out.push_back("  超出世界高度跳过 " + std::to_string(p.outside));
   }
   if (gPrinterOn) {
-    std::string line = "打印机：已放 " + std::to_string(gPrinted);
+    std::string line = "打印机：已放 " + std::to_string(gPrinted) + (gCreative ? "（创造模式，不消耗材料）" : "");
     if (!gPrintMissing.empty()) line += "  缺材料：" + gPrintMissing;
     out.push_back(line);
   }
