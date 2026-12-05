@@ -260,6 +260,9 @@ bool findSource(std::uintptr_t player, std::string &rep) {
   return false;
 }
 
+/** BlockPalette, or BlockHashPalette when block network ids are hashes (the default now). */
+bool isPalette(const std::string &type) { return type == "12BlockPalette" || type == "16BlockHashPalette"; }
+
 /** Block objects in a std::vector<Block const*> at pal+o, or empty. */
 std::vector<std::uintptr_t> blocksInVector(std::uintptr_t at) {
   auto b = S.map.read<std::uintptr_t>(at), e = S.map.read<std::uintptr_t>(at + 8), c = S.map.read<std::uintptr_t>(at + 16);
@@ -312,7 +315,7 @@ bool findPalette(std::uintptr_t player, std::string &rep) {
     int palettes = 0;
     for (std::size_t lo = 0; lo < 0x8000; lo += 8) {
       auto pal = S.map.read<std::uintptr_t>(level + lo);
-      if (!pal || !heapPtr(*pal) || typeNameOf(S.map, *pal) != "12BlockPalette") continue;
+      if (!pal || !heapPtr(*pal) || !isPalette(typeNameOf(S.map, *pal))) continue;
       palettes++;
       // The list of every block: a vector (sequential ids) or a hash map (hashed ids), whichever is filled.
       std::vector<std::uintptr_t> best;
@@ -342,7 +345,7 @@ bool findPalette(std::uintptr_t player, std::string &rep) {
     if (palettes) { // describe the first one, for working out its layout
       for (std::size_t lo = 0; lo < 0x8000; lo += 8) {
         auto pal = S.map.read<std::uintptr_t>(level + lo);
-        if (!pal || !heapPtr(*pal) || typeNameOf(S.map, *pal) != "12BlockPalette") continue;
+        if (!pal || !heapPtr(*pal) || !isPalette(typeNameOf(S.map, *pal))) continue;
         char buf[64];
         std::snprintf(buf, sizeof(buf), "  at level+0x%zx:", lo);
         rep += buf;
