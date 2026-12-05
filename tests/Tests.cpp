@@ -272,6 +272,55 @@ static void testCameraScan() {
   auto mats = game::scanRotationMatrices(mm.data(), mm.size());
   CHECK(mats.size() == 1 && mats[0] == 0x40);
 
+  // The 1.26 Android layout: right, up, forward, position (values from a real game), no projection values.
+  {
+    std::vector<std::uint8_t> m2(0x900, 0);
+    for (std::size_t i = 0; i < 0x400; i++) m2[i] = std::uint8_t(i * 37 + 11);
+    const float n = 1.0f / std::sqrt(0.97f * 0.97f + 0.25f * 0.25f);
+    const float basis[13] = {0.97f * n, 0, 0.25f * n, -0.25f * n, 0, 0.97f * n, 0, 1, 0, -41.54f, 92.62f, 176.83f, 0};
+    std::memcpy(m2.data() + 0x818, basis, sizeof(basis));
+    auto bases = game::scanCameraBases(m2.data(), m2.size());
+    CHECK(bases.size() == 1 && bases[0].offset == 0x818 && std::fabs(bases[0].position[2] - 176.83f) < 1e-3);
+    CHECK(game::scanCameraBlocks(m2.data(), m2.size()).empty());
+    // Axis-aligned views are skipped by the scan but accepted once the offset is known.
+    const float axes[12] = {1, 0, 0, 0, 1, 0, 0, 0, -1, 5, 70, 5};
+    std::memcpy(m2.data() + 0x818, axes, sizeof(axes));
+    game::CameraBlock cb;
+    CHECK(game::scanCameraBases(m2.data(), m2.size()).empty());
+    CHECK(game::readCameraBasis(m2.data(), m2.size(), 0x818, cb) && cb.forward[2] == -1);
+    // A bare rotation matrix (position 0) is not a camera.
+    std::vector<std::uint8_t> rot(0x100, 0);
+    const float r12[12] = {0.6f, 0, 0.8f, 0, 1, 0, -0.8f, 0, 0.6f, 0, 0, 0};
+    std::memcpy(rot.data() + 0x20, r12, sizeof(r12));
+    CHECK(game::scanCameraBases(rot.data(), rot.size()).empty());
+
+    // Projection matrices: OpenGL column-major, its transpose, with jitter; fov 70 deg, aspect 1.6.
+    const float f = 1.0f / std::tan(35.0f * 3.14159265f / 180.0f), asp = 1.6f, zn = 0.025f, zf = 2500.0f;
+    const float gl[16] = {f / asp, 0, 0, 0, 0, f, 0, 0, 0.001f, -0.002f, -(zf + zn) / (zf - zn), -1,
+                          0, 0, -2 * zf * zn / (zf - zn), 0};
+    float row[16];
+    for (int i = 0; i < 4; i++)
+      for (int j = 0; j < 4; j++) row[i * 4 + j] = gl[j * 4 + i];
+    std::vector<std::uint8_t> pm(0x300);
+    for (std::size_t i = 0; i < pm.size(); i++) pm[i] = std::uint8_t(i * 53 + 7);
+    std::memcpy(pm.data() + 0x44, gl, sizeof(gl));
+    std::memcpy(pm.data() + 0x1c0, row, sizeof(row));
+    auto projs = game::scanProjectionMatrices(pm.data(), pm.size());
+    CHECK(projs.size() == 2);
+    for (const auto &p : projs) {
+      CHECK(p.offset == 0x44 || p.offset == 0x1c0);
+      CHECK(std::fabs(p.fovY * 180.0f / 3.14159265f - 70.0f) < 0.01f && std::fabs(p.aspect - 1.6f) < 1e-4f);
+    }
+    game::ProjectionInfo pi;
+    CHECK(game::readProjectionMatrix(pm.data(), pm.size(), 0x44, pi));
+    CHECK(!game::readProjectionMatrix(pm.data(), pm.size(), 0x48, pi));
+    // The identity and rotation matrices are not projections.
+    std::vector<std::uint8_t> id(0x40, 0);
+    const float ident[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    std::memcpy(id.data(), ident, sizeof(ident));
+    CHECK(game::scanProjectionMatrices(id.data(), id.size()).empty());
+  }
+
   // An all-zero region has no camera.
   std::vector<std::uint8_t> zeros(0x200);
   CHECK(game::scanCameraBlocks(zeros.data(), zeros.size()).empty());

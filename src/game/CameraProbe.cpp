@@ -67,12 +67,15 @@ struct ReadableMap {
   }
 };
 
-/** Where the camera block lives: in the renderer object, or in an object one of its fields points to. */
+enum class Layout { Block, Basis, Projection };
+
+/** Where some camera data lives: in the renderer object, or in an object one of its fields points to. */
 struct CameraSource {
   bool found = false;
   bool viaPointer = false;
   std::size_t pointerOffset = 0; // field of the renderer holding the pointer
-  std::size_t offset = 0;        // of the block, in the object it is found in
+  std::size_t offset = 0;        // in the object it is found in
+  Layout layout = Layout::Block;
 };
 
 std::mutex gMutex;
@@ -85,7 +88,10 @@ std::uintptr_t gModuleLo = 0, gModuleHi = 0;
 // Written on the render thread, read elsewhere under gMutex.
 void *gSelf = nullptr;
 std::size_t gRegionLen = 0; // readable bytes from gSelf
-CameraSource gSource;
+CameraSource gSource;      // position and orientation (with fov and aspect for Layout::Block)
+CameraSource gProjection;  // projection matrix, when the basis has no fov
+std::uint64_t gLastProjectionScan = 0;
+int gProjectionMisses = 0; // full projection searches that found nothing; stop after a few (they cost frame time)
 std::vector<CameraBlock> gCandidates;
 CameraState gCamera;
 std::uint64_t gFrames = 0;
@@ -136,15 +142,58 @@ const std::uint8_t *pointee(const std::uint8_t *mem, std::size_t len, std::size_
   return outLen >= 64 ? reinterpret_cast<const std::uint8_t *>(p) : nullptr;
 }
 
+/** The object a source lives in, and its readable length. */
+const std::uint8_t *objectOf(const std::uint8_t *mem, const CameraSource &src, std::size_t &len) {
+  if (!src.viaPointer) {
+    len = gRegionLen;
+    return mem;
+  }
+  // The pointer may have changed since the scan; pointee() only returns readable memory.
+  return pointee(mem, gRegionLen, src.pointerOffset, len);
+}
+
 bool readSource(const std::uint8_t *mem, CameraBlock &b) {
   if (!gSource.found) return false;
-  if (!gSource.viaPointer) return readCameraBlock(mem, gRegionLen, gSource.offset, b);
-  std::size_t plen = 0;
-  const auto *obj = pointee(mem, gRegionLen, gSource.pointerOffset, plen);
-  // The pointer may have changed since the scan; only trust readable memory.
+  std::size_t len = 0;
+  const auto *obj = objectOf(mem, gSource, len);
   if (!obj) return false;
-  plen = gMap.span(reinterpret_cast<std::uintptr_t>(obj), kPointeeBytes);
-  return readCameraBlock(obj, plen, gSource.offset, b);
+  return gSource.layout == Layout::Block ? readCameraBlock(obj, len, gSource.offset, b)
+                                         : readCameraBasis(obj, len, gSource.offset, b);
+}
+
+bool readProjection(const std::uint8_t *mem, ProjectionInfo &p) {
+  if (!gProjection.found) return false;
+  std::size_t len = 0;
+  const auto *obj = objectOf(mem, gProjection, len);
+  return obj && readProjectionMatrix(obj, len, gProjection.offset, p);
+}
+
+/** Calls fn(fieldOffset, object, length) for the renderer's distinct pointees, up to the budget. */
+template <class Fn> void forEachPointee(const std::uint8_t *mem, Fn &&fn) {
+  std::unordered_set<std::uintptr_t> seen;
+  std::size_t count = 0;
+  for (std::size_t off = 0; off + 8 <= gRegionLen && count < kMaxPointees; off += 8) {
+    std::size_t plen = 0;
+    const auto *obj = pointee(mem, gRegionLen, off, plen);
+    if (!obj || !seen.insert(untag(reinterpret_cast<std::uintptr_t>(obj))).second) continue;
+    count++;
+    if (fn(off, obj, plen)) return;
+  }
+}
+
+/** Looks for the projection matrix: renderer first, then the objects it points to. */
+void scanProjection(const std::uint8_t *mem) {
+  auto direct = scanProjectionMatrices(mem, gRegionLen, 1);
+  if (!direct.empty()) {
+    gProjection = {true, false, 0, direct.front().offset, Layout::Projection};
+    return;
+  }
+  forEachPointee(mem, [&](std::size_t off, const std::uint8_t *obj, std::size_t len) {
+    auto found = scanProjectionMatrices(obj, len, 1);
+    if (found.empty()) return false;
+    gProjection = {true, true, off, found.front().offset, Layout::Projection};
+    return true;
+  });
 }
 
 /** Full search: the renderer object, then every object one of its fields points to. */
@@ -155,17 +204,22 @@ void scan(const std::uint8_t *mem) {
   gCandidates = scanCameraBlocks(mem, gRegionLen);
   gPointerReport.clear();
   if (!gCandidates.empty()) {
-    gSource = {true, false, 0, gCandidates.front().offset};
+    gSource = {true, false, 0, gCandidates.front().offset, Layout::Block};
     gDiagnostics.clear();
     return;
   }
+  // Right, up, forward, position without fov: the layout seen in 1.26 on Android.
+  gCandidates = scanCameraBases(mem, gRegionLen);
+  if (!gCandidates.empty()) {
+    gSource = {true, false, 0, gCandidates.front().offset, Layout::Basis};
+    gDiagnostics.clear();
+    if (!gProjection.found) scanProjection(mem);
+    gLastProjectionScan = gFrames;
+    return;
+  }
   std::size_t pointers = 0, bytes = 0, triplesTotal = 0;
-  std::unordered_set<std::uintptr_t> seen;
   char buf[256];
-  for (std::size_t off = 0; off + 8 <= gRegionLen && pointers < kMaxPointees; off += 8) {
-    std::size_t plen = 0;
-    const auto *obj = pointee(mem, gRegionLen, off, plen);
-    if (!obj || !seen.insert(untag(reinterpret_cast<std::uintptr_t>(obj))).second) continue;
+  forEachPointee(mem, [&](std::size_t off, const std::uint8_t *obj, std::size_t plen) {
     pointers++;
     bytes += plen;
     auto blocks = scanCameraBlocks(obj, plen);
@@ -186,8 +240,20 @@ void scan(const std::uint8_t *mem) {
     }
     if (!blocks.empty() && gCandidates.empty()) {
       gCandidates = blocks;
-      gSource = {true, true, off, blocks.front().offset};
+      gSource = {true, true, off, blocks.front().offset, Layout::Block};
     }
+    if (blocks.empty() && !gSource.found) {
+      auto bases = scanCameraBases(obj, plen, 1);
+      if (!bases.empty()) {
+        gCandidates = bases;
+        gSource = {true, true, off, bases.front().offset, Layout::Basis};
+      }
+    }
+    return false;
+  });
+  if (gSource.found && gSource.layout == Layout::Basis && !gProjection.found) {
+    scanProjection(mem);
+    gLastProjectionScan = gFrames;
   }
   if (gSource.found) gDiagnostics.clear();
   else buildDiagnostics(mem, gRegionLen, pointers, bytes, triplesTotal);
@@ -199,6 +265,8 @@ void onFrame(void *self) {
   if (self != gSelf) {
     gSelf = self;
     gSource = {};
+    gProjection = {};
+    gProjectionMisses = 0;
     gLastScanFrame = 0;
     gMap.load();
     gRegionLen = gMap.span(reinterpret_cast<std::uintptr_t>(self), kScanBytes);
@@ -212,6 +280,18 @@ void onFrame(void *self) {
     gLastScanFrame = gFrames;
     scan(mem);
     if (!readSource(mem, b)) return;
+  }
+  if (gSource.layout != Layout::Block) {
+    ProjectionInfo p;
+    if (readProjection(mem, p)) {
+      b.fov = p.fovY;
+      b.aspect = p.aspect;
+    } else if (gProjectionMisses < 10 && gFrames - gLastProjectionScan >= 4 * kRescanFrames) {
+      gProjection = {};
+      gLastProjectionScan = gFrames;
+      scanProjection(mem);
+      if (!gProjection.found) gProjectionMisses++;
+    }
   }
   gCamera.valid = true;
   std::memcpy(gCamera.position, b.position, 12);
@@ -294,13 +374,19 @@ std::string cameraProbeStatus() {
   if (!gInstalled) return gStatus;
   if (!gSelf) return "已挂钩，等待进入世界";
   if (!gCamera.valid) return "已进入世界，但没找到相机数据（会自动导出调试数据）";
-  char buf[200];
-  if (gSource.viaPointer)
-    std::snprintf(buf, sizeof(buf), "相机 [+0x%zx]+0x%zx  帧 %" PRIu64 "  FOV %.3f  宽高比 %.3f", gSource.pointerOffset,
-                  gSource.offset, gFrames, gCamera.fov, gCamera.aspect);
+  auto where = [](const CameraSource &src) {
+    char b[48];
+    if (src.viaPointer) std::snprintf(b, sizeof(b), "[+0x%zx]+0x%zx", src.pointerOffset, src.offset);
+    else std::snprintf(b, sizeof(b), "+0x%zx", src.offset);
+    return std::string(b);
+  };
+  char buf[240];
+  if (gCamera.fov > 0)
+    std::snprintf(buf, sizeof(buf), "相机 %s  投影 %s  FOV %.1f°  宽高比 %.3f", where(gSource).c_str(),
+                  gSource.layout == Layout::Block ? "同上" : where(gProjection).c_str(),
+                  double(gCamera.fov) * 180.0 / 3.14159265358979, gCamera.aspect);
   else
-    std::snprintf(buf, sizeof(buf), "相机 +0x%zx  帧 %" PRIu64 "  FOV %.3f  宽高比 %.3f", gSource.offset, gFrames,
-                  gCamera.fov, gCamera.aspect);
+    std::snprintf(buf, sizeof(buf), "相机 %s  没找到投影矩阵，用菜单里的 FOV", where(gSource).c_str());
   return buf;
 }
 
@@ -318,9 +404,12 @@ bool dumpCameraProbe(const std::filesystem::path &file, std::string &error) {
     std::snprintf(buf, sizeof(buf),
                   "module_base=0x%" PRIxPTR "\nvtable=0x%" PRIxPTR " (+0x%" PRIxPTR ")\nframeUpdate=0x%" PRIxPTR
                   " (+0x%" PRIxPTR ")\nself=%p\nregion=0x%zx\nframes=%" PRIu64 "\nscans=%" PRIu64
-                  "\ncamera_found=%d via_pointer=%d pointer_offset=0x%zx offset=0x%zx\n",
+                  "\ncamera_found=%d via_pointer=%d pointer_offset=0x%zx offset=0x%zx layout=%d\n"
+                  "projection_found=%d via_pointer=%d pointer_offset=0x%zx offset=0x%zx\n",
                   gModuleBase, gVtable, gVtable - gModuleBase, gTarget, gTarget - gModuleBase, gSelf, gRegionLen,
-                  gFrames, gScans, int(gSource.found), int(gSource.viaPointer), gSource.pointerOffset, gSource.offset);
+                  gFrames, gScans, int(gSource.found), int(gSource.viaPointer), gSource.pointerOffset, gSource.offset,
+                  int(gSource.layout), int(gProjection.found), int(gProjection.viaPointer), gProjection.pointerOffset,
+                  gProjection.offset);
     header = buf;
     for (const auto &c : gCandidates) {
       std::snprintf(buf, sizeof(buf),

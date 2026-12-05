@@ -33,7 +33,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.2.3";
+constexpr const char *kVersion = "0.2.4";
 constexpr const char *kModuleId = "lamium.projection";
 constexpr const char *kNoFiles = "（没有文件）";
 
@@ -200,6 +200,8 @@ private:
         .config("lineWidth", "线宽", ConfigType::SliderFloat, std::to_string(s.lineWidth), "1", "6")
         .config("preview", "显示结构预览", ConfigType::Toggle, b(s.preview))
         .config("alignTest", "对齐测试：框出脚下的方块", ConfigType::Toggle, b(s.alignTest))
+        .config("fov", "视野 FOV（读不到游戏的 FOV 时用，和游戏设置一致）", ConfigType::SliderInt,
+                std::to_string(int(std::lround(s.fovY))), "30", "110")
         .config("fovHorizontal", "对不齐时试试：FOV 按水平计算", ConfigType::Toggle, b(s.fovHorizontal))
         .config("flipForward", "对不齐时试试：前后翻转", ConfigType::Toggle, b(s.flipForward))
         .config("debugText", "显示调试信息", ConfigType::Toggle, b(s.debugText))
@@ -255,6 +257,8 @@ private:
       mSettings.flipForward = parseBool(value);
     } else if (key == "debugText") {
       mSettings.debugText = parseBool(value);
+    } else if (key == "fov") {
+      if (auto v = parseInt(value)) mSettings.fovY = float(std::clamp(*v, 30, 110));
     } else if (key == "lineWidth") {
       mSettings.lineWidth = std::clamp(float(std::atof(std::string(value).c_str())), 1.0f, 8.0f);
     } else {
@@ -517,8 +521,13 @@ private:
     c.useForward = true;
     const double flip = s.flipForward ? -1.0 : 1.0;
     c.forward = {cam.forward[0] * flip, cam.forward[1] * flip, cam.forward[2] * flip};
-    c.fovYDeg = cam.fov > 3.2f ? cam.fov : float(cam.fov * 180.0 / 3.14159265358979);
-    c.fovHorizontal = s.fovHorizontal;
+    if (cam.fov > 0) { // from the game's projection matrix: vertical
+      c.fovYDeg = cam.fov > 3.2f ? cam.fov : float(cam.fov * 180.0 / 3.14159265358979);
+      c.fovHorizontal = false;
+    } else {
+      c.fovYDeg = s.fovY;
+      c.fovHorizontal = s.fovHorizontal;
+    }
     c.width = W;
     c.height = H;
     render::Projector proj(c);

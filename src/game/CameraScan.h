@@ -28,4 +28,29 @@ std::vector<std::size_t> scanRotationMatrices(const std::uint8_t *mem, std::size
 /** Reads a camera block at a known offset; false if it no longer looks like one. */
 bool readCameraBlock(const std::uint8_t *mem, std::size_t len, std::size_t offset, CameraBlock &out);
 
+/**
+ * Camera basis without the projection values: right, up, forward (unit, perpendicular), then the
+ * position (12 floats). This is how the 1.26 Android build keeps it; aspect and fov are left at 0.
+ */
+std::vector<CameraBlock> scanCameraBases(const std::uint8_t *mem, std::size_t len, std::size_t maxResults = 8);
+
+/** Reads a basis at a known offset (axis-aligned views allowed); false if it no longer looks like one. */
+bool readCameraBasis(const std::uint8_t *mem, std::size_t len, std::size_t offset, CameraBlock &out);
+
+struct ProjectionInfo {
+  std::size_t offset = 0;
+  float fovY = 0;   // radians
+  float aspect = 0; // width / height
+};
+
+/**
+ * Perspective projection matrices (either memory order, any depth range): only the diagonal,
+ * the depth terms and a small jitter offset are non-zero. Reports the vertical FOV and aspect.
+ */
+std::vector<ProjectionInfo> scanProjectionMatrices(const std::uint8_t *mem, std::size_t len,
+                                                   std::size_t maxResults = 8);
+
+/** Reads a projection matrix at a known offset; false if it no longer looks like one. */
+bool readProjectionMatrix(const std::uint8_t *mem, std::size_t len, std::size_t offset, ProjectionInfo &out);
+
 } // namespace lamium::game

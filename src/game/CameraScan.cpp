@@ -40,7 +40,98 @@ void fill(const float *f, std::size_t offset, CameraBlock &out) {
   out.zFar = f[15];
 }
 
+bool basisAt(const float *f, bool allowAxes) {
+  const float *r = f, *u = f + 3, *fw = f + 6, *p = f + 9;
+  auto un = [](const float *v) { return finite3(v) && std::fabs(dot3(v, v) - 1.0f) < 0.01f; };
+  if (!un(r) || !un(u) || !un(fw)) return false;
+  if (std::fabs(dot3(r, u)) > 0.01f || std::fabs(dot3(r, fw)) > 0.01f || std::fabs(dot3(u, fw)) > 0.01f) return false;
+  if (!finite3(p) || std::fabs(p[0]) > 3.2e7f || std::fabs(p[1]) > 1e5f || std::fabs(p[2]) > 3.2e7f) return false;
+  if (p[0] == 0.0f && p[1] == 0.0f && p[2] == 0.0f) return false; // a bare rotation, not a camera
+  if (!allowAxes) {
+    auto axis = [](const float *v) { return std::fabs(std::fabs(v[0]) + std::fabs(v[1]) + std::fabs(v[2]) - 1.0f) < 1e-6f; };
+    if (axis(r) && axis(u) && axis(fw)) return false;
+  }
+  return true;
+}
+
+void fillBasis(const float *f, std::size_t offset, CameraBlock &out) {
+  out.offset = offset;
+  std::memcpy(out.right, f, 12);
+  std::memcpy(out.up, f + 3, 12);
+  std::memcpy(out.forward, f + 6, 12);
+  std::memcpy(out.position, f + 9, 12);
+  out.aspect = out.fov = out.zNear = out.zFar = 0;
+}
+
+bool zero(float v) { return std::fabs(v) < 1e-6f; }
+
+bool projectionAt(const float *m, ProjectionInfo &out) {
+  // Column-major OpenGL: m[0]=f/aspect, m[5]=f, m[10], m[11]=+-1, m[14]; m[8], m[9] may hold a jitter.
+  // Row-major has m[11] and m[14] swapped (and the jitter in m[2], m[6]).
+  if (!zero(m[1]) || !zero(m[3]) || !zero(m[4]) || !zero(m[7]) || !zero(m[12]) || !zero(m[13]) || !zero(m[15]))
+    return false;
+  const bool colMajor = std::fabs(std::fabs(m[11]) - 1.0f) < 1e-5f && !zero(m[14]);
+  const bool rowMajor = std::fabs(std::fabs(m[14]) - 1.0f) < 1e-5f && !zero(m[11]);
+  if (!colMajor && !rowMajor) return false;
+  const float jx = colMajor ? m[8] : m[2], jy = colMajor ? m[9] : m[6];
+  const float other1 = colMajor ? m[2] : m[8], other2 = colMajor ? m[6] : m[9];
+  if (!zero(other1) || !zero(other2) || std::fabs(jx) > 0.05f || std::fabs(jy) > 0.05f) return false;
+  if (!std::isfinite(m[0]) || !std::isfinite(m[5]) || !std::isfinite(m[10])) return false;
+  if (!(m[5] > 0.2f && m[5] < 12.0f) || !(m[0] > 0.05f && m[0] < 12.0f)) return false;
+  const float aspect = m[5] / m[0];
+  if (!(aspect > 0.2f && aspect < 5.0f)) return false;
+  out.fovY = 2.0f * std::atan(1.0f / m[5]);
+  out.aspect = aspect;
+  return true;
+}
+
 } // namespace
+
+std::vector<CameraBlock> scanCameraBases(const std::uint8_t *mem, std::size_t len, std::size_t maxResults) {
+  std::vector<CameraBlock> out;
+  float f[12];
+  for (std::size_t off = 0; off + sizeof(f) <= len && out.size() < maxResults; off += 4) {
+    std::memcpy(f, mem + off, sizeof(f));
+    if (!basisAt(f, false)) continue;
+    CameraBlock b;
+    fillBasis(f, off, b);
+    out.push_back(b);
+    off += sizeof(f) - 4;
+  }
+  return out;
+}
+
+bool readCameraBasis(const std::uint8_t *mem, std::size_t len, std::size_t offset, CameraBlock &out) {
+  if (offset + 48 > len) return false;
+  float f[12];
+  std::memcpy(f, mem + offset, sizeof(f));
+  if (!basisAt(f, true)) return false;
+  fillBasis(f, offset, out);
+  return true;
+}
+
+std::vector<ProjectionInfo> scanProjectionMatrices(const std::uint8_t *mem, std::size_t len, std::size_t maxResults) {
+  std::vector<ProjectionInfo> out;
+  float m[16];
+  for (std::size_t off = 0; off + sizeof(m) <= len && out.size() < maxResults; off += 4) {
+    std::memcpy(m, mem + off, sizeof(m));
+    ProjectionInfo p;
+    if (!projectionAt(m, p)) continue;
+    p.offset = off;
+    out.push_back(p);
+    off += sizeof(m) - 4;
+  }
+  return out;
+}
+
+bool readProjectionMatrix(const std::uint8_t *mem, std::size_t len, std::size_t offset, ProjectionInfo &out) {
+  if (offset + 64 > len) return false;
+  float m[16];
+  std::memcpy(m, mem + offset, sizeof(m));
+  if (!projectionAt(m, out)) return false;
+  out.offset = offset;
+  return true;
+}
 
 std::vector<CameraBlock> scanCameraBlocks(const std::uint8_t *mem, std::size_t len) {
   std::vector<CameraBlock> out;
