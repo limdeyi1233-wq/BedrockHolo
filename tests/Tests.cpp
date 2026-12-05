@@ -17,6 +17,7 @@
 #include "render/Projection.h"
 #include "schematic/Materials.h"
 #include "schematic/McStructure.h"
+#include "schematic/Names.h"
 #include "schematic/Placement.h"
 #include "schematic/Verify.h"
 
@@ -487,6 +488,16 @@ static void testZip(const char *dir) {
   std::filesystem::remove(wrapped);
 }
 
+static void testNames() {
+  CHECK(schematic::zhName("minecraft:white_stained_glass") == "白色玻璃");
+  CHECK(schematic::zhName("hopper") == "漏斗");
+  CHECK(schematic::zhName("minecraft:unpowered_comparator") == "比较器");
+  CHECK(schematic::zhName("minecraft:no_such_block").empty());
+  CHECK(schematic::displayName("minecraft:no_such_block") == "no_such_block");
+  CHECK(schematic::displayName("minecraft:stone", false) == "stone");
+  CHECK(schematic::displayName("minecraft:stone") == "石头");
+}
+
 static void testSampleFile(const char *dir) {
   auto s = schematic::loadMcStructure(std::string(dir) + "/test_house.mcstructure");
   CHECK(s.size.x == 7 && s.size.y == 5 && s.size.z == 7);
@@ -508,6 +519,7 @@ int main(int argc, char **argv) {
   }
   testCameraScan();
   testMaterials();
+  testNames();
   testVerify();
   testMemory();
   testRay();

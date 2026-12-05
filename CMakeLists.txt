@@ -11,6 +11,7 @@ add_library(lamium_core STATIC
     src/schematic/McStructure.cpp
     src/schematic/Placement.cpp
     src/schematic/Materials.cpp
+  src/schematic/Names.cpp
     src/schematic/Verify.cpp
     src/render/Projection.cpp
     src/game/CameraScan.cpp

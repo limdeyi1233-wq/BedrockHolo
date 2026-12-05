@@ -28,6 +28,7 @@
 #include "render/Projection.h"
 #include "schematic/McStructure.h"
 #include "schematic/Materials.h"
+#include "schematic/Names.h"
 #include "schematic/Placement.h"
 #include "schematic/Verify.h"
 
@@ -38,7 +39,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.5.1";
+constexpr const char *kVersion = "0.5.2";
 constexpr const char *kModuleId = "lamium.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -227,6 +228,7 @@ private:
         .config("preview", "显示右上角结构预览", ConfigType::Toggle, b(s.preview))
         .config("materials", "显示材料清单（跟着分层设置）", ConfigType::Toggle, b(s.materials))
         .config("showTarget", "显示准星指向的方块和材质", ConfigType::Toggle, b(s.showTarget))
+        .config("chineseNames", "方块名称用中文", ConfigType::Toggle, b(s.chineseNames))
         .config("showExtra", "标出多余的方块（结构里是空气的位置）", ConfigType::Toggle, b(s.showExtra))
         .config("showPanel", "显示左上角信息面板", ConfigType::Toggle, b(s.showPanel))
         .config("file", "结构文件", ConfigType::Radio, std::to_string(fileIndex), fileOptions)
@@ -285,6 +287,8 @@ private:
       if (auto v = parseInt(value)) p.transform.rot = *v & 3;
     } else if (key == "showTarget") {
       mSettings.showTarget = parseBool(value);
+    } else if (key == "chineseNames") {
+      mSettings.chineseNames = parseBool(value);
     } else if (key == "showExtra") {
       mSettings.showExtra = parseBool(value);
     } else if (key == "showPanel") {
@@ -910,10 +914,7 @@ private:
     return s.substr(0, n) + "…";
   }
 
-  static std::string shortName(std::string n) {
-    if (n.rfind("minecraft:", 0) == 0) n.erase(0, 10);
-    return n;
-  }
+  std::string shortName(const std::string &n) const { return schematic::displayName(n, mSettings.chineseNames); }
 
   /** The structure cell under the crosshair: what goes there, its texture, and what the world has. */
   void drawTarget(std::vector<DrawCommand> &out, const Settings &s, const LoadedFile &lf,
@@ -1063,9 +1064,7 @@ private:
     text(out, 24, top + 26, title, kCyan, 20);
     for (std::size_t i = 0; i < shown; i++) {
       const int col = int(i) / rows, row = int(i) % rows;
-      std::string name = mMaterials[i].name;
-      if (name.rfind("minecraft:", 0) == 0) name.erase(0, 10);
-      std::string line = name + "  " + schematic::stacksText(mMaterials[i].count);
+      std::string line = shortName(mMaterials[i].name) + "  " + schematic::stacksText(mMaterials[i].count);
       if (auto it = mMissingNear.find(mMaterials[i].name); it != mMissingNear.end())
         line += "  附近缺 " + std::to_string(it->second);
       const float lx = 24 + colW * float(col), ly = top + 36 + lineH * float(row + 1) - 4;
