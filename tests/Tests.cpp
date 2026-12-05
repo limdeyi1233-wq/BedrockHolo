@@ -263,6 +263,15 @@ static void testCameraScan() {
   CHECK(!game::readCameraBlock(mem.data(), mem.size(), 0x1a8, b));
   CHECK(!game::readCameraBlock(mem.data(), mem.size(), 0x3f0, b)); // past the end
 
+  // The looser scans find the basis and a rotation matrix.
+  auto triples = game::scanOrthonormalTriples(mem.data(), mem.size());
+  CHECK(triples.size() == 1 && triples[0] == 0x1a4);
+  std::vector<std::uint8_t> mm(0x200, 0x55);
+  const float mat[16] = {-s2, 0, s2, 0, 0, 1, 0, 0, -s2, 0, -s2, 0, 10, 20, 30, 1};
+  std::memcpy(mm.data() + 0x40, mat, sizeof(mat));
+  auto mats = game::scanRotationMatrices(mm.data(), mm.size());
+  CHECK(mats.size() == 1 && mats[0] == 0x40);
+
   // An all-zero region has no camera.
   std::vector<std::uint8_t> zeros(0x200);
   CHECK(game::scanCameraBlocks(zeros.data(), zeros.size()).empty());

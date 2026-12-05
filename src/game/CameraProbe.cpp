@@ -4,6 +4,7 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
+#include <algorithm>
 #include <fstream>
 #include <mutex>
 #include <vector>
@@ -38,6 +39,30 @@ std::vector<CameraBlock> gCandidates;
 CameraState gCamera;
 std::uint64_t gFrames = 0;
 std::uint64_t gLastScanFrame = 0;
+std::vector<std::string> gDiagnostics;
+
+void buildDiagnostics(const std::uint8_t *mem, std::size_t len) {
+  gDiagnostics.clear();
+  char buf[256];
+  auto triples = scanOrthonormalTriples(mem, len, 6);
+  auto mats = scanRotationMatrices(mem, len, 4);
+  std::snprintf(buf, sizeof(buf), "诊断：对象 %zu 字节，正交向量组 %zu 个，旋转矩阵 %zu 个", len, triples.size(), mats.size());
+  gDiagnostics.emplace_back(buf);
+  for (auto off : triples) {
+    float f[13]{};
+    std::memcpy(f, mem + off, std::min(sizeof(f), len - off));
+    std::snprintf(buf, sizeof(buf), "+%04zx  %.2f %.2f %.2f | %.2f %.2f %.2f | %.2f %.2f %.2f | %.2f %.2f %.2f %.3f", off,
+                  f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12]);
+    gDiagnostics.emplace_back(buf);
+  }
+  for (auto off : mats) {
+    float m[16];
+    std::memcpy(m, mem + off, sizeof(m));
+    std::snprintf(buf, sizeof(buf), "M+%04zx  %.2f %.2f %.2f | %.2f %.2f %.2f | %.2f %.2f %.2f | T %.2f %.2f %.2f", off, m[0],
+                  m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10], m[12], m[13], m[14]);
+    gDiagnostics.emplace_back(buf);
+  }
+}
 
 /** Readable bytes from addr up to `want`, using /proc/self/maps. */
 std::size_t readableFrom(std::uintptr_t addr, std::size_t want) {
@@ -82,8 +107,10 @@ void onFrame(void *self) {
     gCandidates = scanCameraBlocks(mem, gRegionLen);
     if (gCandidates.empty()) {
       gCamera.valid = false;
+      buildDiagnostics(mem, gRegionLen);
       return;
     }
+    gDiagnostics.clear();
     b = gCandidates.front();
     gCameraOffset = b.offset;
   }
@@ -161,6 +188,11 @@ std::string cameraProbeStatus() {
   std::snprintf(buf, sizeof(buf), "相机 +0x%zx  帧 %" PRIu64 "  FOV %.3f  宽高比 %.3f", gCameraOffset, gFrames,
                 gCamera.fov, gCamera.aspect);
   return buf;
+}
+
+std::vector<std::string> cameraProbeDiagnostics() {
+  std::lock_guard lock(gMutex);
+  return gDiagnostics;
 }
 
 bool dumpCameraProbe(const std::filesystem::path &file, std::string &error) {

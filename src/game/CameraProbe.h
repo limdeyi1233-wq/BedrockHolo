@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <string>
+#include <vector>
 
 namespace lamium::game {
 
@@ -23,6 +24,9 @@ CameraState latestCamera();
 
 /** One-line status for the overlay. */
 std::string cameraProbeStatus();
+
+/** When no camera was found: what the looser scans saw, a few short lines for the overlay. */
+std::vector<std::string> cameraProbeDiagnostics();
 
 /** Writes the renderer object's memory and what was found to a text file, for working out offsets. */
 bool dumpCameraProbe(const std::filesystem::path &file, std::string &error);

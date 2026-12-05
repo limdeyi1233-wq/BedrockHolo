@@ -33,7 +33,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.2.0";
+constexpr const char *kVersion = "0.2.1";
 constexpr const char *kModuleId = "lamium.projection";
 constexpr const char *kNoFiles = "（没有文件）";
 
@@ -309,7 +309,7 @@ private:
   void notice(std::string text) {
     std::lock_guard lock(mMutex);
     mNotice = std::move(text);
-    mNoticeUntil = std::chrono::steady_clock::now() + std::chrono::seconds(6);
+    mNoticeUntil = std::chrono::steady_clock::now() + std::chrono::seconds(20);
   }
 
   /** Block the player stands on: one below the feet, which are about 1.62 under the eye. */
@@ -336,14 +336,22 @@ private:
 
   void dump() {
     auto stamp = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-    auto file = mSelf.getDataDir() / "debug" / ("camera-" + std::to_string(stamp) + ".txt");
-    std::string error;
-    if (game::dumpCameraProbe(file, error)) {
-      mSelf.getLogger().info("Wrote {}", file.string());
-      notice("已导出：" + file.string());
-    } else {
-      notice("导出失败：" + error);
+    const std::string name = "camera-" + std::to_string(stamp) + ".txt";
+    // The mod folder always works; Download is easier to find but may be refused by Android.
+    const std::filesystem::path places[] = {std::filesystem::path("/storage/emulated/0/Download/LamiumProjection") / name,
+                                            mSelf.getDataDir() / "debug" / name};
+    std::string written, lastError;
+    for (const auto &file : places) {
+      std::string error;
+      if (game::dumpCameraProbe(file, error)) {
+        mSelf.getLogger().info("Wrote {}", file.string());
+        if (written.empty()) written = file.string();
+      } else {
+        mSelf.getLogger().warn("Dump to {} failed: {}", file.string(), error);
+        lastError = error;
+      }
     }
+    notice(written.empty() ? "导出失败：" + lastError : "已导出：" + written);
   }
 
   void workerLoop() {
@@ -405,6 +413,11 @@ private:
     out.push_back(std::move(c));
   }
 
+  static float y0Panel(const Settings &s) {
+    const bool diag = s.debugText && !game::latestCamera().valid;
+    return diag ? 200.0f + 22.0f * float(game::cameraProbeDiagnostics().size()) : 200.0f;
+  }
+
   std::vector<DrawCommand> buildFrame(const Settings &s, const LoadedFile &lf, double t) {
     std::vector<DrawCommand> out;
     const auto surface = pl::modmenu::getHudSurfaceSize();
@@ -417,8 +430,8 @@ private:
     bg.type = DrawCommandType::RectFilled;
     bg.x = 12;
     bg.y = 56;
-    bg.w = std::min(W * 0.5f, 760.0f);
-    bg.h = 200;
+    bg.w = std::min(W * 0.6f, 1000.0f);
+    bg.h = y0Panel(s);
     bg.color = kPanelBg;
     bg.x3 = 10;
     out.push_back(bg);
@@ -453,6 +466,12 @@ private:
       std::snprintf(buf, sizeof(buf), "相机 %.2f, %.2f, %.2f  朝向 %.2f, %.2f, %.2f", cam.position[0], cam.position[1],
                     cam.position[2], cam.forward[0], cam.forward[1], cam.forward[2]);
       text(out, x, y, buf, kGrey, 18);
+    }
+    if (s.debugText && !cam.valid) {
+      for (const auto &d : game::cameraProbeDiagnostics()) {
+        y += 22;
+        text(out, x, y, d, kGrey, 16);
+      }
     }
     {
       std::lock_guard lock(mMutex);
