@@ -24,6 +24,7 @@ struct Settings {
   bool showPanel = true;    // status panel, top-left
   bool materials = true;    // bill of materials under the status panel
   bool showTarget = true;   // panel about the cell under the crosshair
+  bool locked = false;      // position, turn, mirrors and file are fixed until unlocked
   bool chineseNames = true; // block names in Chinese (else game ids)
   bool showExtra = false;   // mark blocks where the structure wants air (often just terrain)
 };

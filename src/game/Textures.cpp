@@ -19,6 +19,7 @@
 #include <nlohmann/json.hpp>
 #include <pl/ModMenu.hpp>
 
+#include "assets/BrArchive.h"
 #include "assets/Image.h"
 #include "assets/Zip.h"
 
@@ -35,8 +36,10 @@ constexpr std::string_view kPacks = "assets/resource_packs/";
 /** Where a file can be read from: an entry of an opened zip or a file on disk. */
 struct FileRef {
   int zip = -1;      // index into Library::zips, or -1 for a file on disk
-  std::string name;  // entry name or file path
+  std::string name;  // entry name or file path ("<archive>/<entry>" inside a .brarchive)
   bool blocks = false; // under a .../blocks/ folder (preferred when names clash)
+  int archive = -1;  // index into Library::archives: the bytes are there
+  std::size_t offset = 0, size = 0;
 };
 
 struct Library {
@@ -44,6 +47,7 @@ struct Library {
   std::chrono::steady_clock::time_point loadedAt;
   std::vector<assets::ZipFile> zips;  // game APKs with resource packs, then imported zips
   std::size_t gameZips = 0;           // how many of zips are the game's
+  std::vector<std::vector<std::uint8_t>> archives; // .brarchive files from the game APKs, read whole
   std::vector<std::pair<std::size_t, std::string>> packs; // (zip index, "assets/resource_packs/vanilla/"), search order
   json blocks = json::object();   // merged blocks.json
   json terrain = json::object();  // merged texture_data of terrain_texture.json
@@ -202,6 +206,40 @@ void load(Library &lib) {
         kinds[ext.empty() ? "无后缀" : ext]++;
       }
     }
+  // Newer games bundle the images into .brarchive files: index what is inside them.
+  std::size_t archived = 0;
+  for (std::size_t z = 0; z < lib.gameZips; z++)
+    for (const auto &name : lib.zips[z].list("")) {
+      if (!name.ends_with(".brarchive")) continue;
+      auto data = lib.zips[z].read(name, 512u << 20);
+      if (!data) {
+        lib.report += "brarchive " + name + ": 读不出来\n";
+        continue;
+      }
+      auto entries = assets::readBrArchive(*data);
+      if (!entries) {
+        lib.report += "brarchive " + name + ": 格式不认识（" + std::to_string(data->size()) + " 字节）\n";
+        continue;
+      }
+      const int a = int(lib.archives.size());
+      std::size_t images = 0;
+      std::string sample;
+      for (const auto &e : *entries) {
+        if (sample.size() < 160) sample += " " + e.name;
+        if (!isImage(e.name) || e.size == 0) continue;
+        FileRef ref{int(z), name + "/" + e.name};
+        ref.archive = a;
+        ref.offset = e.offset;
+        ref.size = e.size;
+        index(lib.inApk, ref);
+        images++;
+      }
+      archived += images;
+      lib.report += "brarchive " + name + ": " + std::to_string(entries->size()) + " 项，" + std::to_string(images) +
+                    " 张图：" + sample + "\n";
+      if (images) lib.archives.push_back(std::move(*data));
+    }
+  if (archived) kinds["（.brarchive 里的图片）"] = archived;
   for (const auto &[ext, n] : kinds) lib.apkImages += (lib.apkImages.empty() ? "" : "，") + ext + " " + std::to_string(n);
   if (lib.apkImages.empty()) lib.apkImages = "无";
   lib.report += "APK textures/blocks: " + lib.apkImages + "\n";
@@ -286,6 +324,11 @@ std::optional<std::string> texturePath(const Library &lib, const std::string &ke
 enum class Miss { None, NoFile, BadImage };
 
 std::optional<std::vector<std::uint8_t>> readRef(const Library &lib, const FileRef &ref) {
+  if (ref.archive >= 0) {
+    const auto &a = lib.archives[std::size_t(ref.archive)];
+    return std::vector<std::uint8_t>(a.begin() + std::ptrdiff_t(ref.offset),
+                                     a.begin() + std::ptrdiff_t(ref.offset + ref.size));
+  }
   if (ref.zip >= 0) return lib.zips[std::size_t(ref.zip)].read(ref.name);
   std::ifstream in(ref.name, std::ios::binary);
   if (!in) return std::nullopt;

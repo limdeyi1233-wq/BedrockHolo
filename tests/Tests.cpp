@@ -12,6 +12,7 @@
 #include "game/CameraScan.h"
 #include "assets/Image.h"
 #include "assets/Zip.h"
+#include "assets/BrArchive.h"
 #include "game/BlockReader.h"
 #include "game/Memory.h"
 #include "render/Projection.h"
@@ -488,6 +489,46 @@ static void testZip(const char *dir) {
   std::filesystem::remove(wrapped);
 }
 
+static std::vector<std::uint8_t> brArchive(const std::vector<std::pair<std::string, std::string>> &files) {
+  auto put32 = [](std::vector<std::uint8_t> &v, std::size_t at, std::uint32_t x) {
+    for (int i = 0; i < 4; i++) v[at + std::size_t(i)] = std::uint8_t(x >> (8 * i));
+  };
+  std::vector<std::uint8_t> v(16 + 256 * files.size());
+  put32(v, 0, 0xB125277Du);
+  put32(v, 4, 0x267052A0u);
+  put32(v, 8, std::uint32_t(files.size()));
+  put32(v, 12, 1);
+  std::size_t content = 0;
+  for (std::size_t i = 0; i < files.size(); i++) {
+    const std::size_t r = 16 + 256 * i;
+    v[r] = std::uint8_t(files[i].first.size());
+    std::memcpy(&v[r + 1], files[i].first.data(), files[i].first.size());
+    put32(v, r + 248, std::uint32_t(content));
+    put32(v, r + 252, std::uint32_t(files[i].second.size()));
+    content += files[i].second.size();
+  }
+  for (const auto &f : files) v.insert(v.end(), f.second.begin(), f.second.end());
+  return v;
+}
+
+static void testBrArchive() {
+  auto bytes = brArchive({{"stone.png", "PNGDATA"}, {"sub/glass.tga", "TGA"}, {"empty.json", ""}});
+  auto entries = assets::readBrArchive(bytes);
+  CHECK(entries && entries->size() == 3);
+  if (!entries || entries->size() != 3) return;
+  CHECK((*entries)[0].name == "stone.png" && (*entries)[0].size == 7);
+  CHECK(std::string(bytes.begin() + std::ptrdiff_t((*entries)[1].offset),
+                    bytes.begin() + std::ptrdiff_t((*entries)[1].offset + (*entries)[1].size)) == "TGA");
+  CHECK((*entries)[2].size == 0);
+  auto bad = bytes;
+  bad[0] ^= 1;
+  CHECK(!assets::readBrArchive(bad)); // magic
+  bad = bytes;
+  bad[16 + 252] = 200; // first entry runs past the end
+  CHECK(!assets::readBrArchive(bad));
+  CHECK(!assets::readBrArchive(std::span<const std::uint8_t>(bytes.data(), 20))); // records cut off
+}
+
 static void testNames() {
   CHECK(schematic::zhName("minecraft:white_stained_glass") == "白色玻璃");
   CHECK(schematic::zhName("hopper") == "漏斗");
@@ -520,6 +561,7 @@ int main(int argc, char **argv) {
   testCameraScan();
   testMaterials();
   testNames();
+  testBrArchive();
   testVerify();
   testMemory();
   testRay();

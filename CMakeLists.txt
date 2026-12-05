@@ -11,12 +11,13 @@ add_library(lamium_core STATIC
     src/schematic/McStructure.cpp
     src/schematic/Placement.cpp
     src/schematic/Materials.cpp
-  src/schematic/Names.cpp
+    src/schematic/Names.cpp
     src/schematic/Verify.cpp
     src/render/Projection.cpp
     src/game/CameraScan.cpp
     src/game/Memory.cpp
     src/assets/Zip.cpp
+    src/assets/BrArchive.cpp
     src/assets/Image.cpp)
 target_include_directories(lamium_core PUBLIC src)
 target_include_directories(lamium_core SYSTEM PRIVATE third_party/stb)

@@ -44,6 +44,7 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.materials = j.value("materials", s.materials);
   s.showExtra = j.value("showExtra", s.showExtra);
   s.chineseNames = j.value("chineseNames", s.chineseNames);
+  s.locked = j.value("locked", s.locked);
   s.showTarget = j.value("showTarget", s.showTarget);
   return s;
 }
@@ -77,6 +78,7 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"materials", s.materials},
       {"showExtra", s.showExtra},
       {"chineseNames", s.chineseNames},
+      {"locked", s.locked},
       {"showTarget", s.showTarget},
   };
   std::error_code ec;

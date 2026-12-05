@@ -16,8 +16,9 @@ public:
   static std::optional<ZipFile> open(const std::filesystem::path &path);
 
   [[nodiscard]] bool contains(const std::string &name) const { return mEntries.count(name) != 0; }
-  /** Entry contents; nullopt if missing, unsupported or corrupt. Entries above 64 MB are refused. */
-  [[nodiscard]] std::optional<std::vector<std::uint8_t>> read(const std::string &name) const;
+  /** Entry contents; nullopt if missing, unsupported or corrupt. Entries above maxSize are refused. */
+  [[nodiscard]] std::optional<std::vector<std::uint8_t>> read(const std::string &name,
+                                                              std::uint64_t maxSize = 64u << 20) const;
   /** Names starting with prefix. */
   [[nodiscard]] std::vector<std::string> list(std::string_view prefix) const;
   [[nodiscard]] const std::filesystem::path &path() const { return mPath; }

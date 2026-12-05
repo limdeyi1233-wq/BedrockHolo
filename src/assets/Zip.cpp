@@ -91,11 +91,11 @@ std::optional<ZipFile> ZipFile::open(const std::filesystem::path &path) {
   return zip;
 }
 
-std::optional<std::vector<std::uint8_t>> ZipFile::read(const std::string &name) const {
+std::optional<std::vector<std::uint8_t>> ZipFile::read(const std::string &name, std::uint64_t maxSize) const {
   auto it = mEntries.find(name);
   if (it == mEntries.end()) return std::nullopt;
   const Entry &en = it->second;
-  if (en.size > (64u << 20) || en.compressed > (64u << 20)) return std::nullopt;
+  if (en.size > maxSize || en.compressed > maxSize) return std::nullopt;
   File f(std::fopen(mPath.c_str(), "rb"));
   if (!f) return std::nullopt;
   std::uint8_t lh[30];

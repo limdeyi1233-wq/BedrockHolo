@@ -39,7 +39,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.5.4";
+constexpr const char *kVersion = "0.6.0";
 constexpr const char *kModuleId = "lamium.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -242,6 +242,8 @@ private:
         .config("chineseNames", "方块名称用中文", ConfigType::Toggle, b(s.chineseNames))
         .config("showExtra", "标出多余的方块（结构里是空气的位置）", ConfigType::Toggle, b(s.showExtra))
         .config("showPanel", "显示左上角信息面板", ConfigType::Toggle, b(s.showPanel))
+        .config("locked", "锁定投影位置（确认好位置后打开，防止误改位置/旋转/镜像/文件）", ConfigType::Toggle,
+                b(s.locked))
         .config("file", "结构文件", ConfigType::Radio, std::to_string(fileIndex), fileOptions)
         .config("rescan", "重新扫描文件夹（结构文件和导入的材质）", ConfigType::Button)
         .config("x", "位置 X", ConfigType::Text, std::to_string(p.origin.x))
@@ -272,11 +274,35 @@ private:
         .registerModule();
   }
 
+  /** Whether a menu value differs from the placement now (the menu may send back what it shows). mMutex held. */
+  bool changesPlacement(std::string_view key, std::string_view value) const {
+    const auto &p = mSettings.placement;
+    const auto v = parseInt(value);
+    if (key == "x") return v && *v != p.origin.x;
+    if (key == "y") return v && *v != p.origin.y;
+    if (key == "z") return v && *v != p.origin.z;
+    if (key == "rot") return v && (*v & 3) != p.transform.rot;
+    if (key == "mirrorX") return parseBool(value) != p.transform.mirrorX;
+    if (key == "mirrorZ") return parseBool(value) != p.transform.mirrorZ;
+    if (key == "file") return v && *v >= 0 && std::size_t(*v) < mFiles.size() && mFiles[std::size_t(*v)] != p.file;
+    return true; // moveHere
+  }
+
   void onConfig(std::string_view key, std::string_view value) {
     mSelf.getLogger().info("Config {} = {}", key, value);
     if (key == "rescan") {
       mRescan = true; // re-registering from inside the callback is unsafe; the worker does it
       return;
+    }
+    if (key == "moveHere" || key == "file" || key == "x" || key == "y" || key == "z" || key == "rot" ||
+        key == "mirrorX" || key == "mirrorZ") {
+      std::lock_guard lock(mMutex);
+      if (mSettings.locked && changesPlacement(key, value)) {
+        mNotice = "投影已锁定：先关掉菜单里的「锁定投影位置」再改";
+        mNoticeUntil = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        mMenuDirty = true; // put the menu back to the locked values
+        return;
+      }
     }
     if (key == "moveHere") {
       mMoveHere = true;
@@ -301,6 +327,10 @@ private:
       if (auto v = parseInt(value)) p.transform.rot = *v & 3;
     } else if (key == "showTarget") {
       mSettings.showTarget = parseBool(value);
+    } else if (key == "locked") {
+      mSettings.locked = parseBool(value);
+      mNotice = mSettings.locked ? "投影位置已锁定" : "投影位置已解锁";
+      mNoticeUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     } else if (key == "chineseNames") {
       mSettings.chineseNames = parseBool(value);
     } else if (key == "showExtra") {
@@ -633,7 +663,7 @@ private:
     const auto &o = s.placement.origin;
     text(out, x, y,
          "位置 " + std::to_string(o.x) + ", " + std::to_string(o.y) + ", " + std::to_string(o.z) + "  旋转 " +
-             std::to_string(s.placement.transform.rot * 90) + "°",
+             std::to_string(s.placement.transform.rot * 90) + "°" + (s.locked ? "  【已锁定】" : ""),
          kGrey, 22);
     if (lf.structure && !projectionShown()) {
       y += 26;
