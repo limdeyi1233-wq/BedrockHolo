@@ -39,7 +39,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.7.0";
+constexpr const char *kVersion = "0.7.1";
 constexpr const char *kModuleId = "lamium.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -239,7 +239,8 @@ private:
         .config("ghostStyle", "缺的方块显示成", ConfigType::Radio, std::to_string(s.ghostStyle),
                 "线框,带材质的半透明方块")
         .config("ghostDetail", "材质细节（越细越慢）", ConfigType::Radio,
-                std::to_string(s.ghostDetail >= 4 ? 2 : s.ghostDetail - 1), "1×1（纯色）,2×2,4×4")
+                std::to_string(s.ghostDetail >= 16 ? 3 : s.ghostDetail >= 4 ? 2 : s.ghostDetail - 1),
+                "1×1（纯色）,2×2,4×4,16×16（原版像素，只画最近几个）")
         .config("ghostAlpha", "材质方块不透明度", ConfigType::SliderFloat, std::to_string(s.ghostAlpha), "0.1", "1")
         .config("preview", "显示右上角结构预览", ConfigType::Toggle, b(s.preview))
         .config("materials", "显示材料清单（跟着分层设置）", ConfigType::Toggle, b(s.materials))
@@ -335,7 +336,7 @@ private:
     } else if (key == "ghostStyle") {
       if (auto v = parseInt(value)) mSettings.ghostStyle = std::clamp(*v, 0, 1);
     } else if (key == "ghostDetail") {
-      if (auto v = parseInt(value)) mSettings.ghostDetail = *v >= 2 ? 4 : *v + 1;
+      if (auto v = parseInt(value)) mSettings.ghostDetail = *v >= 3 ? 16 : *v == 2 ? 4 : *v + 1;
     } else if (key == "ghostAlpha") {
       mSettings.ghostAlpha = std::clamp(float(std::atof(std::string(value).c_str())), 0.1f, 1.0f);
     } else if (key == "locked") {
@@ -907,7 +908,7 @@ private:
   template <class CellT>
   void drawGhostBlocks(std::vector<DrawCommand> &out, const Settings &s, const render::Projector &proj,
                        const render::Vec3 &eye, const std::vector<CellT> &cells, std::size_t budget) {
-    const int d = std::clamp(s.ghostDetail, 1, 4);
+    const int d = std::clamp(s.ghostDetail, 1, 16);
     const float alpha = std::clamp(s.ghostAlpha, 0.1f, 1.0f);
     std::unordered_set<std::uint64_t> ghosts;
     for (const auto &c : cells)
@@ -953,15 +954,18 @@ private:
         if ((eye.x - cxm) * f.dx + (eye.y - cym) * f.dy + (eye.z - czm) * f.dz <= 0) continue; // faces away
         const auto &colors = colorsFor(cell.palette, f.kind);
         for (int j = 0; j < d; j++)
-          for (int i = 0; i < d; i++) {
+          for (int i = 0, run = 1; i < d; i += run) {
             const std::uint32_t texel = colors[std::size_t(j * d + i)];
+            // Pixels of the same colour next to each other in a row become one strip.
+            for (run = 1; i + run < d && colors[std::size_t(j * d + i + run)] == texel; run++) {
+            }
             const std::uint32_t a = texel >> 24;
             if (a < 8) continue; // see-through part of the texture (glass)
             auto at = [&](double u, double v) {
               return render::Vec3{cell.x + f.ox + f.ux * u + f.vx * v, cell.y + f.oy + f.uy * u + f.vy * v,
                                   cell.z + f.oz + f.uz * u + f.vz * v};
             };
-            const double u0 = double(i) / d, u1 = double(i + 1) / d, v0 = double(j) / d, v1 = double(j + 1) / d;
+            const double u0 = double(i) / d, u1 = double(i + run) / d, v0 = double(j) / d, v1 = double(j + 1) / d;
             const auto poly = proj.polygon({at(u0, v0), at(u1, v0), at(u1, v1), at(u0, v1)});
             if (poly.size() < 3) continue;
             auto channel = [&](int shift) { return std::uint32_t(float((texel >> shift) & 255) * f.shade); };
