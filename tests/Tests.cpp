@@ -7,6 +7,7 @@
 
 #include "game/CameraScan.h"
 #include "render/Projection.h"
+#include "schematic/Materials.h"
 #include "schematic/McStructure.h"
 #include "schematic/Placement.h"
 
@@ -344,6 +345,39 @@ static void testCameraScan() {
   }
 }
 
+static void testMaterials() {
+  schematic::McStructure s;
+  s.size = {2, 2, 1};
+  auto spec = [](std::string name, std::initializer_list<std::pair<const char *, int>> st = {}) {
+    schematic::BlockSpec b;
+    b.name = std::move(name);
+    for (auto &[k, v] : st) b.states[k] = v;
+    return b;
+  };
+  s.palette = {spec("minecraft:air"),
+               spec("minecraft:oak_door", {{"upper_block_bit", 0}}),
+               spec("minecraft:oak_door", {{"upper_block_bit", 1}}),
+               spec("minecraft:oak_double_slab"),
+               spec("minecraft:double_stone_block_slab")};
+  // index = (x*sy + y)*sz + z: (0,0) door bottom, (0,1) door top, (1,0) oak double slab, (1,1) stone double slab
+  s.blocks = {1, 2, 3, 4};
+  auto m = schematic::countMaterials(s, 0, 1);
+  CHECK(m.size() == 3);
+  auto find = [&](const std::string &n) {
+    for (auto &l : m)
+      if (l.name == n) return l.count;
+    return std::int64_t(-1);
+  };
+  CHECK(find("minecraft:oak_door") == 1);
+  CHECK(find("minecraft:oak_slab") == 2);
+  CHECK(find("minecraft:stone_block_slab") == 2);
+  auto bottom = schematic::countMaterials(s, 0, 0);
+  CHECK(bottom.size() == 2 && bottom[0].name == "minecraft:oak_slab");
+  CHECK(schematic::stacksText(5) == "5");
+  CHECK(schematic::stacksText(64) == "1 组");
+  CHECK(schematic::stacksText(1234) == "19 组 + 18");
+}
+
 static void testSampleFile(const char *dir) {
   auto s = schematic::loadMcStructure(std::string(dir) + "/test_house.mcstructure");
   CHECK(s.size.x == 7 && s.size.y == 5 && s.size.z == 7);
@@ -353,11 +387,15 @@ static void testSampleFile(const char *dir) {
   CHECK(s.palette[size_t(s.at(3, 1, 0))].isAir()); // door
   CHECK(s.palette[size_t(s.at(3, 2, 6))].name == "minecraft:glass");
   CHECK(s.blockCount() == 49 + 49 + 3 * 24 - 2); // floor, roof, walls minus the door
+  std::int64_t total = 0;
+  for (const auto &l : schematic::countMaterials(s, 0, s.size.y - 1)) total += l.count;
+  CHECK(total == s.blockCount());
 }
 
 int main(int argc, char **argv) {
   if (argc > 1) testSampleFile(argv[1]);
   testCameraScan();
+  testMaterials();
   testParse();
   testTransforms();
   testStates();

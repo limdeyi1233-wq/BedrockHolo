@@ -24,6 +24,7 @@
 #include "game/CameraProbe.h"
 #include "render/Projection.h"
 #include "schematic/McStructure.h"
+#include "schematic/Materials.h"
 #include "schematic/Placement.h"
 
 namespace {
@@ -33,7 +34,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.2.7";
+constexpr const char *kVersion = "0.3.0";
 constexpr const char *kModuleId = "lamium.projection";
 constexpr const char *kButtonId = "lamium.projection.toggle";
 constexpr const char *kNoFiles = "（没有文件）";
@@ -139,6 +140,10 @@ private:
   std::atomic_bool mMoveHere{false};
   std::atomic_bool mDump{false};
   std::atomic_bool mToggleVisible{false}; // on-screen button pressed
+  // Bill of materials for the current file and layer settings; worker thread only.
+  std::string mMatKey;
+  std::vector<schematic::MaterialLine> mMaterials;
+  std::int64_t mMatTotal = 0;
   bool mButtonShown = false;              // worker thread only
   bool mAutoDumpedMissing = false, mAutoDumpedFound = false; // worker thread only
   std::string mLastDump;                                      // guarded by mMutex
@@ -191,6 +196,8 @@ private:
         })
         .config("visible", "显示投影", ConfigType::Toggle, b(p.visible))
         .config("screenButton", "屏幕上显示“投影”开关按钮", ConfigType::Toggle, b(s.screenButton))
+        .config("preview", "显示右上角结构预览", ConfigType::Toggle, b(s.preview))
+        .config("materials", "显示材料清单（跟着分层设置）", ConfigType::Toggle, b(s.materials))
         .config("showPanel", "显示左上角信息面板", ConfigType::Toggle, b(s.showPanel))
         .config("file", "结构文件", ConfigType::Radio, std::to_string(fileIndex), fileOptions)
         .config("rescan", "重新扫描文件夹", ConfigType::Button)
@@ -206,7 +213,6 @@ private:
         .config("moveHere", "把投影移到我脚下", ConfigType::Button)
         .config("radius", "显示范围（格）", ConfigType::SliderInt, std::to_string(s.radius), "4", "48")
         .config("lineWidth", "线宽", ConfigType::SliderFloat, std::to_string(s.lineWidth), "1", "6")
-        .config("preview", "显示结构预览", ConfigType::Toggle, b(s.preview))
         .config("alignTest", "对齐测试：框出脚下的方块", ConfigType::Toggle, b(s.alignTest))
         .config("fovSource", "FOV 来源（看左上角“投影候选”）", ConfigType::Radio, std::to_string(s.fovSource),
                 "自动,手动（下面的滑块）,候选1,候选2,候选3,候选4,候选5,候选6")
@@ -261,6 +267,8 @@ private:
       if (auto v = parseInt(value)) p.layerMode = static_cast<schematic::LayerMode>(std::clamp(*v, 0, 2));
     } else if (key == "layer") {
       if (auto v = parseInt(value)) p.layer = std::max(0, *v);
+    } else if (key == "materials") {
+      mSettings.materials = parseBool(value);
     } else if (key == "preview") {
       mSettings.preview = parseBool(value);
     } else if (key == "radius") {
@@ -583,10 +591,16 @@ private:
       }
     }
     out.front().h = y + 18 - out.front().y;
+    float bottom = out.front().y + out.front().h;
     if (!s.showPanel) { // keep only a short notice
       out.clear();
-      if (!activeNotice.empty()) text(out, 24, 90, activeNotice, kYellow, 22);
+      bottom = 56;
+      if (!activeNotice.empty()) {
+        text(out, 24, 90, activeNotice, kYellow, 22);
+        bottom = 100;
+      }
     }
+    if (s.materials && lf.structure) drawMaterials(out, s, lf, bottom + 10, W, H);
 
     if (cam.valid) drawWorld(out, s, lf, cam, W, H);
     if (s.preview && lf.structure) drawPreview(out, s, lf, t, W, H);
@@ -688,6 +702,61 @@ private:
         if (auto l = proj.segment(a, b)) line(out, *l, kGhost, std::max(1.0f, lw - 1));
       }
     }
+  }
+
+  /** Layers the layer settings show, as structure-local y. */
+  static std::pair<int, int> shownLayers(const Settings &s, const schematic::McStructure &st) {
+    const auto &p = s.placement;
+    switch (p.layerMode) {
+    case schematic::LayerMode::Single: return {p.layer, p.layer};
+    case schematic::LayerMode::Below: return {0, p.layer};
+    default: return {0, st.size.y - 1};
+    }
+  }
+
+  void drawMaterials(std::vector<DrawCommand> &out, const Settings &s, const LoadedFile &lf, float top, float W,
+                     float H) {
+    const auto &st = *lf.structure;
+    const auto [y0, y1] = shownLayers(s, st);
+    const std::string key = lf.name + "|" + std::to_string(y0) + "|" + std::to_string(y1);
+    if (key != mMatKey) {
+      mMatKey = key;
+      mMaterials = schematic::countMaterials(st, y0, y1);
+      mMatTotal = 0;
+      for (const auto &m : mMaterials) mMatTotal += m.count;
+    }
+    const float lineH = 21, colW = std::min(W * 0.24f, 470.0f);
+    const int rows = std::clamp(int((H * 0.62f - top) / lineH), 3, 14);
+    const int shownCols = mMaterials.size() > std::size_t(rows) ? 2 : 1;
+    const std::size_t capacity = std::size_t(rows * shownCols);
+    const std::size_t shown = std::min(mMaterials.size(), capacity);
+    const int usedRows = int(std::min<std::size_t>(shown, std::size_t(rows)));
+
+    DrawCommand bg;
+    bg.type = DrawCommandType::RectFilled;
+    bg.x = 12;
+    bg.y = top;
+    bg.w = 24 + colW * float(shownCols);
+    bg.h = 36 + lineH * float(usedRows + (mMaterials.size() > shown ? 1 : 0)) + 8;
+    bg.color = kPanelBg;
+    bg.x3 = 10;
+    out.push_back(bg);
+
+    std::string title = "材料清单";
+    if (y0 == y1) title += "（第 " + std::to_string(y0) + " 层）";
+    else if (y0 != 0 || y1 != st.size.y - 1) title += "（第 0–" + std::to_string(y1) + " 层）";
+    title += "  共 " + std::to_string(mMatTotal) + " 个，" + std::to_string(mMaterials.size()) + " 种";
+    text(out, 24, top + 26, title, kCyan, 20);
+    for (std::size_t i = 0; i < shown; i++) {
+      const int col = int(i) / rows, row = int(i) % rows;
+      std::string name = mMaterials[i].name;
+      if (name.rfind("minecraft:", 0) == 0) name.erase(0, 10);
+      text(out, 24 + colW * float(col), top + 36 + lineH * float(row + 1) - 4,
+           name + "  " + schematic::stacksText(mMaterials[i].count), kWhite, 17);
+    }
+    if (mMaterials.size() > shown)
+      text(out, 24, top + 36 + lineH * float(usedRows + 1) - 4,
+           "……还有 " + std::to_string(mMaterials.size() - shown) + " 种（用分层只看一层）", kGrey, 16);
   }
 
   void drawPreview(std::vector<DrawCommand> &out, const Settings &s, const LoadedFile &lf, double t, float W,
