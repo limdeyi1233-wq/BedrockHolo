@@ -91,10 +91,11 @@ std::atomic_bool gActive{false};
 bool gPaletteFailed = false;
 // server -> worker
 struct PaletteSource {
-  std::uintptr_t begin = 0;
+  std::uintptr_t palette = 0;
   std::size_t count = 0;
   bool operator==(const PaletteSource &) const = default;
 };
+std::shared_ptr<const std::vector<std::uintptr_t>> gPaletteBlocks; // Block objects, gathered on the server thread
 PaletteSource gPaletteSource;
 std::shared_ptr<const schematic::PaletteIndex> gPalette;
 std::shared_ptr<const std::unordered_set<std::uintptr_t>> gReplaceable;
@@ -259,6 +260,46 @@ bool findSource(std::uintptr_t player, std::string &rep) {
   return false;
 }
 
+/** Block objects in a std::vector<Block const*> at pal+o, or empty. */
+std::vector<std::uintptr_t> blocksInVector(std::uintptr_t at) {
+  auto b = S.map.read<std::uintptr_t>(at), e = S.map.read<std::uintptr_t>(at + 8), c = S.map.read<std::uintptr_t>(at + 16);
+  if (!b || !e || !c || !heapPtr(*b) || *e <= *b || *c < *e || (*e - *b) % 8) return {};
+  const std::size_t n = (*e - *b) / 8;
+  if (n < 500 || n > 400000) return {};
+  auto first = S.map.read<std::uintptr_t>(*b), last = S.map.read<std::uintptr_t>(*e - 8);
+  if (!first || !last || typeNameOf(S.map, *first) != "5Block" || typeNameOf(S.map, *last) != "5Block") return {};
+  std::vector<std::uintptr_t> out;
+  out.reserve(n);
+  for (std::size_t i = 0; i < n; i++)
+    if (auto v = S.map.read<std::uintptr_t>(*b + i * 8); v && heapPtr(*v)) out.push_back(*v);
+  return out;
+}
+
+/**
+ * Block objects in a libc++ std::unordered_map<id, Block const*> at `at` (hashed network ids): buckets,
+ * bucket count, first node, size; each node is next, hash, key, value.
+ */
+std::vector<std::uintptr_t> blocksInHashMap(std::uintptr_t at) {
+  auto first = S.map.read<std::uintptr_t>(at + 16), size = S.map.read<std::uint64_t>(at + 24);
+  if (!first || !size || !heapPtr(*first) || *size < 500 || *size > 400000) return {};
+  for (std::size_t valueOff : {std::size_t(24), std::size_t(16), std::size_t(32)}) {
+    auto v = S.map.read<std::uintptr_t>(*first + valueOff);
+    if (!v || !heapPtr(*v) || typeNameOf(S.map, *v) != "5Block") continue;
+    std::vector<std::uintptr_t> out;
+    out.reserve(*size);
+    std::uintptr_t node = *first;
+    for (std::size_t i = 0; i < *size && node; i++) {
+      auto val = S.map.read<std::uintptr_t>(node + valueOff);
+      auto next = S.map.read<std::uintptr_t>(node);
+      if (!val || !next) return {};
+      if (heapPtr(*val)) out.push_back(*val);
+      node = heapPtr(*next) ? *next : 0;
+    }
+    if (out.size() >= *size / 2 && typeNameOf(S.map, out.back()) == "5Block") return out;
+  }
+  return {};
+}
+
 bool findPalette(std::uintptr_t player, std::string &rep) {
   for (std::size_t o = 0; o < kPlayerScan; o += 8) {
     auto p = S.map.read<std::uintptr_t>(player + o);
@@ -268,26 +309,52 @@ bool findPalette(std::uintptr_t player, std::string &rep) {
     const auto vt = vptrOf(*p);
     auto top = vt ? S.map.read<std::int64_t>(vt - 16) : std::nullopt;
     const std::uintptr_t level = *p + std::uintptr_t(top ? *top : 0);
+    int palettes = 0;
     for (std::size_t lo = 0; lo < 0x8000; lo += 8) {
       auto pal = S.map.read<std::uintptr_t>(level + lo);
       if (!pal || !heapPtr(*pal) || typeNameOf(S.map, *pal) != "12BlockPalette") continue;
-      for (std::size_t vo = 8; vo < 0x300; vo += 8) { // std::vector<Block const*>: begin, end, capacity
-        auto b = S.map.read<std::uintptr_t>(*pal + vo), e = S.map.read<std::uintptr_t>(*pal + vo + 8),
-             c = S.map.read<std::uintptr_t>(*pal + vo + 16);
-        if (!b || !e || !c || !heapPtr(*b) || *e <= *b || *c < *e || (*e - *b) % 8) continue;
-        const std::size_t n = (*e - *b) / 8;
-        if (n < 1000 || n > 400000) continue;
-        auto first = S.map.read<std::uintptr_t>(*b), last = S.map.read<std::uintptr_t>(*e - 8);
-        if (!first || !last || typeNameOf(S.map, *first) != "5Block" || typeNameOf(S.map, *last) != "5Block") continue;
-        char buf[160];
-        std::snprintf(buf, sizeof(buf), "palette: level+0x%zx blocks %zu (vector at +0x%zx)\n", lo, n, vo);
+      palettes++;
+      // The list of every block: a vector (sequential ids) or a hash map (hashed ids), whichever is filled.
+      std::vector<std::uintptr_t> best;
+      std::size_t bestOff = 0;
+      const char *kind = "";
+      for (std::size_t vo = 8; vo < 0x300; vo += 8) {
+        auto v = blocksInVector(*pal + vo);
+        if (v.size() > best.size()) best = std::move(v), bestOff = vo, kind = "vector";
+        auto h = blocksInHashMap(*pal + vo);
+        if (h.size() > best.size()) best = std::move(h), bestOff = vo, kind = "hash map";
+      }
+      if (best.empty()) continue;
+      std::sort(best.begin(), best.end());
+      best.erase(std::unique(best.begin(), best.end()), best.end());
+      char buf[200];
+      std::snprintf(buf, sizeof(buf), "palette: level+0x%zx blocks %zu (%s at +0x%zx)\n", lo, best.size(), kind, bestOff);
+      rep += buf;
+      std::lock_guard lock(gMutex);
+      const PaletteSource src{*pal, best.size()};
+      if (!(src == gPaletteSource)) {
+        gPaletteSource = src;
+        gPaletteBlocks = std::make_shared<const std::vector<std::uintptr_t>>(std::move(best));
+      }
+      return true;
+    }
+    rep += "palette: " + std::to_string(palettes) + " BlockPalette in the level, no block list read\n";
+    if (palettes) { // describe the first one, for working out its layout
+      for (std::size_t lo = 0; lo < 0x8000; lo += 8) {
+        auto pal = S.map.read<std::uintptr_t>(level + lo);
+        if (!pal || !heapPtr(*pal) || typeNameOf(S.map, *pal) != "12BlockPalette") continue;
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "  at level+0x%zx:", lo);
         rep += buf;
-        std::lock_guard lock(gMutex);
-        gPaletteSource = {*b, n};
-        return true;
+        for (std::size_t vo = 0; vo < 0x100; vo += 8) {
+          auto v = S.map.read<std::uintptr_t>(*pal + vo);
+          std::snprintf(buf, sizeof(buf), "%s %zx:%" PRIxPTR, vo % 64 ? "" : "\n   ", vo, v ? *v : 0);
+          rep += buf;
+        }
+        rep += "\n";
+        break;
       }
     }
-    rep += "palette: no BlockPalette in the level\n";
     return false;
   }
   rep += "palette: no ServerLevel in the player\n";
@@ -734,22 +801,21 @@ std::shared_ptr<const schematic::PaletteIndex> palette() {
 }
 
 void workerUpdate() {
+  std::shared_ptr<const std::vector<std::uintptr_t>> blocks;
   PaletteSource src;
   {
     std::lock_guard lock(gMutex);
-    if (gPaletteSource == gBuiltFrom || !gPaletteSource.begin) return;
+    if (gPaletteSource == gBuiltFrom || !gPaletteBlocks) return;
     src = gPaletteSource;
+    blocks = gPaletteBlocks;
   }
   ReadableMap map;
   map.load();
   BlockTagReader tags;
   auto index = std::make_shared<schematic::PaletteIndex>();
   BlockInfo info;
-  for (std::size_t i = 0; i < src.count; i++) {
-    auto block = map.read<std::uintptr_t>(src.begin + i * 8);
-    if (!block || !heapPtr(*block)) continue;
-    if (tags.read(map, *block, info)) index->add(std::move(info.name), std::move(info.states), *block);
-  }
+  for (auto block : *blocks)
+    if (tags.read(map, block, info)) index->add(std::move(info.name), std::move(info.states), block);
   auto rep = index->replaceable();
   auto replaceable = std::make_shared<std::unordered_set<std::uintptr_t>>(rep.begin(), rep.end());
   std::lock_guard lock(gMutex);
