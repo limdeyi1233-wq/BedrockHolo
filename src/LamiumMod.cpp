@@ -39,7 +39,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.7.1";
+constexpr const char *kVersion = "0.7.2";
 constexpr const char *kModuleId = "lamium.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -239,8 +239,8 @@ private:
         .config("ghostStyle", "缺的方块显示成", ConfigType::Radio, std::to_string(s.ghostStyle),
                 "线框,带材质的半透明方块")
         .config("ghostDetail", "材质细节（越细越慢）", ConfigType::Radio,
-                std::to_string(s.ghostDetail >= 16 ? 3 : s.ghostDetail >= 4 ? 2 : s.ghostDetail - 1),
-                "1×1（纯色）,2×2,4×4,16×16（原版像素，只画最近几个）")
+                std::to_string(s.ghostDetail <= 0 ? 0 : s.ghostDetail >= 16 ? 4 : s.ghostDetail >= 4 ? 3 : s.ghostDetail),
+                "自动（近处 16×16，远处变粗）,1×1（纯色）,2×2,4×4,16×16（原版像素，只画最近几个）")
         .config("ghostAlpha", "材质方块不透明度", ConfigType::SliderFloat, std::to_string(s.ghostAlpha), "0.1", "1")
         .config("preview", "显示右上角结构预览", ConfigType::Toggle, b(s.preview))
         .config("materials", "显示材料清单（跟着分层设置）", ConfigType::Toggle, b(s.materials))
@@ -336,7 +336,7 @@ private:
     } else if (key == "ghostStyle") {
       if (auto v = parseInt(value)) mSettings.ghostStyle = std::clamp(*v, 0, 1);
     } else if (key == "ghostDetail") {
-      if (auto v = parseInt(value)) mSettings.ghostDetail = *v >= 3 ? 16 : *v == 2 ? 4 : *v + 1;
+      if (auto v = parseInt(value)) mSettings.ghostDetail = *v <= 0 ? 0 : *v >= 4 ? 16 : *v == 3 ? 4 : *v;
     } else if (key == "ghostAlpha") {
       mSettings.ghostAlpha = std::clamp(float(std::atof(std::string(value).c_str())), 0.1f, 1.0f);
     } else if (key == "locked") {
@@ -908,7 +908,8 @@ private:
   template <class CellT>
   void drawGhostBlocks(std::vector<DrawCommand> &out, const Settings &s, const render::Projector &proj,
                        const render::Vec3 &eye, const std::vector<CellT> &cells, std::size_t budget) {
-    const int d = std::clamp(s.ghostDetail, 1, 16);
+    const bool autoDetail = s.ghostDetail <= 0; // near blocks fine, far ones coarse
+    const int fixedDetail = std::clamp(s.ghostDetail, 1, 16);
     const float alpha = std::clamp(s.ghostAlpha, 0.1f, 1.0f);
     std::unordered_set<std::uint64_t> ghosts;
     for (const auto &c : cells)
@@ -928,9 +929,9 @@ private:
         {-1, 0, 0, 0, 1, 0, 0, 0, 1, 0, -1, 0, game::BlockFace::Side, 0.6f},
         {1, 0, 0, 1, 1, 1, 0, 0, -1, 0, -1, 0, game::BlockFace::Side, 0.6f},
     };
-    std::unordered_map<int, std::vector<std::uint32_t>> colorCache; // palette * 3 + face kind
-    auto colorsFor = [&](int palette, game::BlockFace kind) -> const std::vector<std::uint32_t> & {
-      const int key = palette * 3 + int(kind);
+    std::unordered_map<int, std::vector<std::uint32_t>> colorCache; // (palette * 3 + face kind) * 32 + detail
+    auto colorsFor = [&](int palette, game::BlockFace kind, int d) -> const std::vector<std::uint32_t> & {
+      const int key = (palette * 3 + int(kind)) * 32 + d;
       auto it = colorCache.find(key);
       if (it == colorCache.end()) {
         auto colors = palette >= 0 && std::size_t(palette) < mExpected.size()
@@ -941,18 +942,13 @@ private:
       }
       return it->second;
     };
-    std::vector<std::vector<DrawCommand>> perCell;
-    std::size_t used = out.size(), drawn = 0;
-    std::vector<DrawCommand> tris;
-    for (const auto &cell : cells) {
-      if (cell.priority == 0) continue;
-      if (drawn >= std::size_t(s.maxBoxes)) break;
+    auto emit = [&](const CellT &cell, int d, std::vector<DrawCommand> &tris) {
       tris.clear();
       for (const auto &f : kFaces) {
         if (ghosts.count(game::packPos(cell.x + f.dx, cell.y + f.dy, cell.z + f.dz))) continue; // inner face
         const double cxm = cell.x + 0.5 + 0.5 * f.dx, cym = cell.y + 0.5 + 0.5 * f.dy, czm = cell.z + 0.5 + 0.5 * f.dz;
         if ((eye.x - cxm) * f.dx + (eye.y - cym) * f.dy + (eye.z - czm) * f.dz <= 0) continue; // faces away
-        const auto &colors = colorsFor(cell.palette, f.kind);
+        const auto &colors = colorsFor(cell.palette, f.kind, d);
         for (int j = 0; j < d; j++)
           for (int i = 0, run = 1; i < d; i += run) {
             const std::uint32_t texel = colors[std::size_t(j * d + i)];
@@ -985,10 +981,36 @@ private:
             }
           }
       }
+    };
+    std::vector<const CellT *> ghostCells;
+    for (const auto &c : cells)
+      if (c.priority != 0 && ghostCells.size() < std::size_t(s.maxBoxes)) ghostCells.push_back(&c);
+    // Detail steps for the automatic mode, from fine to coarse, and the distance (squared) each is used within.
+    static constexpr int kLevels[] = {16, 4, 2, 1};
+    static constexpr int kWithin[] = {3 * 3, 7 * 7, 14 * 14, 1 << 30};
+    constexpr std::size_t kCheapest = 6; // a block at 1x1: three faces of two triangles
+    std::vector<std::vector<DrawCommand>> perCell;
+    std::size_t used = out.size();
+    std::vector<DrawCommand> tris;
+    for (std::size_t n = 0; n < ghostCells.size(); n++) {
+      const auto &cell = *ghostCells[n];
+      if (!autoDetail) {
+        emit(cell, fixedDetail, tris);
+        if (used + tris.size() > budget) break;
+      } else {
+        // Room is kept for every farther block at 1x1, so the whole range is drawn; this one gets the finest
+        // level its distance allows that still fits.
+        const std::size_t keep = (ghostCells.size() - n - 1) * kCheapest;
+        std::size_t level = 0;
+        while (cell.d2 > kWithin[level]) level++;
+        for (;; level++) {
+          emit(cell, kLevels[level], tris);
+          if (used + tris.size() + keep <= budget || level == std::size(kLevels) - 1) break;
+        }
+        if (used + tris.size() > budget) break;
+      }
       if (tris.empty()) continue;
-      if (used + tris.size() > budget) break;
       used += tris.size();
-      drawn++;
       perCell.push_back(tris);
     }
     // Far to near, so nearer blocks paint over farther ones.

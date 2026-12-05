@@ -25,7 +25,7 @@ struct Settings {
   bool materials = true;    // bill of materials under the status panel
   bool showTarget = true;   // panel about the cell under the crosshair
   int ghostStyle = 1;        // missing blocks: 0 outlines, 1 see-through textured blocks
-  int ghostDetail = 2;       // texture pieces per face side (1, 2, 4 or 16)
+  int ghostDetail = 0;       // texture pieces per face side (1, 2, 4 or 16); 0 = by distance
   float ghostAlpha = 0.55f;  // opacity of the textured blocks
   bool locked = false;      // position, turn, mirrors and file are fixed until unlocked
   bool chineseNames = true; // block names in Chinese (else game ids)

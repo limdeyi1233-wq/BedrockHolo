@@ -46,7 +46,7 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.chineseNames = j.value("chineseNames", s.chineseNames);
   s.locked = j.value("locked", s.locked);
   s.ghostStyle = std::clamp(j.value("ghostStyle", s.ghostStyle), 0, 1);
-  s.ghostDetail = std::clamp(j.value("ghostDetail", s.ghostDetail), 1, 16);
+  s.ghostDetail = std::clamp(j.value("ghostDetail", s.ghostDetail), 0, 16);
   s.ghostAlpha = std::clamp(j.value("ghostAlpha", s.ghostAlpha), 0.1f, 1.0f);
   s.showTarget = j.value("showTarget", s.showTarget);
   return s;
