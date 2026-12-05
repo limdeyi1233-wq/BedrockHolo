@@ -50,6 +50,9 @@ void setScene(std::shared_ptr<const Mesh> mesh, const View &view);
 /** Whether frames were drawn in the last second (else the overlay draws the blocks). */
 bool active();
 
+/** Frames drawn so far. */
+std::uint64_t frames();
+
 /** One line for the debug text. */
 std::string status();
 

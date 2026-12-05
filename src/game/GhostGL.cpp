@@ -4,15 +4,19 @@
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
 #include <dlfcn.h>
+#include <elf.h>
+#include <link.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
+#include <cstring>
+#include <string_view>
 #include <mutex>
 #include <thread>
-
-#include <pl/memory/Hook.hpp>
 
 #include "game/CameraProbe.h"
 
@@ -24,7 +28,7 @@ using Clock = std::chrono::steady_clock;
 using SwapFn = EGLBoolean (*)(EGLDisplay, EGLSurface);
 using SwapDamageFn = EGLBoolean (*)(EGLDisplay, EGLSurface, EGLint *, EGLint);
 
-void *gOrigSwap = nullptr, *gOrigSwapDamage = nullptr; // written by the hook library
+void *gOrigSwap = nullptr, *gOrigSwapDamage = nullptr; // the real functions, set before the detours can run
 bool gInstalled = false;                                 // worker thread
 
 std::mutex gMutex;
@@ -479,8 +483,7 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
 }
 
 EGLBoolean swapDetour(EGLDisplay dpy, EGLSurface surf) {
-  void *orig;
-  while (!(orig = __atomic_load_n(&gOrigSwap, __ATOMIC_ACQUIRE))) std::this_thread::yield();
+  void *orig = __atomic_load_n(&gOrigSwap, __ATOMIC_ACQUIRE);
   drawFrame(dpy, surf);
   tInSwap = true;
   const auto r = reinterpret_cast<SwapFn>(orig)(dpy, surf);
@@ -489,8 +492,7 @@ EGLBoolean swapDetour(EGLDisplay dpy, EGLSurface surf) {
 }
 
 EGLBoolean swapDamageDetour(EGLDisplay dpy, EGLSurface surf, EGLint *rects, EGLint n) {
-  void *orig;
-  while (!(orig = __atomic_load_n(&gOrigSwapDamage, __ATOMIC_ACQUIRE))) std::this_thread::yield();
+  void *orig = __atomic_load_n(&gOrigSwapDamage, __ATOMIC_ACQUIRE);
   drawFrame(dpy, surf);
   tInSwap = true;
   const auto r = reinterpret_cast<SwapDamageFn>(orig)(dpy, surf, rects, n);
@@ -500,30 +502,85 @@ EGLBoolean swapDamageDetour(EGLDisplay dpy, EGLSurface surf, EGLint *rects, EGLi
 
 } // namespace
 
+namespace {
+
+struct Found {
+  std::uintptr_t bias = 0;
+  const ElfW(Phdr) *phdr = nullptr;
+  int phnum = 0;
+};
+
+int findGame(dl_phdr_info *info, std::size_t, void *data) {
+  if (!info->dlpi_name || !std::string_view(info->dlpi_name).ends_with("libminecraftpe.so")) return 0;
+  auto *f = static_cast<Found *>(data);
+  f->bias = info->dlpi_addr;
+  f->phdr = info->dlpi_phdr;
+  f->phnum = info->dlpi_phnum;
+  return 1;
+}
+
+/**
+ * Points the game library's import slots (PLT GOT) for `name` at `detour`: no code is changed, the game's own
+ * calls go through the slot. The slot's old value goes to *original first. Returns how many slots changed.
+ */
+int patchImport(const Found &f, const char *name, void *detour, void **original) {
+  const ElfW(Dyn) *dyn = nullptr;
+  for (int i = 0; i < f.phnum; i++)
+    if (f.phdr[i].p_type == PT_DYNAMIC) dyn = reinterpret_cast<const ElfW(Dyn) *>(f.bias + f.phdr[i].p_vaddr);
+  if (!dyn) return 0;
+  std::uintptr_t jmprel = 0, symtab = 0, strtab = 0;
+  std::size_t pltSize = 0;
+  for (auto *d = dyn; d->d_tag != DT_NULL; d++) {
+    switch (d->d_tag) {
+    case DT_JMPREL: jmprel = d->d_un.d_ptr; break;
+    case DT_PLTRELSZ: pltSize = d->d_un.d_val; break;
+    case DT_SYMTAB: symtab = d->d_un.d_ptr; break;
+    case DT_STRTAB: strtab = d->d_un.d_ptr; break;
+    default: break;
+    }
+  }
+  if (!jmprel || !symtab || !strtab || !pltSize) return 0;
+  // Android's linker leaves these as link-time addresses.
+  auto fix = [&](std::uintptr_t a) { return a < f.bias ? a + f.bias : a; };
+  const auto *rel = reinterpret_cast<const ElfW(Rela) *>(fix(jmprel));
+  const auto *syms = reinterpret_cast<const ElfW(Sym) *>(fix(symtab));
+  const char *strs = reinterpret_cast<const char *>(fix(strtab));
+  const std::size_t page = std::size_t(sysconf(_SC_PAGESIZE));
+  int patched = 0;
+  for (std::size_t i = 0; i < pltSize / sizeof(ElfW(Rela)); i++) {
+#if defined(__aarch64__)
+    constexpr auto kJumpSlot = R_AARCH64_JUMP_SLOT;
+#else
+    constexpr auto kJumpSlot = R_X86_64_JUMP_SLOT; // host tests
+#endif
+    if (ELF64_R_TYPE(rel[i].r_info) != kJumpSlot) continue;
+    if (std::strcmp(strs + syms[ELF64_R_SYM(rel[i].r_info)].st_name, name) != 0) continue;
+    auto **slot = reinterpret_cast<void **>(f.bias + rel[i].r_offset);
+    const auto pageStart = reinterpret_cast<std::uintptr_t>(slot) & ~(page - 1);
+    if (mprotect(reinterpret_cast<void *>(pageStart), page, PROT_READ | PROT_WRITE) != 0) continue;
+    if (!__atomic_load_n(original, __ATOMIC_ACQUIRE)) __atomic_store_n(original, *slot, __ATOMIC_RELEASE);
+    __atomic_store_n(slot, detour, __ATOMIC_RELEASE);
+    mprotect(reinterpret_cast<void *>(pageStart), page, PROT_READ);
+    patched++;
+  }
+  return patched;
+}
+
+} // namespace
+
 bool install(std::string &status) {
   if (gInstalled) return true;
-  void *egl = dlopen("libEGL.so", RTLD_NOW | RTLD_NOLOAD);
-  if (!egl) {
-    status = "3D：图形库还没加载";
+  Found f;
+  dl_iterate_phdr(&findGame, &f);
+  if (!f.phdr) {
+    status = "3D：没找到游戏库";
     return false;
   }
-  void *swap = dlsym(egl, "eglSwapBuffers");
-  if (!swap) {
-    status = "3D：找不到 eglSwapBuffers";
-    setStatus(status);
-    gInstalled = true;
-    return true;
-  }
-  if (pl::memory::hook(swap, reinterpret_cast<void *>(&swapDetour), &gOrigSwap) != 0) {
-    status = "3D：挂钩失败";
-    setStatus(status);
-    gInstalled = true;
-    return true;
-  }
-  if (void *damage = dlsym(egl, "eglSwapBuffersWithDamageKHR"))
-    pl::memory::hook(damage, reinterpret_cast<void *>(&swapDamageDetour), &gOrigSwapDamage);
   gInstalled = true;
-  status = "3D：已挂钩，等待画面";
+  const int n = patchImport(f, "eglSwapBuffers", reinterpret_cast<void *>(&swapDetour), &gOrigSwap) +
+                patchImport(f, "eglSwapBuffersWithDamageKHR", reinterpret_cast<void *>(&swapDamageDetour),
+                            &gOrigSwapDamage);
+  status = n ? "3D：已接上，等待画面" : "3D：游戏不经过 eglSwapBuffers，用不了";
   setStatus(status);
   return true;
 }
@@ -533,6 +590,8 @@ void setScene(std::shared_ptr<const Mesh> mesh, const View &view) {
   gMesh = std::move(mesh);
   gView = view;
 }
+
+std::uint64_t frames() { return gFrames.load(); }
 
 bool active() { return gInstalled && nowMs() - gLastDrawMs.load() < 1000; }
 

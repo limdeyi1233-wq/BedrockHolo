@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -45,7 +46,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.10.0";
+constexpr const char *kVersion = "0.10.1";
 constexpr const char *kModuleId = "lamium.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -117,6 +118,15 @@ public:
     std::lock_guard lock(mMutex);
     mSettings = loadSettings(settingsFile());
     applyFovSource(mSettings);
+    if (std::filesystem::exists(glMarkerFile(), ec)) { // the game died while 3D drawing was starting
+      std::filesystem::remove(glMarkerFile(), ec);
+      if (mSettings.gl3d) {
+        mSettings.gl3d = false;
+        saveSettings(settingsFile(), mSettings);
+        mGlCrashed = true;
+        mSelf.getLogger().warn("3D drawing was on when the game stopped last time: switched off");
+      }
+    }
     game::setTextureImportDir(mSelf.getDataDir() / "textures");
     mSelf.getLogger().info("Loaded settings; schematics folder: {}", schematicsDir().string());
     return true;
@@ -204,6 +214,7 @@ private:
   std::shared_ptr<const game::ghostgl::Atlas> mAtlas;
   std::string mAtlasKey;
   std::atomic_int mTextureGen{0};                    // bumped when the textures are read again
+  std::atomic_bool mGlCrashed{false};                // 3D drawing was switched off after a crash
   std::array<int, 6> mCounts{};                // by CellStatus
   std::unordered_map<std::string, std::int64_t> mMissingNear; // item name -> missing or wrong nearby
   std::unordered_map<std::string, std::string> mIcons;        // block name -> image id ("" = none)
@@ -217,6 +228,17 @@ private:
 
   [[nodiscard]] std::filesystem::path schematicsDir() const { return mSelf.getDataDir() / "schematics"; }
   [[nodiscard]] std::filesystem::path settingsFile() const { return mSelf.getConfigDir() / "projection.json"; }
+  /** Present while 3D drawing is being set up and for its first frames: found at start = it crashed the game. */
+  [[nodiscard]] std::filesystem::path glMarkerFile() const { return mSelf.getConfigDir() / "gl3d-starting"; }
+
+  void setGlMarker(bool on) {
+    std::error_code ec;
+    if (on) {
+      std::ofstream(glMarkerFile()) << "3D drawing starting\n";
+    } else {
+      std::filesystem::remove(glMarkerFile(), ec);
+    }
+  }
 
   void scanFiles() {
     std::vector<std::string> files;
@@ -393,6 +415,7 @@ private:
       mSettings.ghostAlpha = std::clamp(float(std::atof(std::string(value).c_str())), 0.1f, 1.0f);
     } else if (key == "gl3d") {
       mSettings.gl3d = parseBool(value);
+      if (mSettings.gl3d) mGlCrashed = false;
     } else if (key == "locked") {
       mSettings.locked = parseBool(value);
       mNotice = mSettings.locked ? "投影位置已锁定" : "投影位置已解锁";
@@ -639,6 +662,8 @@ private:
     auto nextServerInstall = steady_clock::now();
     auto nextGlInstall = steady_clock::now();
     bool hooked = false, serverDone = false, glDone = false;
+    int glWatch = 0; // 0 nothing drawn yet, 1 first frames (marker on), 2 fine
+    std::uint64_t glWatchFrom = 0;
     while (mRunning) {
       if (!hooked && steady_clock::now() >= nextInstall) {
         std::string status;
@@ -661,10 +686,24 @@ private:
         }
         if (want) { // hooked only when used: switching it off before the first use leaves the game untouched
           std::string status;
+          setGlMarker(true);
           glDone = game::ghostgl::install(status);
+          setGlMarker(false);
           mSelf.getLogger().info("3D: {}", status);
         }
         nextGlInstall = steady_clock::now() + seconds(3);
+      }
+      // The first frames drawn are watched: the marker stays until 600 went through.
+      if (glDone && glWatch != 2) {
+        const auto frames = game::ghostgl::frames();
+        if (glWatch == 0 && frames > 0) {
+          setGlMarker(true);
+          glWatch = 1;
+          glWatchFrom = frames;
+        } else if (glWatch == 1 && frames >= glWatchFrom + 600) {
+          setGlMarker(false);
+          glWatch = 2;
+        }
       }
       if (mPasteStop.exchange(false)) game::server::stopPaste();
       if (mMoveHere.exchange(false)) moveToPlayer();
@@ -822,6 +861,10 @@ private:
       std::snprintf(buf, sizeof(buf), "相机 %.2f, %.2f, %.2f  朝向 %.2f, %.2f, %.2f", cam.position[0], cam.position[1],
                     cam.position[2], cam.forward[0], cam.forward[1], cam.forward[2]);
       text(out, x, y, buf, kGrey, 18);
+    }
+    if (mGlCrashed && !s.gl3d) {
+      y += 22;
+      text(out, x, y, "上次开着「3D 绘制材质方块」时游戏崩溃了，已自动关掉（想再试可以在菜单里打开）", kYellow, 18);
     }
     if (s.gl3d && s.ghostStyle == 1 && (s.debugText || !game::ghostgl::active())) {
       y += 22;
