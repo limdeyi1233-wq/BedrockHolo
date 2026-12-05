@@ -32,6 +32,12 @@ struct CameraProbeInfo {
 
 CameraProbeInfo cameraProbeInfo();
 
+/** "投影候选：1=70.0°✓  2=130.0°": the perspective matrices found and which one is used; empty if none. */
+std::string cameraProjectionCandidates();
+
+/** Which projection matrix to use: -1 = automatic, otherwise its number minus one. */
+void setProjectionChoice(int index);
+
 /** One-line status for the overlay. */
 std::string cameraProbeStatus();
 

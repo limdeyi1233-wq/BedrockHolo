@@ -89,7 +89,11 @@ std::uintptr_t gModuleLo = 0, gModuleHi = 0;
 void *gSelf = nullptr;
 std::size_t gRegionLen = 0; // readable bytes from gSelf
 CameraSource gSource;      // position and orientation (with fov and aspect for Layout::Block)
-CameraSource gProjection;  // projection matrix, when the basis has no fov
+CameraSource gProjection;  // chosen projection matrix, when the basis has no fov
+std::vector<CameraSource> gProjCands; // every perspective matrix found; the game keeps several
+std::vector<float> gProjFov;          // their vertical fov this frame, degrees (0 = unreadable)
+std::atomic_int gProjChoice{-1};      // -1: automatic, otherwise an index into gProjCands
+constexpr std::size_t kMaxProjCands = 6;
 std::uint64_t gLastProjectionScan = 0;
 int gProjectionMisses = 0; // full projection searches that found nothing; stop after a few (they cost frame time)
 std::vector<CameraBlock> gCandidates;
@@ -161,11 +165,40 @@ bool readSource(const std::uint8_t *mem, CameraBlock &b) {
                                          : readCameraBasis(obj, len, gSource.offset, b);
 }
 
-bool readProjection(const std::uint8_t *mem, ProjectionInfo &p) {
-  if (!gProjection.found) return false;
+bool readProjectionAt(const std::uint8_t *mem, const CameraSource &src, ProjectionInfo &p) {
   std::size_t len = 0;
-  const auto *obj = objectOf(mem, gProjection, len);
-  return obj && readProjectionMatrix(obj, len, gProjection.offset, p);
+  const auto *obj = objectOf(mem, src, len);
+  return obj && readProjectionMatrix(obj, len, src.offset, p);
+}
+
+/**
+ * Reads every candidate and picks one: the menu's choice, or else the first with a fov a player can set
+ * (the game also keeps matrices for other views, such as a very wide one). False when none is usable.
+ */
+bool readProjection(const std::uint8_t *mem, ProjectionInfo &out) {
+  gProjFov.assign(gProjCands.size(), 0.0f);
+  std::vector<ProjectionInfo> infos(gProjCands.size());
+  bool anyReadable = false;
+  for (std::size_t i = 0; i < gProjCands.size(); i++) {
+    if (readProjectionAt(mem, gProjCands[i], infos[i])) {
+      gProjFov[i] = float(double(infos[i].fovY) * 180.0 / 3.14159265358979);
+      anyReadable = true;
+    }
+  }
+  gProjection = {};
+  if (!anyReadable) return false;
+  const int choice = gProjChoice.load();
+  int pick = -1;
+  if (choice >= 0) {
+    if (std::size_t(choice) < gProjCands.size() && gProjFov[std::size_t(choice)] > 0) pick = choice;
+  } else {
+    for (std::size_t i = 0; i < gProjCands.size() && pick < 0; i++)
+      if (gProjFov[i] >= 20.0f && gProjFov[i] <= 120.0f) pick = int(i);
+  }
+  if (pick < 0) return true; // matrices are there, none chosen: fov comes from the menu slider
+  gProjection = gProjCands[std::size_t(pick)];
+  out = infos[std::size_t(pick)];
+  return true;
 }
 
 /** Calls fn(fieldOffset, object, length) for the renderer's distinct pointees, up to the budget. */
@@ -183,16 +216,14 @@ template <class Fn> void forEachPointee(const std::uint8_t *mem, Fn &&fn) {
 
 /** Looks for the projection matrix: renderer first, then the objects it points to. */
 void scanProjection(const std::uint8_t *mem) {
-  auto direct = scanProjectionMatrices(mem, gRegionLen, 1);
-  if (!direct.empty()) {
-    gProjection = {true, false, 0, direct.front().offset, Layout::Projection};
-    return;
-  }
+  gProjCands.clear();
+  gProjection = {};
+  for (const auto &p : scanProjectionMatrices(mem, gRegionLen, kMaxProjCands))
+    gProjCands.push_back({true, false, 0, p.offset, Layout::Projection});
   forEachPointee(mem, [&](std::size_t off, const std::uint8_t *obj, std::size_t len) {
-    auto found = scanProjectionMatrices(obj, len, 1);
-    if (found.empty()) return false;
-    gProjection = {true, true, off, found.front().offset, Layout::Projection};
-    return true;
+    for (const auto &p : scanProjectionMatrices(obj, len, kMaxProjCands - gProjCands.size()))
+      gProjCands.push_back({true, true, off, p.offset, Layout::Projection});
+    return gProjCands.size() >= kMaxProjCands;
   });
 }
 
@@ -213,7 +244,7 @@ void scan(const std::uint8_t *mem) {
   if (!gCandidates.empty()) {
     gSource = {true, false, 0, gCandidates.front().offset, Layout::Basis};
     gDiagnostics.clear();
-    if (!gProjection.found) scanProjection(mem);
+    if (gProjCands.empty()) scanProjection(mem);
     gLastProjectionScan = gFrames;
     return;
   }
@@ -251,7 +282,7 @@ void scan(const std::uint8_t *mem) {
     }
     return false;
   });
-  if (gSource.found && gSource.layout == Layout::Basis && !gProjection.found) {
+  if (gSource.found && gSource.layout == Layout::Basis && gProjCands.empty()) {
     scanProjection(mem);
     gLastProjectionScan = gFrames;
   }
@@ -266,6 +297,7 @@ void onFrame(void *self) {
     gSelf = self;
     gSource = {};
     gProjection = {};
+    gProjCands.clear();
     gProjectionMisses = 0;
     gLastScanFrame = 0;
     gMap.load();
@@ -287,10 +319,9 @@ void onFrame(void *self) {
       b.fov = p.fovY;
       b.aspect = p.aspect;
     } else if (gProjectionMisses < 10 && gFrames - gLastProjectionScan >= 4 * kRescanFrames) {
-      gProjection = {};
       gLastProjectionScan = gFrames;
       scanProjection(mem);
-      if (!gProjection.found) gProjectionMisses++;
+      if (gProjCands.empty()) gProjectionMisses++;
     }
   }
   gCamera.valid = true;
@@ -386,9 +417,28 @@ std::string cameraProbeStatus() {
                   gSource.layout == Layout::Block ? "同上" : where(gProjection).c_str(),
                   double(gCamera.fov) * 180.0 / 3.14159265358979, gCamera.aspect);
   else
-    std::snprintf(buf, sizeof(buf), "相机 %s  没找到投影矩阵，用菜单里的 FOV", where(gSource).c_str());
+    std::snprintf(buf, sizeof(buf), "相机 %s  %s", where(gSource).c_str(),
+                  gProjCands.empty() ? "没找到投影矩阵，用菜单里的 FOV" : "用菜单里的 FOV");
   return buf;
 }
+
+std::string cameraProjectionCandidates() {
+  std::lock_guard lock(gMutex);
+  if (gProjCands.empty()) return {};
+  std::string out = "投影候选：";
+  char buf[64];
+  for (std::size_t i = 0; i < gProjCands.size(); i++) {
+    const bool chosen = gProjection.found && gProjection.offset == gProjCands[i].offset &&
+                        gProjection.pointerOffset == gProjCands[i].pointerOffset &&
+                        gProjection.viaPointer == gProjCands[i].viaPointer;
+    const float fov = i < gProjFov.size() ? gProjFov[i] : 0.0f;
+    std::snprintf(buf, sizeof(buf), "%s%zu=%.1f°%s", i ? "  " : "", i + 1, double(fov), chosen ? "✓" : "");
+    out += buf;
+  }
+  return out;
+}
+
+void setProjectionChoice(int index) { gProjChoice = index; }
 
 std::vector<std::string> cameraProbeDiagnostics() {
   std::lock_guard lock(gMutex);

@@ -33,7 +33,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.2.4";
+constexpr const char *kVersion = "0.2.5";
 constexpr const char *kModuleId = "lamium.projection";
 constexpr const char *kNoFiles = "（没有文件）";
 
@@ -94,6 +94,7 @@ public:
     if (ec) mSelf.getLogger().warn("Cannot create {}: {}", schematicsDir().string(), ec.message());
     std::lock_guard lock(mMutex);
     mSettings = loadSettings(settingsFile());
+    applyFovSource(mSettings);
     mSelf.getLogger().info("Loaded settings; schematics folder: {}", schematicsDir().string());
     return true;
   }
@@ -200,7 +201,9 @@ private:
         .config("lineWidth", "线宽", ConfigType::SliderFloat, std::to_string(s.lineWidth), "1", "6")
         .config("preview", "显示结构预览", ConfigType::Toggle, b(s.preview))
         .config("alignTest", "对齐测试：框出脚下的方块", ConfigType::Toggle, b(s.alignTest))
-        .config("fov", "视野 FOV（读不到游戏的 FOV 时用，和游戏设置一致）", ConfigType::SliderInt,
+        .config("fovSource", "FOV 来源（看左上角“投影候选”）", ConfigType::Radio, std::to_string(s.fovSource),
+                "自动,手动（下面的滑块）,候选1,候选2,候选3,候选4,候选5,候选6")
+        .config("fov", "手动 FOV（纵向，度）", ConfigType::SliderInt,
                 std::to_string(int(std::lround(s.fovY))), "30", "110")
         .config("fovHorizontal", "对不齐时试试：FOV 按水平计算", ConfigType::Toggle, b(s.fovHorizontal))
         .config("flipForward", "对不齐时试试：前后翻转", ConfigType::Toggle, b(s.flipForward))
@@ -257,6 +260,9 @@ private:
       mSettings.flipForward = parseBool(value);
     } else if (key == "debugText") {
       mSettings.debugText = parseBool(value);
+    } else if (key == "fovSource") {
+      if (auto v = parseInt(value)) mSettings.fovSource = std::clamp(*v, 0, 7);
+      applyFovSource(mSettings);
     } else if (key == "fov") {
       if (auto v = parseInt(value)) mSettings.fovY = float(std::clamp(*v, 30, 110));
     } else if (key == "lineWidth") {
@@ -313,6 +319,10 @@ private:
           if (mask) lf.exposed[s.index(x, y, z)] = true;
           if (out.size() < kMaxPreviewCells) out.push_back({x, y, z});
         }
+  }
+
+  static void applyFovSource(const Settings &s) {
+    game::setProjectionChoice(s.fovSource >= 2 ? s.fovSource - 2 : -1);
   }
 
   void notice(std::string text) {
@@ -489,6 +499,13 @@ private:
                     cam.position[2], cam.forward[0], cam.forward[1], cam.forward[2]);
       text(out, x, y, buf, kGrey, 18);
     }
+    if (cam.valid) {
+      if (auto line = game::cameraProjectionCandidates(); !line.empty()) {
+        y += 22;
+        text(out, x, y, line + (s.fovSource == 1 ? "  （现在用手动 FOV " + std::to_string(int(s.fovY)) + "°）" : ""),
+             kGrey, 18);
+      }
+    }
     if (s.debugText && !cam.valid) {
       for (const auto &d : game::cameraProbeDiagnostics()) {
         y += 22;
@@ -521,7 +538,7 @@ private:
     c.useForward = true;
     const double flip = s.flipForward ? -1.0 : 1.0;
     c.forward = {cam.forward[0] * flip, cam.forward[1] * flip, cam.forward[2] * flip};
-    if (cam.fov > 0) { // from the game's projection matrix: vertical
+    if (cam.fov > 0 && s.fovSource != 1) { // from the game's projection matrix: vertical
       c.fovYDeg = cam.fov > 3.2f ? cam.fov : float(cam.fov * 180.0 / 3.14159265358979);
       c.fovHorizontal = false;
     } else {
