@@ -286,7 +286,19 @@ static void testCameraScan() {
   }
 }
 
-int main() {
+static void testSampleFile(const char *dir) {
+  auto s = schematic::loadMcStructure(std::string(dir) + "/test_house.mcstructure");
+  CHECK(s.size.x == 7 && s.size.y == 5 && s.size.z == 7);
+  CHECK(s.palette.size() == 6);
+  CHECK(s.palette[size_t(s.at(0, 0, 0))].name == "minecraft:stone");
+  CHECK(s.palette[size_t(s.at(0, 1, 0))].name == "minecraft:oak_log");
+  CHECK(s.palette[size_t(s.at(3, 1, 0))].isAir()); // door
+  CHECK(s.palette[size_t(s.at(3, 2, 6))].name == "minecraft:glass");
+  CHECK(s.blockCount() == 49 + 49 + 3 * 24 - 2); // floor, roof, walls minus the door
+}
+
+int main(int argc, char **argv) {
+  if (argc > 1) testSampleFile(argv[1]);
   testCameraScan();
   testParse();
   testTransforms();

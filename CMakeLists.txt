@@ -20,7 +20,7 @@ if(NOT ANDROID)
     enable_testing()
     add_executable(lamium_tests tests/Tests.cpp)
     target_link_libraries(lamium_tests PRIVATE lamium_core)
-    add_test(NAME lamium_tests COMMAND lamium_tests)
+    add_test(NAME lamium_tests COMMAND lamium_tests "${CMAKE_CURRENT_LIST_DIR}/tests/data")
     return()
 endif()
 
