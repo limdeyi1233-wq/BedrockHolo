@@ -33,8 +33,9 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.2.5";
+constexpr const char *kVersion = "0.2.6";
 constexpr const char *kModuleId = "lamium.projection";
+constexpr const char *kButtonId = "lamium.projection.toggle";
 constexpr const char *kNoFiles = "（没有文件）";
 
 constexpr std::uint32_t kWhite = 0xFFFFFFFFu;
@@ -114,6 +115,7 @@ public:
   bool disable() {
     mRunning = false;
     if (mWorker.joinable()) mWorker.join();
+    pl::modmenu::unregisterButton(kButtonId);
     pl::modmenu::unregisterModule(kModuleId);
     mSelf.getLogger().info("Disabled");
     return true;
@@ -136,6 +138,8 @@ private:
   std::atomic_bool mRescan{false};
   std::atomic_bool mMoveHere{false};
   std::atomic_bool mDump{false};
+  std::atomic_bool mToggleVisible{false}; // on-screen button pressed
+  bool mButtonShown = false;              // worker thread only
   bool mAutoDumpedMissing = false, mAutoDumpedFound = false; // worker thread only
   std::string mLastDump;                                      // guarded by mMutex
   std::string mNotice; // short message shown on screen, guarded by mMutex
@@ -185,6 +189,9 @@ private:
         .onConfigChanged([](std::string_view id, std::string_view key, std::string_view value) {
           if (id == kModuleId) instance().onConfig(key, value);
         })
+        .config("visible", "显示投影", ConfigType::Toggle, b(p.visible))
+        .config("screenButton", "屏幕上显示“投影”开关按钮", ConfigType::Toggle, b(s.screenButton))
+        .config("showPanel", "显示左上角信息面板", ConfigType::Toggle, b(s.showPanel))
         .config("file", "结构文件", ConfigType::Radio, std::to_string(fileIndex), fileOptions)
         .config("rescan", "重新扫描文件夹", ConfigType::Button)
         .config("x", "位置 X", ConfigType::Text, std::to_string(p.origin.x))
@@ -240,6 +247,12 @@ private:
       if (auto v = parseInt(value)) p.origin.z = *v;
     } else if (key == "rot") {
       if (auto v = parseInt(value)) p.transform.rot = *v & 3;
+    } else if (key == "visible") {
+      p.visible = parseBool(value);
+    } else if (key == "showPanel") {
+      mSettings.showPanel = parseBool(value);
+    } else if (key == "screenButton") {
+      mSettings.screenButton = parseBool(value);
     } else if (key == "mirrorX") {
       p.transform.mirrorX = parseBool(value);
     } else if (key == "mirrorZ") {
@@ -325,6 +338,47 @@ private:
     game::setProjectionChoice(s.fovSource >= 2 ? s.fovSource - 2 : -1);
   }
 
+  void toggleVisible() {
+    bool now;
+    {
+      std::lock_guard lock(mMutex);
+      now = mSettings.placement.visible = !mSettings.placement.visible;
+      saveSettings(settingsFile(), mSettings);
+    }
+    mRescan = true; // refresh the toggle in the menu
+    notice(now ? "投影：显示" : "投影：隐藏");
+  }
+
+  /** Adds or removes the on-screen button to match the setting. */
+  void updateScreenButton() {
+    bool want;
+    {
+      std::lock_guard lock(mMutex);
+      want = mSettings.screenButton;
+    }
+    if (want == mButtonShown) return;
+    if (!want) {
+      pl::modmenu::unregisterButton(kButtonId);
+      mButtonShown = false;
+      return;
+    }
+    mButtonShown = pl::modmenu::ButtonBuilder(kButtonId, "Lamium 投影开关")
+                       .moduleId(kModuleId)
+                       .modId(mSelf.getId())
+                       .label("投影")
+                       .behavior(pl::modmenu::ButtonBehavior::Click)
+                       .stylePreset(pl::modmenu::ButtonStylePreset::Accent)
+                       .onEvent([](std::string_view, pl::modmenu::ButtonEvent e, float) {
+                         if (e == pl::modmenu::ButtonEvent::Click) instance().mToggleVisible = true;
+                       })
+                       .registerButton();
+    if (!mButtonShown) {
+      mSelf.getLogger().warn("Failed to register the on-screen button");
+      std::lock_guard lock(mMutex);
+      mSettings.screenButton = false; // do not retry every frame
+    }
+  }
+
   void notice(std::string text) {
     std::lock_guard lock(mMutex);
     mNotice = std::move(text);
@@ -404,12 +458,15 @@ private:
       }
       if (mMoveHere.exchange(false)) moveToPlayer();
       if (mDump.exchange(false)) dump();
+      if (mToggleVisible.exchange(false)) toggleVisible();
       if (hooked) autoDump();
       if (mRescan.exchange(false)) {
         scanFiles();
-        pl::modmenu::unregisterModule(kModuleId);
+        pl::modmenu::unregisterModule(kModuleId); // also removes the module's on-screen buttons
+        mButtonShown = false;
         registerMenu();
       }
+      updateScreenButton();
       if (mModuleOn) {
         Settings s;
         {
@@ -512,9 +569,11 @@ private:
         text(out, x, y, d, kGrey, 16);
       }
     }
+    std::string activeNotice;
     {
       std::lock_guard lock(mMutex);
       if (!mNotice.empty() && std::chrono::steady_clock::now() < mNoticeUntil) {
+        activeNotice = mNotice;
         y += 26;
         text(out, x, y, mNotice, kYellow, 20);
       }
@@ -524,6 +583,10 @@ private:
       }
     }
     out.front().h = y + 18 - out.front().y;
+    if (!s.showPanel) { // keep only a short notice
+      out.clear();
+      if (!activeNotice.empty()) text(out, 24, 90, activeNotice, kYellow, 22);
+    }
 
     if (cam.valid) drawWorld(out, s, lf, cam, W, H);
     if (s.preview && lf.structure) drawPreview(out, s, lf, t, W, H);
