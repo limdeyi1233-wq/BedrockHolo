@@ -21,6 +21,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <pl/Mod.hpp>
@@ -49,7 +50,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.11.6";
+constexpr const char *kVersion = "0.12.0";
 constexpr const char *kModuleId = "lamium.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -224,7 +225,16 @@ private:
   std::unordered_map<std::string, std::vector<std::string>> mChoiceLabels; // menu choices: key -> labels; mMutex
   std::array<int, 6> mCounts{};                // by CellStatus
   std::unordered_map<std::string, std::int64_t> mMissingNear; // item name -> missing or wrong nearby
-  std::unordered_set<std::uint64_t> mNeedWater;               // packPos of the blocks still without their water
+  std::unordered_set<std::uint64_t> mNeedWater;
+  // 报错模式: each cell's status in the last read pass, and the mistakes seen since; worker thread only.
+  struct Alert {
+    int x, y, z;
+    std::string text;
+    std::chrono::steady_clock::time_point at;
+  };
+  std::unordered_map<std::uint64_t, schematic::CellStatus> mLastStatus;
+  std::shared_ptr<const game::BlockSnapshot> mAlertSnap; // the pass mLastStatus is from
+  std::vector<Alert> mAlerts;               // packPos of the blocks still without their water
   std::unordered_map<std::string, std::string> mIcons;        // block name -> image id ("" = none)
   std::chrono::steady_clock::time_point mIconMissesAt{};      // when the "" entries were made
   int mIconBudget = 0;                                        // new textures loaded per frame
@@ -333,6 +343,8 @@ private:
         {"view", "屏幕上的信息", "showTarget", "准星指向的方块和材质", ConfigType::Toggle, b(s.showTarget), "", "", ""},
         {"view", "屏幕上的信息", "chineseNames", "方块名称用中文", ConfigType::Toggle, b(s.chineseNames), "", "", ""},
         // Building.
+        {"build", "报错模式", "errorAlert", "报错模式", ConfigType::Toggle, b(s.errorAlert), "", "",
+         "打开：放错方块时在屏幕中间提醒，并在世界里闪烁框出那一格；关闭：不提醒"},
         {"build", "半自动", "autoSelect", "自动拿方块", ConfigType::Toggle, b(s.autoSelect), "", "",
          "准星对着要放的格子时，自动把对应方块拿到手上"},
         {"build", "打印机", "printer", "打印机", ConfigType::Toggle, b(s.printer), "", "",
@@ -545,6 +557,10 @@ private:
       mSettings.pasteAir = parseBool(value);
     } else if (key == "chineseNames") {
       mSettings.chineseNames = parseBool(value);
+    } else if (key == "errorAlert") {
+      mSettings.errorAlert = parseBool(value);
+      mNotice = mSettings.errorAlert ? "报错模式已开启：放错方块会提醒" : "报错模式已关闭";
+      mNoticeUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     } else if (key == "showExtra") {
       mSettings.showExtra = parseBool(value);
     } else if (key == "showPanel") {
@@ -1038,6 +1054,7 @@ private:
     mIconBudget = 6;
     if (s.materials && (!mMatModuleOn || mMatSwitchOn) && lf.structure) drawMaterials(out, s, lf, bottom + 10, W, H);
     if (s.showTarget && cam.valid && lf.structure) drawTarget(out, s, lf, cam, W);
+    if (s.errorAlert) drawAlerts(out, W, H);
 
     if (cam.valid) drawWorld(out, s, lf, cam, W, H);
     if (s.preview && lf.structure) drawPreview(out, s, lf, t, W, H);
@@ -1069,6 +1086,14 @@ private:
         if (auto l = proj.segment(e[0], e[1])) line(out, *l, color, width);
     };
 
+    // 报错模式: the cells that just went wrong blink.
+    if (s.errorAlert) {
+      const auto now = std::chrono::steady_clock::now();
+      const bool on = std::fmod(std::chrono::duration<double>(now.time_since_epoch()).count() * 3.0, 1.0) < 0.6;
+      for (const auto &a : mAlerts)
+        if (on && now - a.at < std::chrono::seconds(5))
+          box({a.x - 0.02, a.y - 0.02, a.z - 0.02}, {a.x + 1.02, a.y + 1.02, a.z + 1.02}, kRed, lw + 2);
+    }
     if (s.alignTest) {
       auto f = feetBlock(cam);
       box({double(f.x), double(f.y), double(f.z)}, {f.x + 1.0, f.y + 1.0, f.z + 1.0}, kYellow, lw + 1);
@@ -1564,12 +1589,27 @@ private:
     }
     const auto snap = game::blockSnapshot();
     const auto waterSnap = game::extraSnapshot();
+    // 报错模式: compare each cell with the previous read pass once per pass.
+    if (!s.errorAlert || mLastStatus.size() > 800'000) {
+      mLastStatus.clear();
+      mAlertSnap.reset();
+    }
+    if (!s.errorAlert) mAlerts.clear();
+    const bool alertPass = s.errorAlert && snap && snap != mAlertSnap;
+    if (alertPass) mAlertSnap = snap;
     for (auto &c : mChecks) {
       const auto &want = mExpected[std::size_t(c.palette)];
       if (snap) {
         if (auto it = snap->find(game::packPos(c.x, c.y, c.z)); it != snap->end()) {
           c.status = schematic::compareBlock(want, it->second->name, it->second->states);
           c.worldSolid = !schematic::isReplaceable(it->second->name);
+          if (alertPass) {
+            auto [last, fresh] = mLastStatus.try_emplace(game::packPos(c.x, c.y, c.z), c.status);
+            if (!fresh) {
+              const auto before = std::exchange(last->second, c.status);
+              alertIfWrong(s, c, want, *it->second, before);
+            }
+          }
         }
       }
       if (c.status == schematic::CellStatus::Extra && !s.showExtra) c.status = schematic::CellStatus::Correct;
@@ -1594,6 +1634,58 @@ private:
         if (n) mMissingNear[item] += n;
       }
     }
+  }
+
+  /** 报错模式: a cell that just went wrong (it was empty, or air that should stay air, in the last pass). */
+  void alertIfWrong(const Settings &s, const Check &c, const schematic::BlockSpec &want, const game::BlockInfo &have,
+                    schematic::CellStatus before) {
+    using schematic::CellStatus;
+    std::string what;
+    if (before == CellStatus::Missing && c.status == CellStatus::WrongBlock)
+      what = "放错了：应放 " + shortName(want.name) + "，这里是 " + shortName(have.name);
+    else if (before == CellStatus::Missing && c.status == CellStatus::WrongState && !schematic::isRail(want.name))
+      what = "方向/状态不对：" + shortName(want.name);
+    else if (before == CellStatus::Correct && c.status == CellStatus::Extra && want.isAir())
+      what = "这里应是空气，放了 " + shortName(have.name);
+    if (what.empty()) return;
+    what += "（" + std::to_string(c.x) + ", " + std::to_string(c.y) + ", " + std::to_string(c.z) + "  第 " +
+            std::to_string(c.y - s.placement.origin.y) + " 层）";
+    mAlerts.push_back({c.x, c.y, c.z, std::move(what), std::chrono::steady_clock::now()});
+    if (mAlerts.size() > 16) mAlerts.erase(mAlerts.begin());
+  }
+
+  /** Rough width of a line of text: CJK about a square, the rest about half. */
+  static float textWidth(std::string_view text, float size) {
+    float w = 0;
+    for (std::size_t i = 0; i < text.size(); i++) {
+      const auto ch = static_cast<unsigned char>(text[i]);
+      if (ch < 0x80) w += size * 0.55f;
+      else if ((ch & 0xC0) != 0x80) w += size; // first byte of a multi-byte character
+    }
+    return w;
+  }
+
+  /** 报错模式: the latest mistakes in the middle of the screen, for five seconds. */
+  void drawAlerts(std::vector<DrawCommand> &out, float W, float H) {
+    const auto now = std::chrono::steady_clock::now();
+    std::erase_if(mAlerts, [&](const Alert &a) { return now - a.at > std::chrono::seconds(5); });
+    if (mAlerts.empty()) return;
+    const auto &last = mAlerts.back();
+    const float size = 26;
+    std::string more = mAlerts.size() > 1 ? "还有 " + std::to_string(mAlerts.size() - 1) + " 处放错" : "";
+    const float w = std::max(textWidth(last.text, size), textWidth(more, 20)) + 40;
+    const float x = std::max(12.0f, (W - w) / 2), y = H * 0.30f;
+    DrawCommand bg;
+    bg.type = DrawCommandType::RectFilled;
+    bg.x = x;
+    bg.y = y;
+    bg.w = w;
+    bg.h = more.empty() ? 50 : 76;
+    bg.color = 0xCC400000u;
+    bg.x3 = 10;
+    out.push_back(bg);
+    text(out, x + 20, y + 34, last.text, kWhite, size);
+    if (!more.empty()) text(out, x + 20, y + 62, more, kYellow, 20);
   }
 
   /** The game's Block for each entry of mExpected, once the game's block list has been read. */

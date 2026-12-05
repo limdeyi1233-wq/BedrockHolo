@@ -31,6 +31,7 @@ struct Settings {
   bool gl3d = true;          // draw the textured blocks with OpenGL in the game's frame (falls back to the overlay)
   bool locked = false;      // position, turn, mirrors and file are fixed until unlocked
   bool chineseNames = true; // block names in Chinese (else game ids)
+  bool errorAlert = false;  // 报错模式: say so on screen when a block goes in wrong
   bool showExtra = false;   // mark blocks where the structure wants air (often just terrain)
   // Automatic placing (single-player / worlds hosted on this device).
   bool autoSelect = false;  // C: hold the item for the missing block under the crosshair

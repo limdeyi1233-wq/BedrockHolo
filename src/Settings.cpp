@@ -43,6 +43,7 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.showPanel = j.value("showPanel", s.showPanel);
   s.materials = j.value("materials", s.materials);
   s.showExtra = j.value("showExtra", s.showExtra);
+  s.errorAlert = j.value("errorAlert", s.errorAlert);
   s.chineseNames = j.value("chineseNames", s.chineseNames);
   s.locked = j.value("locked", s.locked);
   s.ghostStyle = std::clamp(j.value("ghostStyle", s.ghostStyle), 0, 1);
@@ -87,6 +88,7 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"showPanel", s.showPanel},
       {"materials", s.materials},
       {"showExtra", s.showExtra},
+      {"errorAlert", s.errorAlert},
       {"chineseNames", s.chineseNames},
       {"locked", s.locked},
       {"ghostStyle", s.ghostStyle},
