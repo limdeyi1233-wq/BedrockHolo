@@ -23,6 +23,7 @@ struct Settings {
   bool debugText = true;
   bool showPanel = true;    // status panel, top-left
   bool materials = true;    // bill of materials under the status panel
+  bool showExtra = false;   // mark blocks where the structure wants air (often just terrain)
 };
 
 Settings loadSettings(const std::filesystem::path &file);

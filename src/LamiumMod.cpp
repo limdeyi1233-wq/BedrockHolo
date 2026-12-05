@@ -37,7 +37,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.4.1";
+constexpr const char *kVersion = "0.4.2";
 constexpr const char *kModuleId = "lamium.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -164,6 +164,7 @@ private:
     std::int32_t palette; // structure palette index
     bool exposed;         // outer cell of the structure
     schematic::CellStatus status;
+    bool worldSolid;      // the world has a real block here (not air, liquid or grass)
   };
   std::string mQueryKey, mExpectedKey;
   std::vector<schematic::BlockSpec> mExpected; // palette with the placement's states
@@ -221,6 +222,7 @@ private:
         })
         .config("preview", "显示右上角结构预览", ConfigType::Toggle, b(s.preview))
         .config("materials", "显示材料清单（跟着分层设置）", ConfigType::Toggle, b(s.materials))
+        .config("showExtra", "标出多余的方块（结构里是空气的位置）", ConfigType::Toggle, b(s.showExtra))
         .config("showPanel", "显示左上角信息面板", ConfigType::Toggle, b(s.showPanel))
         .config("file", "结构文件", ConfigType::Radio, std::to_string(fileIndex), fileOptions)
         .config("rescan", "重新扫描文件夹", ConfigType::Button)
@@ -276,6 +278,8 @@ private:
       if (auto v = parseInt(value)) p.origin.z = *v;
     } else if (key == "rot") {
       if (auto v = parseInt(value)) p.transform.rot = *v & 3;
+    } else if (key == "showExtra") {
+      mSettings.showExtra = parseBool(value);
     } else if (key == "showPanel") {
       mSettings.showPanel = parseBool(value);
     } else if (key == "mirrorX") {
@@ -580,8 +584,8 @@ private:
       } else {
         text(out, x, y,
              "附近 " + std::to_string(s.radius) + " 格：正确 " + n(CellStatus::Correct) + "  缺 " + n(CellStatus::Missing) +
-                 "  放错 " + n(CellStatus::WrongBlock) + "  方向/状态不对 " + n(CellStatus::WrongState) + "  多余 " +
-                 n(CellStatus::Extra),
+                 "  放错 " + n(CellStatus::WrongBlock) + "  方向/状态不对 " + n(CellStatus::WrongState) +
+                 (s.showExtra ? "  多余 " + n(CellStatus::Extra) : std::string()),
              kGreen, 19);
         if (s.debugText) {
           y += 22;
@@ -691,14 +695,23 @@ private:
       std::uint32_t color;
     };
     using schematic::CellStatus;
-    std::unordered_map<std::uint64_t, CellStatus> byPos;
+    std::unordered_map<std::uint64_t, const Check *> byPos;
     byPos.reserve(mChecks.size());
-    for (const auto &c : mChecks) byPos[game::packPos(c.x, c.y, c.z)] = c.status;
+    for (const auto &c : mChecks) byPos[game::packPos(c.x, c.y, c.z)] = &c;
+    auto solidAt = [&](int x, int y, int z) {
+      auto it = byPos.find(game::packPos(x, y, z));
+      return it != byPos.end() && it->second->worldSolid;
+    };
+    // A world block with real blocks on all six sides cannot be seen: not outlined (outlines show through).
+    auto buried = [&](const Check &c) {
+      return c.worldSolid && solidAt(c.x + 1, c.y, c.z) && solidAt(c.x - 1, c.y, c.z) && solidAt(c.x, c.y + 1, c.z) &&
+             solidAt(c.x, c.y - 1, c.z) && solidAt(c.x, c.y, c.z + 1) && solidAt(c.x, c.y, c.z - 1);
+    };
     auto pending = [&](int x, int y, int z) {
       auto it = byPos.find(game::packPos(x, y, z));
       if (it == byPos.end()) return false;
-      return it->second == CellStatus::Missing ||
-             (it->second == CellStatus::Unknown && !mExpected.empty()); // unknown solid cells count as not built
+      return it->second->status == CellStatus::Missing ||
+             (it->second->status == CellStatus::Unknown && !mExpected.empty()); // unknown cells: not built
     };
     const int cx = int(std::floor(cam.position[0])), cy = int(std::floor(cam.position[1])),
               cz = int(std::floor(cam.position[2]));
@@ -709,9 +722,18 @@ private:
       int priority = 1;
       switch (c.status) {
       case CellStatus::Correct: continue;
-      case CellStatus::WrongBlock: color = kWrong, priority = 0; break;
-      case CellStatus::WrongState: color = kState, priority = 0; break;
-      case CellStatus::Extra: color = kExtra, priority = 0; break;
+      case CellStatus::WrongBlock:
+        if (buried(c)) continue;
+        color = kWrong, priority = 0;
+        break;
+      case CellStatus::WrongState:
+        if (buried(c)) continue;
+        color = kState, priority = 0;
+        break;
+      case CellStatus::Extra:
+        if (buried(c)) continue;
+        color = kExtra, priority = 0;
+        break;
       case CellStatus::Missing:
         if (!c.exposed && pending(c.x, c.y - 1, c.z) && p.layerMode != schematic::LayerMode::Single) continue;
         break;
@@ -809,7 +831,7 @@ private:
           if (key != mQueryKey && dx * dx + dy * dy + dz * dz <= RQ * RQ) queries.push_back({x, y, z});
           if (!inRange) continue;
           const bool exposed = lf.exposed.empty() || lf.exposed[st.index(local->x, local->y, local->z)];
-          mChecks.push_back({x, y, z, idx, exposed, schematic::CellStatus::Unknown});
+          mChecks.push_back({x, y, z, idx, exposed, schematic::CellStatus::Unknown, false});
         }
     }
     if (key != mQueryKey) {
@@ -821,10 +843,16 @@ private:
     for (auto &c : mChecks) {
       const auto &want = mExpected[std::size_t(c.palette)];
       if (snap) {
-        if (auto it = snap->find(game::packPos(c.x, c.y, c.z)); it != snap->end())
+        if (auto it = snap->find(game::packPos(c.x, c.y, c.z)); it != snap->end()) {
           c.status = schematic::compareBlock(want, it->second->name, it->second->states);
+          c.worldSolid = !schematic::isReplaceable(it->second->name);
+        }
       }
-      if (want.isAir() && c.status == schematic::CellStatus::Unknown) continue;
+      if (c.status == schematic::CellStatus::Extra && !s.showExtra) c.status = schematic::CellStatus::Correct;
+      if (want.isAir()) { // air cells only count when something is in the way
+        if (c.status == schematic::CellStatus::Extra) mCounts[std::size_t(c.status)]++;
+        continue;
+      }
       mCounts[std::size_t(c.status)]++;
       if (c.status == schematic::CellStatus::Missing || c.status == schematic::CellStatus::WrongBlock) {
         auto [item, n] = schematic::itemFor(want);
