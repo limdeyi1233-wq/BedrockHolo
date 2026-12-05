@@ -33,7 +33,7 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.preview = j.value("preview", s.preview);
   s.maxBoxes = std::clamp(j.value("maxBoxes", s.maxBoxes), 10, 2000);
   s.radius = std::clamp(j.value("radius", s.radius), 2, 64);
-  s.fovY = std::clamp(j.value("fovY", s.fovY), 30.0f, 140.0f);
+  s.fovY = std::clamp(j.value("fovY", s.fovY), 30.0f, 170.0f);
   s.fovSource = std::clamp(j.value("fovSource", s.fovSource), 0, 7);
   s.lineWidth = std::clamp(j.value("lineWidth", s.lineWidth), 1.0f, 8.0f);
   s.fovHorizontal = j.value("fovHorizontal", s.fovHorizontal);

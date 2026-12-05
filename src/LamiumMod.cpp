@@ -33,7 +33,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.2.6";
+constexpr const char *kVersion = "0.2.7";
 constexpr const char *kModuleId = "lamium.projection";
 constexpr const char *kButtonId = "lamium.projection.toggle";
 constexpr const char *kNoFiles = "（没有文件）";
@@ -211,7 +211,7 @@ private:
         .config("fovSource", "FOV 来源（看左上角“投影候选”）", ConfigType::Radio, std::to_string(s.fovSource),
                 "自动,手动（下面的滑块）,候选1,候选2,候选3,候选4,候选5,候选6")
         .config("fov", "手动 FOV（纵向，度）", ConfigType::SliderInt,
-                std::to_string(int(std::lround(s.fovY))), "30", "110")
+                std::to_string(int(std::lround(s.fovY))), "30", "170")
         .config("fovHorizontal", "对不齐时试试：FOV 按水平计算", ConfigType::Toggle, b(s.fovHorizontal))
         .config("flipForward", "对不齐时试试：前后翻转", ConfigType::Toggle, b(s.flipForward))
         .config("debugText", "显示调试信息", ConfigType::Toggle, b(s.debugText))
@@ -277,7 +277,7 @@ private:
       if (auto v = parseInt(value)) mSettings.fovSource = std::clamp(*v, 0, 7);
       applyFovSource(mSettings);
     } else if (key == "fov") {
-      if (auto v = parseInt(value)) mSettings.fovY = float(std::clamp(*v, 30, 110));
+      if (auto v = parseInt(value)) mSettings.fovY = float(std::clamp(*v, 30, 170));
     } else if (key == "lineWidth") {
       mSettings.lineWidth = std::clamp(float(std::atof(std::string(value).c_str())), 1.0f, 8.0f);
     } else {

@@ -173,7 +173,8 @@ bool readProjectionAt(const std::uint8_t *mem, const CameraSource &src, Projecti
 
 /**
  * Reads every candidate and picks one: the menu's choice, or else the first with a fov a player can set
- * (the game also keeps matrices for other views, such as a very wide one). False when none is usable.
+ * (the first plausible one: with the FOV slider at 110 the world matrix reads about 130 degrees vertically).
+ * False when none is usable.
  */
 bool readProjection(const std::uint8_t *mem, ProjectionInfo &out) {
   gProjFov.assign(gProjCands.size(), 0.0f);
@@ -193,7 +194,7 @@ bool readProjection(const std::uint8_t *mem, ProjectionInfo &out) {
     if (std::size_t(choice) < gProjCands.size() && gProjFov[std::size_t(choice)] > 0) pick = choice;
   } else {
     for (std::size_t i = 0; i < gProjCands.size() && pick < 0; i++)
-      if (gProjFov[i] >= 20.0f && gProjFov[i] <= 120.0f) pick = int(i);
+      if (gProjFov[i] >= 20.0f && gProjFov[i] <= 170.0f) pick = int(i);
   }
   if (pick < 0) return true; // matrices are there, none chosen: fov comes from the menu slider
   gProjection = gProjCands[std::size_t(pick)];
