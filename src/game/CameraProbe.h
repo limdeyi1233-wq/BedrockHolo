@@ -22,6 +22,16 @@ bool installCameraProbe(std::string &status);
 /** Latest camera; valid == false until a camera has been found. */
 CameraState latestCamera();
 
+struct CameraProbeInfo {
+  bool installed = false;
+  bool inWorld = false;
+  bool cameraFound = false;
+  std::uint64_t frames = 0;
+  std::uint64_t scans = 0;
+};
+
+CameraProbeInfo cameraProbeInfo();
+
 /** One-line status for the overlay. */
 std::string cameraProbeStatus();
 

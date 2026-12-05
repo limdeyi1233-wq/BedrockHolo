@@ -33,7 +33,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.2.2";
+constexpr const char *kVersion = "0.2.3";
 constexpr const char *kModuleId = "lamium.projection";
 constexpr const char *kNoFiles = "（没有文件）";
 
@@ -135,6 +135,8 @@ private:
   std::atomic_bool mRescan{false};
   std::atomic_bool mMoveHere{false};
   std::atomic_bool mDump{false};
+  bool mAutoDumpedMissing = false, mAutoDumpedFound = false; // worker thread only
+  std::string mLastDump;                                      // guarded by mMutex
   std::string mNotice; // short message shown on screen, guarded by mMutex
   std::chrono::steady_clock::time_point mNoticeUntil{};
   std::thread mWorker;
@@ -202,10 +204,12 @@ private:
         .config("flipForward", "对不齐时试试：前后翻转", ConfigType::Toggle, b(s.flipForward))
         .config("debugText", "显示调试信息", ConfigType::Toggle, b(s.debugText))
         .config("dump", "导出调试数据（发给开发者）", ConfigType::Button)
+        .config("dumpToggle", "按钮没反应时：拨一下这个开关也会导出", ConfigType::Toggle, "false")
         .registerModule();
   }
 
   void onConfig(std::string_view key, std::string_view value) {
+    mSelf.getLogger().info("Config {} = {}", key, value);
     if (key == "rescan") {
       mRescan = true; // re-registering from inside the callback is unsafe; the worker does it
       return;
@@ -214,8 +218,9 @@ private:
       mMoveHere = true;
       return;
     }
-    if (key == "dump") {
+    if (key == "dump" || key == "dumpToggle") {
       mDump = true;
+      notice("正在导出调试数据…");
       return;
     }
     std::lock_guard lock(mMutex);
@@ -338,8 +343,8 @@ private:
     auto stamp = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     const std::string name = "camera-" + std::to_string(stamp) + ".txt";
     // The mod folder always works; Download is easier to find but may be refused by Android.
-    const std::filesystem::path places[] = {std::filesystem::path("/storage/emulated/0/Download/LamiumProjection") / name,
-                                            mSelf.getDataDir() / "debug" / name};
+    const std::filesystem::path places[] = {mSelf.getDataDir() / "debug" / name,
+                                            std::filesystem::path("/storage/emulated/0/Download/LamiumProjection") / name};
     std::string written, lastError;
     for (const auto &file : places) {
       std::string error;
@@ -352,6 +357,23 @@ private:
       }
     }
     notice(written.empty() ? "导出失败：" + lastError : "已导出：" + written);
+    if (!written.empty()) {
+      std::lock_guard lock(mMutex);
+      mLastDump = written;
+    }
+  }
+
+  /** Writes the debug file by itself, once when the camera is not found and once when it is. */
+  void autoDump() {
+    const auto info = game::cameraProbeInfo();
+    if (!info.inWorld) return;
+    if (!info.cameraFound && info.scans >= 3 && !mAutoDumpedMissing) {
+      mAutoDumpedMissing = true;
+      dump();
+    } else if (info.cameraFound && !mAutoDumpedFound) {
+      mAutoDumpedFound = true;
+      dump();
+    }
   }
 
   void workerLoop() {
@@ -368,6 +390,7 @@ private:
       }
       if (mMoveHere.exchange(false)) moveToPlayer();
       if (mDump.exchange(false)) dump();
+      if (hooked) autoDump();
       if (mRescan.exchange(false)) {
         scanFiles();
         pl::modmenu::unregisterModule(kModuleId);
@@ -413,11 +436,6 @@ private:
     out.push_back(std::move(c));
   }
 
-  static float y0Panel(const Settings &s) {
-    const bool diag = s.debugText && !game::latestCamera().valid;
-    return diag ? 200.0f + 22.0f * float(game::cameraProbeDiagnostics().size()) : 200.0f;
-  }
-
   std::vector<DrawCommand> buildFrame(const Settings &s, const LoadedFile &lf, double t) {
     std::vector<DrawCommand> out;
     const auto surface = pl::modmenu::getHudSurfaceSize();
@@ -431,7 +449,7 @@ private:
     bg.x = 12;
     bg.y = 56;
     bg.w = std::min(W * 0.6f, 1000.0f);
-    bg.h = y0Panel(s);
+    bg.h = 0; // set once the text is laid out
     bg.color = kPanelBg;
     bg.x3 = 10;
     out.push_back(bg);
@@ -479,7 +497,12 @@ private:
         y += 26;
         text(out, x, y, mNotice, kYellow, 20);
       }
+      if (!mLastDump.empty() && (s.debugText || !cam.valid)) {
+        y += 24;
+        text(out, x, y, "调试文件：" + mLastDump, kGrey, 16);
+      }
     }
+    out.front().h = y + 18 - out.front().y;
 
     if (cam.valid) drawWorld(out, s, lf, cam, W, H);
     if (s.preview && lf.structure) drawPreview(out, s, lf, t, W, H);

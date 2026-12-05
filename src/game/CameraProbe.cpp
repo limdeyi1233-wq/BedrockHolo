@@ -1,12 +1,13 @@
 #include "game/CameraProbe.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
-#include <algorithm>
 #include <fstream>
 #include <mutex>
+#include <unordered_set>
 #include <vector>
 
 #include <pl/memory/Hook.hpp>
@@ -21,33 +22,90 @@ namespace {
 // LevelRendererPlayer primary vtable slots (Itanium ABI: two destructor slots first).
 constexpr std::size_t kSlotGetCameraType = 2; // returns a constant
 constexpr std::size_t kSlotFrameUpdate = 8;
-constexpr std::size_t kScanBytes = 0x8000;
+constexpr std::size_t kScanBytes = 0x8000;      // of the renderer object itself
+constexpr std::size_t kPointeeBytes = 0x1000;   // of each object it points to
+constexpr std::size_t kMaxPointees = 1024;
+constexpr std::uint64_t kRescanFrames = 30;
 
 using FrameUpdateFn = void (*)(void *self, void *ctx);
+
+/** Android heap pointers carry a tag in the top byte (TBI / MTE); /proc/self/maps lists untagged addresses. */
+std::uintptr_t untag(std::uintptr_t p) { return p & 0x00FFFFFFFFFFFFFFull; }
+
+/** Readable ranges of the process, from /proc/self/maps. */
+struct ReadableMap {
+  std::vector<std::pair<std::uintptr_t, std::uintptr_t>> ranges; // sorted, merged
+
+  void load() {
+    ranges.clear();
+    FILE *f = std::fopen("/proc/self/maps", "re");
+    if (!f) return;
+    char line[512];
+    while (std::fgets(line, sizeof(line), f)) {
+      std::uintptr_t lo = 0, hi = 0;
+      char perms[5] = {};
+      if (std::sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %4s", &lo, &hi, perms) != 3) continue;
+      if (perms[0] != 'r') continue;
+      // Skip device mappings (GPU buffers etc.), where reads can fault or have side effects.
+      if (std::strstr(line, "/dev/") && !std::strstr(line, "/dev/ashmem")) continue;
+      if (std::strstr(line, "[vvar") || std::strstr(line, "[vsyscall")) continue;
+      if (!ranges.empty() && ranges.back().second == lo) ranges.back().second = hi;
+      else ranges.emplace_back(lo, hi);
+    }
+    std::fclose(f);
+  }
+
+  /** Contiguous readable bytes from addr, at most want. */
+  [[nodiscard]] std::size_t span(std::uintptr_t addr, std::size_t want) const {
+    addr = untag(addr);
+    auto it = std::upper_bound(ranges.begin(), ranges.end(), addr,
+                               [](std::uintptr_t a, const auto &r) { return a < r.first; });
+    if (it == ranges.begin()) return 0;
+    --it;
+    if (addr >= it->second) return 0;
+    return std::min<std::size_t>(it->second - addr, want);
+  }
+};
+
+/** Where the camera block lives: in the renderer object, or in an object one of its fields points to. */
+struct CameraSource {
+  bool found = false;
+  bool viaPointer = false;
+  std::size_t pointerOffset = 0; // field of the renderer holding the pointer
+  std::size_t offset = 0;        // of the block, in the object it is found in
+};
 
 std::mutex gMutex;
 FrameUpdateFn gOriginal = nullptr;
 bool gInstalled = false;
 std::string gStatus = "等待游戏加载";
 std::uintptr_t gModuleBase = 0, gVtable = 0, gTarget = 0;
+std::uintptr_t gModuleLo = 0, gModuleHi = 0;
 
 // Written on the render thread, read elsewhere under gMutex.
 void *gSelf = nullptr;
-std::size_t gRegionLen = 0;       // readable bytes from gSelf
-std::size_t gCameraOffset = SIZE_MAX;
+std::size_t gRegionLen = 0; // readable bytes from gSelf
+CameraSource gSource;
 std::vector<CameraBlock> gCandidates;
 CameraState gCamera;
 std::uint64_t gFrames = 0;
 std::uint64_t gLastScanFrame = 0;
+std::uint64_t gScans = 0;
 std::vector<std::string> gDiagnostics;
+std::string gPointerReport; // for the dump file
+ReadableMap gMap;
 
-void buildDiagnostics(const std::uint8_t *mem, std::size_t len) {
+void buildDiagnostics(const std::uint8_t *mem, std::size_t len, std::size_t pointers, std::size_t pointerBytes,
+                      std::size_t pointerTriples) {
   gDiagnostics.clear();
   char buf[256];
   auto triples = scanOrthonormalTriples(mem, len, 6);
   auto mats = scanRotationMatrices(mem, len, 4);
   std::snprintf(buf, sizeof(buf), "诊断：对象 %p，可读 %zu 字节，正交向量组 %zu 个，旋转矩阵 %zu 个", static_cast<const void *>(mem), len,
                 triples.size(), mats.size());
+  gDiagnostics.emplace_back(buf);
+  std::snprintf(buf, sizeof(buf), "指针 %zu 个，扫描 %zu KB，其中正交向量组 %zu 个，第 %" PRIu64 " 次扫描", pointers,
+                pointerBytes / 1024, pointerTriples, gScans);
   gDiagnostics.emplace_back(buf);
   for (auto off : triples) {
     float f[13]{};
@@ -65,29 +123,74 @@ void buildDiagnostics(const std::uint8_t *mem, std::size_t len) {
   }
 }
 
-/**
- * Readable bytes from addr up to `want`, using /proc/self/maps.
- * Android heap pointers carry a tag in the top byte (TBI / MTE); /proc/self/maps lists untagged addresses.
- */
-std::size_t readableFrom(std::uintptr_t addr, std::size_t want) {
-  addr &= 0x00FFFFFFFFFFFFFFull;
-  FILE *f = std::fopen("/proc/self/maps", "re");
-  if (!f) return 0;
-  char line[512];
-  std::size_t total = 0;
-  std::uintptr_t cursor = addr;
-  while (std::fgets(line, sizeof(line), f)) {
-    std::uintptr_t lo = 0, hi = 0;
-    char perms[5] = {};
-    if (std::sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %4s", &lo, &hi, perms) != 3) continue;
-    if (cursor < lo || cursor >= hi) continue;
-    if (perms[0] != 'r') break;
-    total += hi - cursor;
-    cursor = hi;
-    if (total >= want) break;
+/** Object pointed to by the renderer's field at fieldOffset, and how much of it is readable. */
+const std::uint8_t *pointee(const std::uint8_t *mem, std::size_t len, std::size_t fieldOffset, std::size_t &outLen) {
+  outLen = 0;
+  if (fieldOffset + 8 > len) return nullptr;
+  std::uintptr_t p;
+  std::memcpy(&p, mem + fieldOffset, 8);
+  const auto u = untag(p);
+  if (u < 0x10000 || (u & 7) != 0) return nullptr;
+  if (u >= gModuleLo && u < gModuleHi) return nullptr; // vtables, statics of the game library
+  outLen = gMap.span(p, kPointeeBytes);
+  return outLen >= 64 ? reinterpret_cast<const std::uint8_t *>(p) : nullptr;
+}
+
+bool readSource(const std::uint8_t *mem, CameraBlock &b) {
+  if (!gSource.found) return false;
+  if (!gSource.viaPointer) return readCameraBlock(mem, gRegionLen, gSource.offset, b);
+  std::size_t plen = 0;
+  const auto *obj = pointee(mem, gRegionLen, gSource.pointerOffset, plen);
+  // The pointer may have changed since the scan; only trust readable memory.
+  if (!obj) return false;
+  plen = gMap.span(reinterpret_cast<std::uintptr_t>(obj), kPointeeBytes);
+  return readCameraBlock(obj, plen, gSource.offset, b);
+}
+
+/** Full search: the renderer object, then every object one of its fields points to. */
+void scan(const std::uint8_t *mem) {
+  gScans++;
+  gMap.load();
+  gRegionLen = gMap.span(reinterpret_cast<std::uintptr_t>(mem), kScanBytes);
+  gCandidates = scanCameraBlocks(mem, gRegionLen);
+  gPointerReport.clear();
+  if (!gCandidates.empty()) {
+    gSource = {true, false, 0, gCandidates.front().offset};
+    gDiagnostics.clear();
+    return;
   }
-  std::fclose(f);
-  return std::min(total, want);
+  std::size_t pointers = 0, bytes = 0, triplesTotal = 0;
+  std::unordered_set<std::uintptr_t> seen;
+  char buf[256];
+  for (std::size_t off = 0; off + 8 <= gRegionLen && pointers < kMaxPointees; off += 8) {
+    std::size_t plen = 0;
+    const auto *obj = pointee(mem, gRegionLen, off, plen);
+    if (!obj || !seen.insert(untag(reinterpret_cast<std::uintptr_t>(obj))).second) continue;
+    pointers++;
+    bytes += plen;
+    auto blocks = scanCameraBlocks(obj, plen);
+    auto triples = scanOrthonormalTriples(obj, plen, 4);
+    triplesTotal += triples.size();
+    if (!triples.empty() || !blocks.empty()) {
+      std::snprintf(buf, sizeof(buf), "ptr +0x%zx -> %p (%zu bytes): %zu camera blocks, triples at", off,
+                    static_cast<const void *>(obj), plen, blocks.size());
+      gPointerReport += buf;
+      for (auto t : triples) {
+        float f[13]{};
+        std::memcpy(f, obj + t, std::min(sizeof(f), plen - t));
+        std::snprintf(buf, sizeof(buf), " +0x%zx[%.3f %.3f %.3f|%.3f %.3f %.3f|%.3f %.3f %.3f|%.2f %.2f %.2f %.3f]", t,
+                      f[0], f[1], f[2], f[3], f[4], f[5], f[6], f[7], f[8], f[9], f[10], f[11], f[12]);
+        gPointerReport += buf;
+      }
+      gPointerReport += '\n';
+    }
+    if (!blocks.empty() && gCandidates.empty()) {
+      gCandidates = blocks;
+      gSource = {true, true, off, blocks.front().offset};
+    }
+  }
+  if (gSource.found) gDiagnostics.clear();
+  else buildDiagnostics(mem, gRegionLen, pointers, bytes, triplesTotal);
 }
 
 void onFrame(void *self) {
@@ -95,29 +198,20 @@ void onFrame(void *self) {
   gFrames++;
   if (self != gSelf) {
     gSelf = self;
-    gRegionLen = readableFrom(reinterpret_cast<std::uintptr_t>(self), kScanBytes);
-    gCameraOffset = SIZE_MAX;
+    gSource = {};
     gLastScanFrame = 0;
+    gMap.load();
+    gRegionLen = gMap.span(reinterpret_cast<std::uintptr_t>(self), kScanBytes);
   }
   const auto *mem = static_cast<const std::uint8_t *>(self);
   CameraBlock b;
-  if (gCameraOffset != SIZE_MAX && readCameraBlock(mem, gRegionLen, gCameraOffset, b)) {
-    // fall through to publish
-  } else {
-    if (gFrames - gLastScanFrame < 30 && gLastScanFrame != 0) {
-      gCamera.valid = false;
-      return;
-    }
+  if (!readSource(mem, b)) {
+    gSource.found = false;
+    gCamera.valid = false;
+    if (gLastScanFrame != 0 && gFrames - gLastScanFrame < kRescanFrames) return;
     gLastScanFrame = gFrames;
-    gCandidates = scanCameraBlocks(mem, gRegionLen);
-    if (gCandidates.empty()) {
-      gCamera.valid = false;
-      buildDiagnostics(mem, gRegionLen);
-      return;
-    }
-    gDiagnostics.clear();
-    b = gCandidates.front();
-    gCameraOffset = b.offset;
+    scan(mem);
+    if (!readSource(mem, b)) return;
   }
   gCamera.valid = true;
   std::memcpy(gCamera.position, b.position, 12);
@@ -150,6 +244,12 @@ bool installCameraProbe(std::string &status) {
     return false;
   }
   gModuleBase = mod->base();
+  gModuleLo = UINTPTR_MAX;
+  gModuleHi = 0;
+  for (const auto &s : mod->segments()) {
+    gModuleLo = std::min(gModuleLo, s.start);
+    gModuleHi = std::max(gModuleHi, s.start + s.size);
+  }
   gVtable = mod->findVtable("LevelRendererPlayer");
   if (!gVtable) {
     status = gStatus = "找不到 LevelRendererPlayer（游戏版本不支持？）";
@@ -184,14 +284,23 @@ CameraState latestCamera() {
   return gCamera;
 }
 
+CameraProbeInfo cameraProbeInfo() {
+  std::lock_guard lock(gMutex);
+  return {gInstalled, gSelf != nullptr, gCamera.valid, gFrames, gScans};
+}
+
 std::string cameraProbeStatus() {
   std::lock_guard lock(gMutex);
   if (!gInstalled) return gStatus;
   if (!gSelf) return "已挂钩，等待进入世界";
-  if (!gCamera.valid) return "已进入世界，但没找到相机数据（请导出调试数据）";
-  char buf[160];
-  std::snprintf(buf, sizeof(buf), "相机 +0x%zx  帧 %" PRIu64 "  FOV %.3f  宽高比 %.3f", gCameraOffset, gFrames,
-                gCamera.fov, gCamera.aspect);
+  if (!gCamera.valid) return "已进入世界，但没找到相机数据（会自动导出调试数据）";
+  char buf[200];
+  if (gSource.viaPointer)
+    std::snprintf(buf, sizeof(buf), "相机 [+0x%zx]+0x%zx  帧 %" PRIu64 "  FOV %.3f  宽高比 %.3f", gSource.pointerOffset,
+                  gSource.offset, gFrames, gCamera.fov, gCamera.aspect);
+  else
+    std::snprintf(buf, sizeof(buf), "相机 +0x%zx  帧 %" PRIu64 "  FOV %.3f  宽高比 %.3f", gSource.offset, gFrames,
+                  gCamera.fov, gCamera.aspect);
   return buf;
 }
 
@@ -208,9 +317,10 @@ bool dumpCameraProbe(const std::filesystem::path &file, std::string &error) {
     char buf[512];
     std::snprintf(buf, sizeof(buf),
                   "module_base=0x%" PRIxPTR "\nvtable=0x%" PRIxPTR " (+0x%" PRIxPTR ")\nframeUpdate=0x%" PRIxPTR
-                  " (+0x%" PRIxPTR ")\nself=%p\nregion=0x%zx\nframes=%" PRIu64 "\ncamera_offset=0x%zx\n",
+                  " (+0x%" PRIxPTR ")\nself=%p\nregion=0x%zx\nframes=%" PRIu64 "\nscans=%" PRIu64
+                  "\ncamera_found=%d via_pointer=%d pointer_offset=0x%zx offset=0x%zx\n",
                   gModuleBase, gVtable, gVtable - gModuleBase, gTarget, gTarget - gModuleBase, gSelf, gRegionLen,
-                  gFrames, gCameraOffset == SIZE_MAX ? std::size_t(0) : gCameraOffset);
+                  gFrames, gScans, int(gSource.found), int(gSource.viaPointer), gSource.pointerOffset, gSource.offset);
     header = buf;
     for (const auto &c : gCandidates) {
       std::snprintf(buf, sizeof(buf),
@@ -221,6 +331,8 @@ bool dumpCameraProbe(const std::filesystem::path &file, std::string &error) {
                     c.zFar);
       header += buf;
     }
+    for (const auto &d : gDiagnostics) header += d + "\n";
+    header += gPointerReport;
     if (!gSelf) {
       error = "还没进入世界";
       return false;
@@ -245,7 +357,12 @@ bool dumpCameraProbe(const std::filesystem::path &file, std::string &error) {
                   f[1], f[2], f[3], q[0], q[1]);
     out << line;
   }
-  return bool(out);
+  out.flush();
+  if (!out) {
+    error = "写入出错 " + file.string();
+    return false;
+  }
+  return true;
 }
 
 } // namespace lamium::game
