@@ -8,18 +8,13 @@
 #include <unordered_map>
 #include <vector>
 
+#include "game/BlockTag.h"
 #include "schematic/McStructure.h"
 #include "schematic/Placement.h"
 
 namespace lamium::game {
 
 class ReadableMap;
-
-/** A block as the game describes it: full name and states, from its serialization tag. */
-struct BlockInfo {
-  std::string name; // "minecraft:oak_stairs"
-  schematic::StateMap states;
-};
 
 inline std::uint64_t packPos(int x, int y, int z) {
   return (std::uint64_t(std::uint32_t(x + (1 << 25)) & 0x3FFFFFF) << 38) |

@@ -12,10 +12,12 @@ add_library(lamium_core STATIC
     src/schematic/Placement.cpp
     src/schematic/Materials.cpp
     src/schematic/Names.cpp
+    src/schematic/PaletteIndex.cpp
     src/schematic/Verify.cpp
     src/render/Projection.cpp
     src/game/CameraScan.cpp
     src/game/Memory.cpp
+    src/game/BlockTag.cpp
     src/assets/Zip.cpp
     src/assets/BrArchive.cpp
     src/assets/Image.cpp)
@@ -58,6 +60,7 @@ add_library(lamium_projection SHARED
     src/game/GameModule.cpp
     src/game/CameraProbe.cpp
     src/game/BlockReader.cpp
+    src/game/ServerBridge.cpp
     src/game/Textures.cpp)
 target_include_directories(lamium_projection PRIVATE src "${PRELOADER_ANDROID_ROOT}/include")
 target_link_libraries(lamium_projection PRIVATE lamium_core preloader nlohmann_json::nlohmann_json fmt::fmt ${LOG_LIB})

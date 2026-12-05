@@ -1,6 +1,7 @@
 #include "schematic/Materials.h"
 
 #include <algorithm>
+#include <string_view>
 #include <unordered_map>
 
 namespace lamium::schematic {
@@ -34,6 +35,63 @@ std::pair<std::string, int> itemFor(const BlockSpec &b) {
     return {name, 2};
   }
   return {name, 1};
+}
+
+std::pair<std::string, int> heldItemFor(const BlockSpec &b) {
+  auto [name, n] = itemFor(b);
+  if (name.empty()) return {name, n};
+  constexpr std::string_view kNs = "minecraft:";
+  if (name.compare(0, kNs.size(), kNs) != 0) return {name, n};
+  std::string id = name.substr(kNs.size());
+  static const std::unordered_map<std::string_view, std::string_view> kItems = {
+      {"redstone_wire", "redstone"},
+      {"unpowered_repeater", "repeater"},
+      {"powered_repeater", "repeater"},
+      {"unpowered_comparator", "comparator"},
+      {"powered_comparator", "comparator"},
+      {"lit_redstone_lamp", "redstone_lamp"},
+      {"unlit_redstone_torch", "redstone_torch"},
+      {"lit_furnace", "furnace"},
+      {"lit_blast_furnace", "blast_furnace"},
+      {"lit_smoker", "smoker"},
+      {"lit_redstone_ore", "redstone_ore"},
+      {"lit_deepslate_redstone_ore", "deepslate_redstone_ore"},
+      {"daylight_detector_inverted", "daylight_detector"},
+      {"tripwire", "string"},
+      {"wheat", "wheat_seeds"},
+      {"carrots", "carrot"},
+      {"potatoes", "potato"},
+      {"beetroot", "beetroot_seeds"},
+      {"pumpkin_stem", "pumpkin_seeds"},
+      {"melon_stem", "melon_seeds"},
+      {"cocoa", "cocoa_beans"},
+      {"sweet_berry_bush", "sweet_berries"},
+      {"cave_vines", "glow_berries"},
+      {"cave_vines_head_with_berries", "glow_berries"},
+      {"cave_vines_body_with_berries", "glow_berries"},
+      {"bamboo_sapling", "bamboo"},
+      {"pitcher_crop", "pitcher_pod"},
+      {"torchflower_crop", "torchflower_seeds"},
+      {"standing_sign", "oak_sign"},
+      {"wall_sign", "oak_sign"},
+      {"standing_banner", "banner"},
+      {"wall_banner", "banner"},
+      {"lava_cauldron", "cauldron"},
+      {"powder_snow", "powder_snow_bucket"},
+  };
+  static const std::string_view kNone[] = {
+      "water", "flowing_water", "lava", "flowing_lava", "fire", "soul_fire", "portal", "end_portal",
+      "end_gateway", "piston_arm_collision", "sticky_piston_arm_collision", "moving_block", "bubble_column",
+      "frosted_ice", "light_block", "barrier", "structure_void", "air"};
+  for (auto k : kNone)
+    if (id == k) return {{}, 0};
+  if (auto it = kItems.find(id); it != kItems.end()) return {std::string(kNs) + std::string(it->second), n};
+  // spruce_standing_sign / spruce_wall_sign -> spruce_sign (hanging signs keep their name)
+  for (std::string_view suffix : {std::string_view("_standing_sign"), std::string_view("_wall_sign")})
+    if (id.size() > suffix.size() && id.compare(id.size() - suffix.size(), suffix.size(), suffix) == 0 &&
+        id.find("hanging") == std::string::npos)
+      return {std::string(kNs) + id.substr(0, id.size() - suffix.size()) + "_sign", n};
+  return {name, n};
 }
 
 std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMax) {

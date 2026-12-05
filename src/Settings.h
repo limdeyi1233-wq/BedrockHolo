@@ -30,6 +30,12 @@ struct Settings {
   bool locked = false;      // position, turn, mirrors and file are fixed until unlocked
   bool chineseNames = true; // block names in Chinese (else game ids)
   bool showExtra = false;   // mark blocks where the structure wants air (often just terrain)
+  // Automatic placing (single-player / worlds hosted on this device).
+  bool autoSelect = false;  // C: hold the item for the missing block under the crosshair
+  bool printer = false;     // B: place missing blocks within reach with items from the inventory
+  int printerSpeed = 8;     // blocks per second
+  float reach = 4.5f;       // printer reach from the eye, blocks
+  bool pasteAir = false;    // A: also clear cells the structure keeps empty
 };
 
 Settings loadSettings(const std::filesystem::path &file);

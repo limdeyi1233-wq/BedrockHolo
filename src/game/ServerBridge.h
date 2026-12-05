@@ -1,0 +1,61 @@
+// Places blocks and changes the held item through the game's own server objects. Works in single-player
+// and in worlds hosted on this device, where the server runs in the same process: hooks
+// ServerPlayer::normalTick and does its work on the server thread, after the player's tick.
+#pragma once
+
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "schematic/PaletteIndex.h"
+
+namespace lamium::game::server {
+
+/** Worker thread, repeatedly until it returns true (hooked, or given up: see statusLine). */
+bool install(std::string &status);
+
+struct PlaceOp {
+  int x = 0, y = 0, z = 0;
+  std::uintptr_t block = 0; // the game's Block, from palette()
+};
+
+struct PrintOp {
+  PlaceOp place;
+  std::string item; // "minecraft:stone": taken from the inventory
+  int count = 1;    // a double slab takes two
+  bool hasCompanion = false;
+  PlaceOp companion; // upper half of a door / tall plant, head of a bed: placed with it, no item taken
+};
+
+/** The game's blocks by name and states; null until a local world was entered and read (worker thread). */
+std::shared_ptr<const schematic::PaletteIndex> palette();
+
+/** Worker thread, every frame: reads the game's block list once the server side has found it. */
+void workerUpdate();
+
+/** A: places every op, a few thousand per tick, retrying ones in chunks that are not loaded yet. */
+void startPaste(std::vector<PlaceOp> ops);
+void stopPaste();
+
+/** B: places planned cells near the player with items from the inventory. */
+void setPrinter(bool on, int blocksPerSecond);
+void setPrinterPlan(std::vector<PrintOp> ops);
+
+/** C: puts this item in the hand (from the hotbar, or swapped in from the inventory) when it changes. */
+void setAutoSelect(bool on);
+void setWantedItem(const std::string &item);
+
+/** Whether any feature is wanted: the server side only looks for the game objects then. */
+void setActive(bool active);
+
+/** Whether the local server ticked in the last two seconds. */
+bool inLocalWorld();
+
+/** One or two short lines for the overlay. */
+std::vector<std::string> statusLines();
+
+/** Text for the debug dump. */
+std::string report();
+
+} // namespace lamium::game::server

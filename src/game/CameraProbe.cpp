@@ -16,6 +16,7 @@
 #include "game/CameraScan.h"
 #include "game/Memory.h"
 #include "game/GameModule.h"
+#include "game/ServerBridge.h"
 #include "game/Textures.h"
 
 namespace lamium::game {
@@ -441,6 +442,7 @@ bool dumpCameraProbe(const std::filesystem::path &file, std::string &error) {
     for (const auto &d : gDiagnostics) header += d + "\n";
     header += blockReaderReport();
     header += texturesReport();
+    header += server::report();
     header += gPointerReport;
     if (!gSelf) {
       error = "还没进入世界";

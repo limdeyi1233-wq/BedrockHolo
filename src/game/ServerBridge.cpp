@@ -1,0 +1,855 @@
+#include "game/ServerBridge.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cinttypes>
+#include <cstdio>
+#include <cstring>
+#include <mutex>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+
+#include <pl/memory/Hook.hpp>
+
+#include "game/BlockTag.h"
+#include "game/GameModule.h"
+#include "game/Memory.h"
+
+namespace lamium::game::server {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+// Virtual slots (Itanium ABI: the two destructors come first). Each one used is checked against its code.
+constexpr std::size_t kSlotNormalTick = 25;     // ServerPlayer::normalTick(): hooked
+constexpr std::size_t kSlotSendInventory = 164; // ServerPlayer::sendInventory(bool shouldSelectSlot)
+constexpr std::size_t kSlotSendSelected = 226;  // sends the selected hotbar slot to the client
+constexpr std::size_t kSlotGetBlock = 2;        // BlockSource::getBlock(BlockPos const&) const
+constexpr std::size_t kSlotSetBlock = 31;       // setBlock(pos, block, flags, syncMsg, changeContext)
+constexpr std::size_t kSlotRemoveBlock = 33;    // removeBlock(pos, ctx): setBlock(pos, air, 3, null, ctx)
+constexpr std::size_t kSlotMinHeight = 34, kSlotMaxHeight = 35;
+constexpr std::size_t kSlotSetNull = 5; // ItemStack::setNull(std::optional<std::string>)
+constexpr std::size_t kSlotIsValid = 6; // ItemStack::operator bool: reads mValid and mItem
+
+constexpr int kFlagsPaste = 2; // network only: no neighbour updates, like a structure block
+constexpr int kFlagsPrint = 3; // neighbours and network, like a player placing
+constexpr int kInventorySlots = 36, kHotbarSlots = 9;
+constexpr std::size_t kPlayerScan = 0x1800, kObjectScan = 0x1000;
+
+// AArch64 encodings.
+constexpr std::uint32_t kRet = 0xD65F03C0;
+constexpr std::uint32_t kLdr64 = 0xF9400000, kLdr32 = 0xB9400000, kLdrh = 0x79400000, kLdrb = 0x39400000;
+constexpr std::uint32_t kMovX6X5 = 0xAA0503E6;       // mov x6, x5
+constexpr std::uint32_t kMovW3_1 = 0x52800023;       // mov w3, #1
+constexpr std::uint32_t kMovW3_3 = 0x52800063;       // mov w3, #3
+constexpr std::uint32_t kLdrX6SetBlock = 0xF9407D06; // ldr x6, [x8, #0xf8]: slot 31
+constexpr std::uint32_t kLdrbW8X1_18 = 0x39406028;   // ldrb w8, [x1, #0x18]: optional<string> engaged flag
+
+struct BlockPos {
+  int x, y, z;
+};
+using TickFn = void (*)(void *);
+using GetBlockFn = const void *(*)(void *source, const BlockPos *pos);
+using SetBlockFn = bool (*)(void *source, const BlockPos *pos, const void *block, int flags, const void *syncMsg,
+                            const void *context);
+using SendInventoryFn = void (*)(void *player, bool shouldSelectSlot);
+using SendSelectedFn = void (*)(void *player);
+using SetNullFn = void (*)(void *stack, void *optionalReason);
+
+/** What the game code told us at install; fixed afterwards. */
+struct Code {
+  std::uintptr_t playerVt = 0, sourceVt = 0, invVt = 0, stackVt = 0; // first function slot of each vtable
+  std::size_t suppliesOff = 0;   // ServerPlayer -> PlayerInventory*
+  std::size_t selectedOff = 0;   // PlayerInventory::mSelected
+  std::size_t containerOff = 0;  // PlayerInventory::mSelectedContainerId
+  std::size_t stackItemOff = 0;  // ItemStack -> WeakPtr<Item> (counter whose first field is the Item*)
+  std::size_t stackValidOff = 0; // ItemStack::mValid; mCount is the byte before
+  std::size_t minHeightOff = 0, maxHeightOff = 0; // shorts in BlockSource (0 = unknown)
+  bool place = false, select = false, sendInventory = false, stacks = false;
+};
+
+std::mutex gMutex; // everything in this block
+bool gInstallDone = false;
+int gInstallTries = 0;
+std::string gInstallStatus = "自动放置：等待游戏加载";
+Code gCode;
+void *gOriginal = nullptr; // written by the hook library
+// worker -> server
+std::shared_ptr<const std::vector<PlaceOp>> gPasteOps;
+std::uint64_t gPasteGen = 0;
+bool gPasteStop = false;
+bool gPrinterOn = false;
+int gPrinterRate = 8;
+std::shared_ptr<const std::vector<PrintOp>> gPrintPlan;
+bool gAutoSelect = false;
+std::string gWanted;
+std::atomic_bool gActive{false};
+bool gPaletteFailed = false;
+// server -> worker
+struct PaletteSource {
+  std::uintptr_t begin = 0;
+  std::size_t count = 0;
+  bool operator==(const PaletteSource &) const = default;
+};
+PaletteSource gPaletteSource;
+std::shared_ptr<const schematic::PaletteIndex> gPalette;
+std::shared_ptr<const std::unordered_set<std::uintptr_t>> gReplaceable;
+PaletteSource gBuiltFrom;
+// status
+Clock::time_point gLastTick{};
+std::string gProblem;  // why something is unavailable in this world
+std::string gFoundReport, gInstallReport;
+struct PasteStatus {
+  bool active = false, finished = false;
+  std::size_t total = 0, placed = 0, same = 0, waiting = 0, outside = 0;
+} gPasteStatus;
+std::uint64_t gPrinted = 0;
+std::string gPrintMissing, gSelectNote;
+
+// ---- reading code ----------------------------------------------------------------------------------------
+
+std::optional<std::size_t> ldrImm(std::uint32_t w, std::uint32_t base, unsigned scale, unsigned rt, unsigned rn) {
+  if ((w & 0xFFC00000u) != base || (w & 31u) != rt || ((w >> 5) & 31u) != rn) return std::nullopt;
+  return std::size_t((w >> 10) & 0xFFFu) * scale;
+}
+
+std::optional<std::uintptr_t> blTarget(std::uintptr_t pc, std::uint32_t w) {
+  if ((w & 0xFC000000u) != 0x94000000u) return std::nullopt;
+  std::int64_t imm = w & 0x3FFFFFF;
+  if (imm & (1 << 25)) imm -= 1 << 26;
+  return std::uintptr_t(std::int64_t(pc) + imm * 4);
+}
+
+std::uint32_t word(std::uintptr_t a) { return *reinterpret_cast<const std::uint32_t *>(a); }
+
+bool hasWord(const GameModule &mod, std::uintptr_t fn, std::size_t n, std::uint32_t w) {
+  for (std::size_t i = 0; i < n && mod.isCode(fn + i * 4); i++)
+    if (word(fn + i * 4) == w) return true;
+  return false;
+}
+
+std::uintptr_t slotOf(std::uintptr_t vt, std::size_t i) { return *reinterpret_cast<const std::uintptr_t *>(vt + i * 8); }
+
+template <class Fn> Fn virtualFn(const void *object, std::size_t slot) {
+  const auto vt = *reinterpret_cast<const std::uintptr_t *>(object);
+  return reinterpret_cast<Fn>(*reinterpret_cast<const std::uintptr_t *>(vt + slot * 8));
+}
+
+// ---- server thread ---------------------------------------------------------------------------------------
+
+bool heapPtr(std::uintptr_t p) { return untag(p) >= 0x10000 && (p & 7) == 0; }
+
+/** Live-object read on the server thread (the objects belong to the ticking player). */
+std::uintptr_t rd(std::uintptr_t a) { return *reinterpret_cast<const std::uintptr_t *>(a); }
+
+bool endsWith(const std::string &s, std::string_view suffix) {
+  return s.size() >= suffix.size() && s.compare(s.size() - suffix.size(), suffix.size(), suffix) == 0;
+}
+
+struct InvSlot {
+  std::uintptr_t stack = 0;
+  std::string item; // "" = empty
+  int count = 0;
+};
+
+struct Server {
+  void *player = nullptr;
+  Clock::time_point lastTick{};
+  std::uint64_t ticks = 0, nextDiscover = 0;
+  ReadableMap map;
+  bool found = false;
+  // paths from the player
+  std::vector<std::size_t> sourcePath; // fields followed to the BlockSource
+  std::size_t levelOff = 0;
+  std::size_t invFieldOff = 0, vecOff = 0, stride = 0; // PlayerInventory -> Inventory -> std::vector<ItemStack>
+  bool inventory = false;
+  std::unordered_map<std::uintptr_t, std::string> itemNames; // Item* -> "minecraft:stone"
+  // paste
+  std::uint64_t pasteGen = 0;
+  std::shared_ptr<const std::vector<PlaceOp>> pasteOps;
+  std::vector<PlaceOp> pasteRetry;
+  std::size_t pasteCursor = 0;
+  std::uint64_t pasteNextRetry = 0;
+  PasteStatus paste;
+  // printer
+  double printBudget = 0;
+  // auto select
+  std::string lastWanted;
+} S;
+
+std::uintptr_t follow(std::uintptr_t base, const std::vector<std::size_t> &path) {
+  std::uintptr_t p = base;
+  for (auto off : path) {
+    if (!heapPtr(p)) return 0;
+    p = rd(p + off);
+  }
+  return heapPtr(p) ? p : 0;
+}
+
+std::uintptr_t vptrOf(std::uintptr_t object) {
+  auto v = S.map.read<std::uintptr_t>(object);
+  return v ? *v : 0;
+}
+
+/** A BlockSource of the server world: it refers to the ServerLevel. */
+bool serverSource(std::uintptr_t b) {
+  if (vptrOf(b) != gCode.sourceVt) return false;
+  for (std::size_t o = 8; o < 0x80; o += 8) {
+    auto q = S.map.read<std::uintptr_t>(b + o);
+    if (q && heapPtr(*q) && typeNameOf(S.map, *q) == "11ServerLevel") return true;
+  }
+  return false;
+}
+
+/** Offset of a server BlockSource field in the object at p, or SIZE_MAX. */
+std::size_t sourceIn(std::uintptr_t p, std::size_t len) {
+  for (std::size_t o = 0; o + 8 <= len; o += 8) {
+    auto q = S.map.read<std::uintptr_t>(p + o);
+    if (q && heapPtr(*q) && serverSource(*q)) return o;
+  }
+  return SIZE_MAX;
+}
+
+bool findSource(std::uintptr_t player, std::string &rep) {
+  // Actor keeps its dimension (WeakRef, 16 bytes) right before its level pointer: try that field first.
+  if (S.levelOff >= 16)
+    if (auto p = S.map.read<std::uintptr_t>(player + S.levelOff - 16);
+        p && heapPtr(*p) && endsWith(typeNameOf(S.map, *p), "Dimension"))
+      if (auto o2 = sourceIn(*p, kObjectScan); o2 != SIZE_MAX) {
+        S.sourcePath = {S.levelOff - 16, o2};
+        rep += "source: dimension before the level field, +" + std::to_string(o2) + " (" + typeNameOf(S.map, *p) + ")\n";
+        return true;
+      }
+  std::size_t direct = SIZE_MAX;
+  // The player's dimension holds the world's main BlockSource (one field away, or two).
+  for (int depth = 1; depth <= 2; depth++) {
+    for (std::size_t o1 = 0; o1 < kPlayerScan; o1 += 8) {
+      auto p = S.map.read<std::uintptr_t>(player + o1);
+      if (!p || !heapPtr(*p)) continue;
+      if (depth == 1) {
+        if (direct == SIZE_MAX && serverSource(*p)) direct = o1;
+        if (!endsWith(typeNameOf(S.map, *p), "Dimension")) continue;
+        if (auto o2 = sourceIn(*p, kObjectScan); o2 != SIZE_MAX) {
+          S.sourcePath = {o1, o2};
+          rep += "source: player+0x" + std::to_string(o1) + " (" + typeNameOf(S.map, *p) + ") +" + std::to_string(o2) + "\n";
+          return true;
+        }
+        continue;
+      }
+      for (std::size_t o2 = 0; o2 < 0x100; o2 += 8) {
+        auto d = S.map.read<std::uintptr_t>(*p + o2);
+        if (!d || !heapPtr(*d) || !endsWith(typeNameOf(S.map, *d), "Dimension")) continue;
+        if (auto o3 = sourceIn(*d, kObjectScan); o3 != SIZE_MAX) {
+          S.sourcePath = {o1, o2, o3};
+          rep += "source: via two fields\n";
+          return true;
+        }
+      }
+    }
+  }
+  if (direct != SIZE_MAX) {
+    S.sourcePath = {direct};
+    rep += "source: direct field\n";
+    return true;
+  }
+  return false;
+}
+
+bool findPalette(std::uintptr_t player, std::string &rep) {
+  for (std::size_t o = 0; o < kPlayerScan; o += 8) {
+    auto p = S.map.read<std::uintptr_t>(player + o);
+    if (!p || !heapPtr(*p) || typeNameOf(S.map, *p) != "11ServerLevel") continue;
+    S.levelOff = o;
+    // From the subobject the field points at to the start of the level object.
+    const auto vt = vptrOf(*p);
+    auto top = vt ? S.map.read<std::int64_t>(vt - 16) : std::nullopt;
+    const std::uintptr_t level = *p + std::uintptr_t(top ? *top : 0);
+    for (std::size_t lo = 0; lo < 0x8000; lo += 8) {
+      auto pal = S.map.read<std::uintptr_t>(level + lo);
+      if (!pal || !heapPtr(*pal) || typeNameOf(S.map, *pal) != "12BlockPalette") continue;
+      for (std::size_t vo = 8; vo < 0x300; vo += 8) { // std::vector<Block const*>: begin, end, capacity
+        auto b = S.map.read<std::uintptr_t>(*pal + vo), e = S.map.read<std::uintptr_t>(*pal + vo + 8),
+             c = S.map.read<std::uintptr_t>(*pal + vo + 16);
+        if (!b || !e || !c || !heapPtr(*b) || *e <= *b || *c < *e || (*e - *b) % 8) continue;
+        const std::size_t n = (*e - *b) / 8;
+        if (n < 1000 || n > 400000) continue;
+        auto first = S.map.read<std::uintptr_t>(*b), last = S.map.read<std::uintptr_t>(*e - 8);
+        if (!first || !last || typeNameOf(S.map, *first) != "5Block" || typeNameOf(S.map, *last) != "5Block") continue;
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "palette: level+0x%zx blocks %zu (vector at +0x%zx)\n", lo, n, vo);
+        rep += buf;
+        std::lock_guard lock(gMutex);
+        gPaletteSource = {*b, n};
+        return true;
+      }
+    }
+    rep += "palette: no BlockPalette in the level\n";
+    return false;
+  }
+  rep += "palette: no ServerLevel in the player\n";
+  return false;
+}
+
+bool findInventory(std::uintptr_t player, std::string &rep) {
+  const auto inv = rd(player + gCode.suppliesOff);
+  if (!heapPtr(inv) || vptrOf(inv) != gCode.invVt) {
+    rep += "inventory: no PlayerInventory at the supplies field\n";
+    return false;
+  }
+  for (std::size_t o = 8; o < 0x300; o += 8) {
+    auto q = S.map.read<std::uintptr_t>(inv + o);
+    if (!q || !heapPtr(*q) || typeNameOf(S.map, *q) != "9Inventory") continue;
+    for (std::size_t v = 8; v < 0x400; v += 8) {
+      auto b = S.map.read<std::uintptr_t>(*q + v), e = S.map.read<std::uintptr_t>(*q + v + 8);
+      if (!b || !e || !heapPtr(*b) || *e <= *b || vptrOf(*b) != gCode.stackVt) continue;
+      std::size_t stride = 0;
+      for (std::size_t k = 8; k < 0x400; k += 8)
+        if (vptrOf(*b + k) == gCode.stackVt) {
+          stride = k;
+          break;
+        }
+      if (!stride || (*e - *b) % stride || (*e - *b) / stride < kInventorySlots || (*e - *b) / stride > 64) continue;
+      S.invFieldOff = o;
+      S.vecOff = v;
+      S.stride = stride;
+      char buf[160];
+      std::snprintf(buf, sizeof(buf), "inventory: +0x%zx -> +0x%zx, %zu slots of %zu bytes\n", o, v,
+                    std::size_t((*e - *b) / stride), stride);
+      rep += buf;
+      return true;
+    }
+  }
+  rep += "inventory: no item list found\n";
+  return false;
+}
+
+void discover(void *player) {
+  S.map.load();
+  std::string rep;
+  const auto p = reinterpret_cast<std::uintptr_t>(player);
+  S.levelOff = 0;
+  const bool palette = findPalette(p, rep);
+  const bool source = gCode.place && findSource(p, rep);
+  S.inventory = gCode.stacks && gCode.suppliesOff && findInventory(p, rep);
+  S.found = source && palette;
+  std::string problem;
+  if (!gCode.place) problem = "放方块的函数和预期不一致";
+  else if (!source) problem = "没找到服务端的 BlockSource";
+  else if (!palette) problem = "没找到方块表";
+  std::lock_guard lock(gMutex);
+  gFoundReport = rep;
+  gProblem = problem;
+}
+
+void *currentSource() {
+  if (S.sourcePath.empty()) return nullptr;
+  const auto b = follow(reinterpret_cast<std::uintptr_t>(S.player), S.sourcePath);
+  if (!b || rd(b) != gCode.sourceVt) return nullptr;
+  return reinterpret_cast<void *>(b);
+}
+
+const void *getBlock(void *src, const PlaceOp &op) {
+  const BlockPos pos{op.x, op.y, op.z};
+  return virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &pos);
+}
+
+bool setBlock(void *src, const PlaceOp &op, int flags) {
+  const BlockPos pos{op.x, op.y, op.z};
+  // BlockChangeContext: variant (monostate), command version, tick scheduling on, no neighbour history.
+  alignas(16) std::uint8_t context[128] = {};
+  context[28] = 1;
+  return virtualFn<SetBlockFn>(src, kSlotSetBlock)(src, &pos, reinterpret_cast<const void *>(op.block), flags,
+                                                   nullptr, context);
+}
+
+/** The 36 player slots (hotbar first), or empty when the layout does not check out. */
+std::vector<InvSlot> readInventory() {
+  std::vector<InvSlot> out;
+  if (!S.inventory) return out;
+  const auto inv = rd(reinterpret_cast<std::uintptr_t>(S.player) + gCode.suppliesOff);
+  if (!heapPtr(inv) || rd(inv) != gCode.invVt) return out;
+  const auto q = rd(inv + S.invFieldOff);
+  if (!heapPtr(q)) return out;
+  const auto b = rd(q + S.vecOff), e = rd(q + S.vecOff + 8);
+  if (!heapPtr(b) || e < b + kInventorySlots * S.stride || rd(b) != gCode.stackVt) return out;
+  out.resize(kInventorySlots);
+  for (int i = 0; i < kInventorySlots; i++) {
+    auto &slot = out[std::size_t(i)];
+    slot.stack = b + std::size_t(i) * S.stride;
+    if (rd(slot.stack) != gCode.stackVt) return {};
+    const auto *bytes = reinterpret_cast<const std::uint8_t *>(slot.stack);
+    if (!bytes[gCode.stackValidOff] || !bytes[gCode.stackValidOff - 1]) continue;
+    const auto counter = rd(slot.stack + gCode.stackItemOff);
+    if (!heapPtr(counter)) continue;
+    const auto item = rd(counter);
+    if (!heapPtr(item)) continue;
+    auto it = S.itemNames.find(item);
+    if (it == S.itemNames.end()) {
+      std::string name, other;
+      for (std::size_t o = 8; o < 0x400 && name.empty(); o += 8) {
+        auto s = readCxxString(S.map, item + o);
+        if (!s || s->size() < 3) continue;
+        const auto colon = s->find(':');
+        if (colon == std::string::npos || colon == 0 || colon + 1 == s->size()) continue;
+        bool ok = true;
+        for (char c : *s)
+          if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == ':' || c == '.')) ok = false;
+        if (!ok) continue;
+        if (s->rfind("minecraft:", 0) == 0) name = *s;
+        else if (other.empty()) other = *s;
+      }
+      it = S.itemNames.emplace(item, name.empty() ? other : name).first;
+    }
+    slot.item = it->second;
+    slot.count = bytes[gCode.stackValidOff - 1];
+  }
+  return out;
+}
+
+void consume(InvSlot &slot, int n) {
+  auto *count = reinterpret_cast<std::uint8_t *>(slot.stack) + gCode.stackValidOff - 1;
+  if (*count > n) {
+    *count = std::uint8_t(*count - n);
+    slot.count = *count;
+    return;
+  }
+  alignas(16) std::uint8_t noReason[64] = {}; // std::optional<std::string>, disengaged
+  virtualFn<SetNullFn>(reinterpret_cast<void *>(slot.stack), kSlotSetNull)(reinterpret_cast<void *>(slot.stack),
+                                                                          noReason);
+  slot.item.clear();
+  slot.count = 0;
+}
+
+int selectedSlot() {
+  const auto inv = rd(reinterpret_cast<std::uintptr_t>(S.player) + gCode.suppliesOff);
+  if (!heapPtr(inv) || rd(inv) != gCode.invVt) return -1;
+  if (*reinterpret_cast<const std::uint8_t *>(inv + gCode.containerOff) != 0) return -1; // not the inventory
+  const int s = *reinterpret_cast<const std::int32_t *>(inv + gCode.selectedOff);
+  return s >= 0 && s < kHotbarSlots ? s : -1;
+}
+
+void runPaste(void *src, const std::shared_ptr<const std::vector<PlaceOp>> &ops, std::uint64_t gen, bool stop) {
+  if (gen != S.pasteGen) {
+    S.pasteGen = gen;
+    S.pasteOps = ops;
+    S.pasteRetry.clear();
+    S.pasteCursor = 0;
+    S.paste = {};
+    S.paste.active = ops && !ops->empty();
+    S.paste.total = ops ? ops->size() : 0;
+  }
+  if (stop) S.paste.active = false;
+  if (!S.paste.active || !S.pasteOps || !src) return;
+  int minY = -1 << 30, maxY = 1 << 30;
+  if (gCode.minHeightOff && gCode.maxHeightOff) {
+    minY = *reinterpret_cast<const std::int16_t *>(reinterpret_cast<std::uintptr_t>(src) + gCode.minHeightOff);
+    maxY = *reinterpret_cast<const std::int16_t *>(reinterpret_cast<std::uintptr_t>(src) + gCode.maxHeightOff);
+  }
+  const auto deadline = Clock::now() + std::chrono::milliseconds(5);
+  const auto &list = *S.pasteOps;
+  for (int n = 0; S.pasteCursor < list.size() && n < 4096; n++) {
+    if ((n & 63) == 63 && Clock::now() > deadline) break;
+    const auto &op = list[S.pasteCursor++];
+    if (op.y < minY || op.y >= maxY) {
+      S.paste.outside++;
+      continue;
+    }
+    if (getBlock(src, op) == reinterpret_cast<const void *>(op.block)) {
+      S.paste.same++;
+      continue;
+    }
+    if (setBlock(src, op, kFlagsPaste)) S.paste.placed++;
+    else S.pasteRetry.push_back(op); // chunk not loaded yet
+  }
+  if (S.pasteCursor >= list.size()) {
+    if (S.pasteRetry.empty()) {
+      S.paste.active = false;
+      S.paste.finished = true;
+    } else if (S.ticks >= S.pasteNextRetry) { // try the rest again every two seconds
+      S.pasteOps = std::make_shared<const std::vector<PlaceOp>>(std::move(S.pasteRetry));
+      S.pasteRetry.clear();
+      S.pasteCursor = 0;
+      S.pasteNextRetry = S.ticks + 40;
+    }
+  }
+  S.paste.waiting = S.pasteRetry.size() + (S.pasteOps ? S.pasteOps->size() - S.pasteCursor : 0);
+}
+
+/** Index of a slot holding item (at least n), preferring the hand, then the hotbar. */
+int findItem(const std::vector<InvSlot> &inv, const std::string &item, int n, int selected) {
+  if (selected >= 0 && inv[std::size_t(selected)].item == item && inv[std::size_t(selected)].count >= n) return selected;
+  for (int i = 0; i < kInventorySlots; i++)
+    if (inv[std::size_t(i)].item == item && inv[std::size_t(i)].count >= n) return i;
+  return -1;
+}
+
+void runPrinter(void *src, const std::shared_ptr<const std::vector<PrintOp>> &plan, int rate,
+                const std::shared_ptr<const std::unordered_set<std::uintptr_t>> &replaceable, std::string &missing,
+                std::uint64_t &printed) {
+  S.printBudget = std::min(S.printBudget + rate / 20.0, rate / 20.0 + 2.0);
+  if (S.printBudget < 1 || !plan || plan->empty() || !replaceable || !gCode.sendInventory) return;
+  auto inv = readInventory();
+  if (inv.empty()) return;
+  const int selected = selectedSlot();
+  bool changed = false;
+  for (const auto &op : *plan) {
+    if (S.printBudget < 1) break;
+    const auto *now = getBlock(src, op.place);
+    if (now == reinterpret_cast<const void *>(op.place.block) ||
+        !replaceable->count(reinterpret_cast<std::uintptr_t>(now)))
+      continue;
+    const int slot = findItem(inv, op.item, op.count, selected);
+    if (slot < 0) {
+      if (missing.empty()) missing = op.item;
+      continue;
+    }
+    if (!setBlock(src, op.place, kFlagsPrint)) continue;
+    consume(inv[std::size_t(slot)], op.count);
+    changed = true;
+    printed++;
+    S.printBudget -= 1;
+    if (op.hasCompanion) {
+      const auto *there = getBlock(src, op.companion);
+      if (replaceable->count(reinterpret_cast<std::uintptr_t>(there))) setBlock(src, op.companion, kFlagsPrint);
+    }
+  }
+  if (changed) virtualFn<SendInventoryFn>(S.player, kSlotSendInventory)(S.player, false);
+}
+
+void runSelect(const std::string &wanted, std::string &note) {
+  if (wanted == S.lastWanted) return;
+  S.lastWanted = wanted;
+  if (wanted.empty() || !gCode.select) return;
+  auto inv = readInventory();
+  const int selected = selectedSlot();
+  if (inv.empty() || selected < 0) return;
+  if (inv[std::size_t(selected)].item == wanted) return;
+  for (int i = 0; i < kHotbarSlots; i++)
+    if (inv[std::size_t(i)].item == wanted) {
+      const auto inv0 = rd(reinterpret_cast<std::uintptr_t>(S.player) + gCode.suppliesOff);
+      *reinterpret_cast<std::int32_t *>(inv0 + gCode.selectedOff) = i;
+      virtualFn<SendSelectedFn>(S.player, kSlotSendSelected)(S.player);
+      note = "切到第 " + std::to_string(i + 1) + " 格";
+      return;
+    }
+  for (int i = kHotbarSlots; i < kInventorySlots; i++)
+    if (inv[std::size_t(i)].item == wanted && gCode.sendInventory) {
+      // Swap the stack into the hand: same type, no pointers into themselves, so the bytes can trade places.
+      std::array<std::uint8_t, 512> tmp{};
+      if (S.stride > tmp.size()) return;
+      auto *a = reinterpret_cast<std::uint8_t *>(inv[std::size_t(i)].stack);
+      auto *h = reinterpret_cast<std::uint8_t *>(inv[std::size_t(selected)].stack);
+      std::memcpy(tmp.data(), a, S.stride);
+      std::memcpy(a, h, S.stride);
+      std::memcpy(h, tmp.data(), S.stride);
+      virtualFn<SendInventoryFn>(S.player, kSlotSendInventory)(S.player, true);
+      note = "从背包换到手上";
+      return;
+    }
+  note = "背包里没有";
+}
+
+void serverTick(void *self) {
+  const auto now = Clock::now();
+  if (self != S.player) {
+    if (S.player && now - S.lastTick < std::chrono::seconds(2)) return; // another player on this host: keep the first
+    S.player = self;
+    S.found = false;
+    S.nextDiscover = S.ticks;
+    S.lastWanted.clear();
+  } else if (now - S.lastTick > std::chrono::seconds(20)) {
+    S.found = false; // probably another world: look again (a short pause keeps what was found)
+    S.nextDiscover = S.ticks;
+  }
+  S.lastTick = now;
+  S.ticks++;
+  {
+    std::lock_guard lock(gMutex);
+    gLastTick = now;
+  }
+  if (!S.found) {
+    if (!gActive.load(std::memory_order_relaxed) || S.ticks < S.nextDiscover) return;
+    discover(self);
+    S.nextDiscover = S.ticks + 100;
+    if (!S.found) return;
+  }
+  void *src = currentSource();
+  if (!src) { // changed dimension, or the path broke
+    S.found = false;
+    S.nextDiscover = S.ticks;
+    return;
+  }
+
+  std::shared_ptr<const std::vector<PlaceOp>> pasteOps;
+  std::shared_ptr<const std::vector<PrintOp>> plan;
+  std::shared_ptr<const std::unordered_set<std::uintptr_t>> replaceable;
+  std::uint64_t pasteGen;
+  bool stop, printerOn, autoSelect;
+  int rate;
+  std::string wanted;
+  {
+    std::lock_guard lock(gMutex);
+    pasteOps = gPasteOps;
+    pasteGen = gPasteGen;
+    stop = std::exchange(gPasteStop, false);
+    plan = gPrintPlan;
+    printerOn = gPrinterOn;
+    rate = gPrinterRate;
+    autoSelect = gAutoSelect;
+    wanted = gWanted;
+    replaceable = gReplaceable;
+  }
+  runPaste(src, pasteOps, pasteGen, stop);
+  std::string missing, note;
+  std::uint64_t printed = 0;
+  if (printerOn && S.inventory) runPrinter(src, plan, rate, replaceable, missing, printed);
+  if (autoSelect && S.inventory) runSelect(wanted, note);
+  else S.lastWanted.clear();
+
+  std::lock_guard lock(gMutex);
+  gPasteStatus = S.paste;
+  gPrinted += printed;
+  if (printerOn && (S.ticks % 20 == 0 || !missing.empty())) gPrintMissing = missing;
+  if (!note.empty()) gSelectNote = note + "：" + wanted;
+}
+
+void tickDetour(void *self) {
+  void *orig;
+  // The hook library stores the original right after patching: wait for it in that short window.
+  while (!(orig = __atomic_load_n(&gOriginal, __ATOMIC_ACQUIRE))) std::this_thread::yield();
+  reinterpret_cast<TickFn>(orig)(self);
+  serverTick(self);
+}
+
+std::string hex(std::uintptr_t v) {
+  char buf[32];
+  std::snprintf(buf, sizeof(buf), "0x%" PRIxPTR, v);
+  return buf;
+}
+
+} // namespace
+
+bool install(std::string &status) {
+  std::lock_guard lock(gMutex);
+  if (gInstallDone) {
+    status = gInstallStatus;
+    return true;
+  }
+  auto mod = GameModule::find();
+  if (!mod) {
+    status = gInstallStatus;
+    return false;
+  }
+  auto giveUp = [&](std::string why) {
+    gInstallDone = true;
+    status = gInstallStatus = "自动放置不可用：" + why + "（游戏版本不支持？）";
+    return true;
+  };
+  Code c;
+  c.playerVt = mod->findVtable("ServerPlayer");
+  c.sourceVt = mod->findVtable("BlockSource");
+  c.invVt = mod->findVtable("PlayerInventory");
+  c.stackVt = mod->findVtable("ItemStack");
+  if (!c.playerVt || !c.sourceVt) {
+    if (++gInstallTries < 3) {
+      status = gInstallStatus = "自动放置：等待游戏加载";
+      return false;
+    }
+    return giveUp(c.playerVt ? "找不到 BlockSource" : "找不到 ServerPlayer");
+  }
+  const auto base = mod->base();
+
+  // BlockSource: removeBlock calls slot 31 with flags 3 — that is setBlock.
+  const auto setFn = slotOf(c.sourceVt, kSlotSetBlock), removeFn = slotOf(c.sourceVt, kSlotRemoveBlock);
+  c.place = mod->isCode(setFn) && mod->isCode(removeFn) && hasWord(*mod, setFn, 12, kMovX6X5) &&
+            hasWord(*mod, removeFn, 32, kMovW3_3) && hasWord(*mod, removeFn, 32, kLdrX6SetBlock);
+  for (auto [slotIndex, out] : {std::pair{kSlotMinHeight, &c.minHeightOff}, std::pair{kSlotMaxHeight, &c.maxHeightOff}}) {
+    const auto fn = slotOf(c.sourceVt, slotIndex);
+    if (!mod->isCode(fn) || word(fn + 4) != kRet) continue;
+    if (auto off = ldrImm(word(fn), kLdrh, 2, 0, 0)) *out = *off;
+  }
+
+  // ServerPlayer slot 226 sends the hand slot: its first calls are getSupplies() and getSelectedSlot().
+  const auto selFn = slotOf(c.playerVt, kSlotSendSelected);
+  if (mod->isCode(selFn) && hasWord(*mod, selFn, 32, kMovW3_1)) {
+    std::vector<std::uintptr_t> calls;
+    for (std::size_t i = 0; i < 24 && calls.size() < 3; i++)
+      if (auto t = blTarget(selFn + i * 4, word(selFn + i * 4)); t && mod->isCode(*t)) calls.push_back(*t);
+    if (calls.size() >= 2) {
+      auto supplies = ldrImm(word(calls[0]), kLdr64, 8, 0, 0);
+      if (supplies && word(calls[0] + 4) == kRet) c.suppliesOff = *supplies;
+      auto cont = ldrImm(word(calls[1]), kLdrb, 1, 8, 0), sel = ldrImm(word(calls[1] + 4), kLdr32, 4, 9, 0);
+      if (cont && sel) {
+        c.containerOff = *cont;
+        c.selectedOff = *sel;
+      }
+      // sendInventory(bool) also starts from getSupplies().
+      const auto invFn = slotOf(c.playerVt, kSlotSendInventory);
+      if (mod->isCode(invFn) && c.suppliesOff)
+        for (std::size_t i = 0; i < 120 && !c.sendInventory; i++)
+          if (auto t = blTarget(invFn + i * 4, word(invFn + i * 4)); t && *t == calls[0]) c.sendInventory = true;
+    }
+  }
+  c.select = c.suppliesOff && c.selectedOff && c.containerOff && c.invVt;
+
+  // ItemStack: setNull takes std::optional<std::string>; operator bool reads mValid, then the item pointer.
+  if (c.stackVt) {
+    const auto nullFn = slotOf(c.stackVt, kSlotSetNull), validFn = slotOf(c.stackVt, kSlotIsValid);
+    if (mod->isCode(nullFn) && mod->isCode(validFn) && hasWord(*mod, nullFn, 12, kLdrbW8X1_18)) {
+      auto valid = ldrImm(word(validFn), kLdrb, 1, 8, 0);
+      auto item = ldrImm(word(validFn + 8), kLdr64, 8, 8, 0);
+      if (valid && item && *valid > 16 && *valid < 0x60) {
+        c.stackValidOff = *valid;
+        c.stackItemOff = *item;
+        c.stacks = true;
+      }
+    }
+  }
+
+  const auto tickFn = slotOf(c.playerVt, kSlotNormalTick);
+  if (!mod->isCode(tickFn)) return giveUp("normalTick 地址无效");
+  gCode = c;
+  if (pl::memory::hook(reinterpret_cast<void *>(tickFn), reinterpret_cast<void *>(&tickDetour), &gOriginal) != 0)
+    return giveUp("挂钩失败");
+  gInstallDone = true;
+  char buf[512];
+  std::snprintf(buf, sizeof(buf),
+                "server: tick=+%s place=%d select=%d sendInventory=%d stacks=%d supplies=0x%zx selected=0x%zx "
+                "container=0x%zx stackItem=0x%zx stackValid=0x%zx height=0x%zx/0x%zx\n",
+                hex(tickFn - base).c_str(), c.place, c.select, c.sendInventory, c.stacks, c.suppliesOff,
+                c.selectedOff, c.containerOff, c.stackItemOff, c.stackValidOff, c.minHeightOff, c.maxHeightOff);
+  gInstallReport = buf;
+  gInstallStatus = "自动放置：已挂钩";
+  status = gInstallStatus + (c.place ? "" : "（放方块的函数不一致，粘贴/打印不可用）");
+  return true;
+}
+
+std::shared_ptr<const schematic::PaletteIndex> palette() {
+  std::lock_guard lock(gMutex);
+  return gPalette;
+}
+
+void workerUpdate() {
+  PaletteSource src;
+  {
+    std::lock_guard lock(gMutex);
+    if (gPaletteSource == gBuiltFrom || !gPaletteSource.begin) return;
+    src = gPaletteSource;
+  }
+  ReadableMap map;
+  map.load();
+  BlockTagReader tags;
+  auto index = std::make_shared<schematic::PaletteIndex>();
+  BlockInfo info;
+  for (std::size_t i = 0; i < src.count; i++) {
+    auto block = map.read<std::uintptr_t>(src.begin + i * 8);
+    if (!block || !heapPtr(*block)) continue;
+    if (tags.read(map, *block, info)) index->add(std::move(info.name), std::move(info.states), *block);
+  }
+  auto rep = index->replaceable();
+  auto replaceable = std::make_shared<std::unordered_set<std::uintptr_t>>(rep.begin(), rep.end());
+  std::lock_guard lock(gMutex);
+  gBuiltFrom = src;
+  gPaletteFailed = !index->size();
+  gPalette = index->size() ? std::move(index) : nullptr;
+  gReplaceable = std::move(replaceable);
+}
+
+void startPaste(std::vector<PlaceOp> ops) {
+  std::lock_guard lock(gMutex);
+  gPasteOps = std::make_shared<const std::vector<PlaceOp>>(std::move(ops));
+  gPasteGen++;
+  gPasteStop = false;
+}
+
+void stopPaste() {
+  std::lock_guard lock(gMutex);
+  gPasteStop = true;
+}
+
+void setPrinter(bool on, int blocksPerSecond) {
+  std::lock_guard lock(gMutex);
+  gPrinterOn = on;
+  gPrinterRate = std::clamp(blocksPerSecond, 1, 40);
+  if (!on) gPrintMissing.clear();
+}
+
+void setPrinterPlan(std::vector<PrintOp> ops) {
+  auto p = std::make_shared<const std::vector<PrintOp>>(std::move(ops));
+  std::lock_guard lock(gMutex);
+  gPrintPlan = std::move(p);
+}
+
+void setActive(bool active) { gActive = active; }
+
+void setAutoSelect(bool on) {
+  std::lock_guard lock(gMutex);
+  gAutoSelect = on;
+}
+
+void setWantedItem(const std::string &item) {
+  std::lock_guard lock(gMutex);
+  if (gWanted != item) gWanted = item;
+}
+
+bool inLocalWorld() {
+  std::lock_guard lock(gMutex);
+  return gLastTick != Clock::time_point{} && Clock::now() - gLastTick < std::chrono::seconds(2);
+}
+
+std::vector<std::string> statusLines() {
+  std::lock_guard lock(gMutex);
+  std::vector<std::string> out;
+  const bool live = gLastTick != Clock::time_point{} && Clock::now() - gLastTick < std::chrono::seconds(2);
+  if (!gInstallDone || !gCode.playerVt) {
+    out.push_back(gInstallStatus);
+    return out;
+  }
+  if (!live) {
+    out.emplace_back("自动放置：只能在单人世界或本机开的世界里用");
+    return out;
+  }
+  if (!gProblem.empty()) {
+    out.push_back("自动放置：" + gProblem);
+    return out;
+  }
+  if (!gActive) {
+    out.emplace_back("自动放置：未开启");
+    return out;
+  }
+  if (!gPalette) {
+    out.emplace_back(gPaletteFailed ? "自动放置：读不出游戏的方块表" : "自动放置：正在读取方块表…");
+    return out;
+  }
+  const auto &p = gPasteStatus;
+  if (p.active || p.finished) {
+    char buf[200];
+    std::snprintf(buf, sizeof(buf), "粘贴：%s 已放 %zu，本来就对 %zu%s", p.active ? "进行中" : "完成", p.placed, p.same,
+                  p.waiting ? ("，等区块加载 " + std::to_string(p.waiting) + "（走近一点）").c_str() : "");
+    out.emplace_back(buf);
+    if (p.outside) out.push_back("  超出世界高度跳过 " + std::to_string(p.outside));
+  }
+  if (gPrinterOn) {
+    std::string line = "打印机：已放 " + std::to_string(gPrinted);
+    if (!gPrintMissing.empty()) line += "  缺材料：" + gPrintMissing;
+    out.push_back(line);
+  }
+  if (gAutoSelect && !gSelectNote.empty()) out.push_back("自动切换：" + gSelectNote);
+  if (out.empty()) out.push_back("自动放置：就绪（方块表 " + std::to_string(gPalette->size()) + " 种）");
+  return out;
+}
+
+std::string report() {
+  std::lock_guard lock(gMutex);
+  std::string r = gInstallReport + gFoundReport;
+  if (gPalette) r += "palette index: " + std::to_string(gPalette->size()) + " blocks, " +
+                     std::to_string(gPalette->names()) + " names\n";
+  if (!gProblem.empty()) r += "problem: " + gProblem + "\n";
+  return r;
+}
+
+} // namespace lamium::game::server

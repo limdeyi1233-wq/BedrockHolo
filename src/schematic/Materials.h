@@ -24,6 +24,13 @@ std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMa
 /** Item a block is placed with and how many it takes ({"", 0} for air, upper halves, bed heads). */
 std::pair<std::string, int> itemFor(const BlockSpec &block);
 
+/**
+ * Item the player holds to place a block, by game id: like itemFor, but with the item's own id where it
+ * differs from the block's ("minecraft:redstone" for redstone_wire). {"", 0} also for blocks no item places
+ * (liquids, fire, portals, piston heads).
+ */
+std::pair<std::string, int> heldItemFor(const BlockSpec &block);
+
 /** "19 组 + 18" for 1234 (stacks of 64); just the number below 64. */
 std::string stacksText(std::int64_t count);
 

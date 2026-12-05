@@ -1,4 +1,5 @@
 // Host-side tests for the game-independent core. Run: cmake -S . -B build-host && cmake --build build-host && ctest --test-dir build-host
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
@@ -19,6 +20,7 @@
 #include "schematic/Materials.h"
 #include "schematic/McStructure.h"
 #include "schematic/Names.h"
+#include "schematic/PaletteIndex.h"
 #include "schematic/Placement.h"
 #include "schematic/Verify.h"
 
@@ -576,6 +578,61 @@ static void testSampleFile(const char *dir) {
   CHECK(total == s.blockCount());
 }
 
+void testPaletteIndex() {
+  using schematic::BlockSpec;
+  using schematic::StateMap;
+  schematic::PaletteIndex idx;
+  // oak_stairs: 4 directions x upside down; leaves with and without persistence.
+  std::uintptr_t h = 100;
+  for (int dir = 0; dir < 4; dir++)
+    for (int up = 0; up < 2; up++)
+      idx.add("minecraft:oak_stairs", StateMap{{"weirdo_direction", dir}, {"upside_down_bit", up}}, h++);
+  idx.add("minecraft:oak_leaves", StateMap{{"persistent_bit", 0}, {"update_bit", 0}}, 200);
+  idx.add("minecraft:oak_leaves", StateMap{{"persistent_bit", 1}, {"update_bit", 0}}, 201);
+  idx.add("minecraft:air", {}, 1);
+  idx.add("minecraft:water", StateMap{{"liquid_depth", 0}}, 2);
+  CHECK(idx.size() == 12 && idx.names() == 4);
+
+  BlockSpec stairs{"minecraft:oak_stairs", {{"weirdo_direction", 2}, {"upside_down_bit", 1}}};
+  auto m = idx.find(stairs);
+  CHECK(m && m->exact && m->handle == 100 + 2 * 2 + 1);
+  // A state the game does not know (old name): closest one, flagged.
+  BlockSpec odd{"minecraft:oak_stairs", {{"weirdo_direction", 3}, {"facing", std::string("north")}}};
+  m = idx.find(odd);
+  CHECK(m && !m->exact && (m->handle == 106 || m->handle == 107));
+  // Turned placements drop states they cannot turn: any permutation with the rest.
+  BlockSpec partial{"minecraft:oak_stairs", {{"upside_down_bit", 1}}};
+  m = idx.find(partial);
+  CHECK(m && m->exact && (m->handle - 100) % 2 == 1);
+  // Volatile states are matched when they can be.
+  BlockSpec leaves{"minecraft:oak_leaves", {{"persistent_bit", 1}, {"update_bit", 0}}};
+  m = idx.find(leaves);
+  CHECK(m && m->exact && m->handle == 201);
+  CHECK(!idx.find(BlockSpec{"minecraft:nope", {}}));
+  auto rep = idx.replaceable();
+  std::sort(rep.begin(), rep.end());
+  CHECK(rep.size() == 2 && rep[0] == 1 && rep[1] == 2);
+}
+
+void testHeldItem() {
+  using schematic::BlockSpec;
+  auto item = [](const char *name, schematic::StateMap states = {}) {
+    return schematic::heldItemFor(BlockSpec{name, std::move(states)});
+  };
+  CHECK(item("minecraft:stone").first == "minecraft:stone");
+  CHECK(item("minecraft:redstone_wire").first == "minecraft:redstone");
+  CHECK(item("minecraft:unpowered_repeater").first == "minecraft:repeater");
+  CHECK(item("minecraft:powered_comparator").first == "minecraft:comparator");
+  CHECK(item("minecraft:spruce_wall_sign").first == "minecraft:spruce_sign");
+  CHECK(item("minecraft:wall_sign").first == "minecraft:oak_sign");
+  CHECK(item("minecraft:oak_hanging_sign").first == "minecraft:oak_hanging_sign");
+  CHECK(item("minecraft:water").first.empty() && item("minecraft:air").first.empty());
+  auto slab = item("minecraft:oak_double_slab");
+  CHECK(slab.first == "minecraft:oak_slab" && slab.second == 2);
+  CHECK(item("minecraft:wooden_door", {{"upper_block_bit", 1}}).first.empty());
+  CHECK(item("minecraft:wooden_door", {{"upper_block_bit", 0}}).first == "minecraft:wooden_door");
+}
+
 int main(int argc, char **argv) {
   if (argc > 1) {
     testSampleFile(argv[1]);
@@ -583,6 +640,8 @@ int main(int argc, char **argv) {
   }
   testCameraScan();
   testMaterials();
+  testPaletteIndex();
+  testHeldItem();
   testNames();
   testBrArchive();
   testVerify();

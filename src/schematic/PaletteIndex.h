@@ -1,0 +1,46 @@
+// Every block state the game knows, by name, for finding the exact one a structure cell needs.
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
+
+#include "schematic/McStructure.h"
+
+namespace lamium::schematic {
+
+class PaletteIndex {
+public:
+  /** handle: the game's Block object (opaque here). */
+  void add(std::string name, StateMap states, std::uintptr_t handle);
+
+  struct Match {
+    std::uintptr_t handle = 0;
+    bool exact = false; // every state of the structure matched (else: the closest one, state names differ)
+  };
+
+  /**
+   * The permutation with all of want's states. States that change by themselves (leaf persistence…) are
+   * matched when possible but not required. nullopt when the game has no block of that name.
+   */
+  [[nodiscard]] std::optional<Match> find(const BlockSpec &want) const;
+
+  [[nodiscard]] std::size_t size() const { return mCount; }
+  [[nodiscard]] std::size_t names() const { return mByName.size(); }
+
+  /** Handles of blocks that count as nothing placed yet (air, water, grass…). */
+  [[nodiscard]] std::vector<std::uintptr_t> replaceable() const;
+
+private:
+  struct Entry {
+    StateMap states;
+    std::uintptr_t handle;
+  };
+  std::unordered_map<std::string, std::vector<Entry>> mByName;
+  std::size_t mCount = 0;
+};
+
+} // namespace lamium::schematic

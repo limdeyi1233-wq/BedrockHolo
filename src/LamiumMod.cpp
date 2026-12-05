@@ -24,11 +24,13 @@
 #include "Settings.h"
 #include "game/BlockReader.h"
 #include "game/CameraProbe.h"
+#include "game/ServerBridge.h"
 #include "game/Textures.h"
 #include "render/Projection.h"
 #include "schematic/McStructure.h"
 #include "schematic/Materials.h"
 #include "schematic/Names.h"
+#include "schematic/PaletteIndex.h"
 #include "schematic/Placement.h"
 #include "schematic/Verify.h"
 
@@ -39,7 +41,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.7.2";
+constexpr const char *kVersion = "0.8.0";
 constexpr const char *kModuleId = "lamium.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -162,6 +164,16 @@ private:
   std::atomic_bool mMatModuleOn{true};      // the materials switch's module is on: the switch decides
   std::atomic_bool mMatSwitchOn{false};
   std::atomic_bool mMoveHere{false};
+  std::atomic_bool mPasteRequest{false}, mPasteStop{false};
+  std::atomic<std::int64_t> mPasteArmedUntil{0}; // steady clock ms: a second press before this pastes
+  std::atomic_bool mPasteShown{false};           // show the paste progress in the panel
+  // Block objects for mExpected (worker thread): 0 = the game has no such block.
+  std::shared_ptr<const schematic::PaletteIndex> mHandlesFrom;
+  std::string mHandlesKey;
+  std::vector<std::uintptr_t> mHandles;
+  std::size_t mInexact = 0, mUnknown = 0;
+  std::chrono::steady_clock::time_point mNextPlan{};
+  bool mPlanned = false;
   std::atomic_bool mDump{false};
   std::atomic_bool mSwitchModuleOn{true}; // the switch's module is on: the switch decides visibility
   std::atomic_bool mSwitchOn{false};       // the on-screen switch is lit (starts off, as the launcher shows it)
@@ -250,6 +262,16 @@ private:
         .config("showPanel", "显示左上角信息面板", ConfigType::Toggle, b(s.showPanel))
         .config("locked", "锁定投影位置（确认好位置后打开，防止误改位置/旋转/镜像/文件）", ConfigType::Toggle,
                 b(s.locked))
+        .config("autoSelect", "半自动：准星对着要放的格子时，自动把对应方块拿到手上", ConfigType::Toggle,
+                b(s.autoSelect))
+        .config("printer", "打印机：自动放好身边缺的方块（用背包里的材料，方向按投影）", ConfigType::Toggle,
+                b(s.printer))
+        .config("printerSpeed", "打印机速度（每秒方块）", ConfigType::SliderInt, std::to_string(s.printerSpeed), "1",
+                "20")
+        .config("reach", "打印机距离（格，从眼睛算）", ConfigType::SliderFloat, std::to_string(s.reach), "2", "6")
+        .config("paste", "一键粘贴整个投影（直接改世界，按两次确认，先备份存档）", ConfigType::Button)
+        .config("pasteStop", "停止粘贴", ConfigType::Button)
+        .config("pasteAir", "粘贴时清掉多余方块（结构里是空气的位置）", ConfigType::Toggle, b(s.pasteAir))
         .config("file", "结构文件", ConfigType::Radio, std::to_string(fileIndex), fileOptions)
         .config("rescan", "重新扫描文件夹（结构文件和导入的材质）", ConfigType::Button)
         .config("x", "位置 X", ConfigType::Text, std::to_string(p.origin.x))
@@ -314,6 +336,24 @@ private:
       mMoveHere = true;
       return;
     }
+    if (key == "paste") {
+      const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now().time_since_epoch())
+                             .count();
+      if (nowMs < mPasteArmedUntil.exchange(0)) {
+        mPasteRequest = true;
+        notice("正在准备粘贴…");
+      } else {
+        mPasteArmedUntil = nowMs + 6000;
+        notice("再按一次「一键粘贴」确认：会直接改动世界（只在单人/本机世界有效），建议先备份存档");
+      }
+      return;
+    }
+    if (key == "pasteStop") {
+      mPasteStop = true;
+      notice("已停止粘贴");
+      return;
+    }
     if (key == "dump" || key == "dumpToggle") {
       mDump = true;
       notice("正在导出调试数据…");
@@ -343,6 +383,16 @@ private:
       mSettings.locked = parseBool(value);
       mNotice = mSettings.locked ? "投影位置已锁定" : "投影位置已解锁";
       mNoticeUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    } else if (key == "autoSelect") {
+      mSettings.autoSelect = parseBool(value);
+    } else if (key == "printer") {
+      mSettings.printer = parseBool(value);
+    } else if (key == "printerSpeed") {
+      if (auto v = parseInt(value)) mSettings.printerSpeed = std::clamp(*v, 1, 40);
+    } else if (key == "reach") {
+      mSettings.reach = std::clamp(float(std::atof(std::string(value).c_str())), 2.0f, 8.0f);
+    } else if (key == "pasteAir") {
+      mSettings.pasteAir = parseBool(value);
     } else if (key == "chineseNames") {
       mSettings.chineseNames = parseBool(value);
     } else if (key == "showExtra") {
@@ -572,7 +622,8 @@ private:
     using namespace std::chrono;
     const auto start = steady_clock::now();
     auto nextInstall = steady_clock::now();
-    bool hooked = false;
+    auto nextServerInstall = steady_clock::now();
+    bool hooked = false, serverDone = false;
     while (mRunning) {
       if (!hooked && steady_clock::now() >= nextInstall) {
         std::string status;
@@ -580,6 +631,14 @@ private:
         mSelf.getLogger().info("Camera probe: {}", status);
         nextInstall = steady_clock::now() + seconds(2);
       }
+      if (hooked && !serverDone && steady_clock::now() >= nextServerInstall) {
+        std::string status;
+        serverDone = game::server::install(status);
+        mSelf.getLogger().info("Server bridge: {}", status);
+        nextServerInstall = steady_clock::now() + seconds(3);
+      }
+      if (serverDone) game::server::workerUpdate();
+      if (mPasteStop.exchange(false)) game::server::stopPaste();
       if (mMoveHere.exchange(false)) moveToPlayer();
       if (mDump.exchange(false)) dump();
       if (int c = mSwitchChanged.exchange(-1); c >= 0) notice(c ? "投影：显示" : "投影：隐藏");
@@ -605,6 +664,11 @@ private:
           const int top = schematic::footprint(lf->structure->size, s.placement.transform.rot).y - 1;
           if (top >= 0 && mLayerMax.exchange(top) != top) mMenuDirty = true;
         }
+        game::server::setPrinter(s.printer, s.printerSpeed);
+        game::server::setAutoSelect(s.autoSelect);
+        const auto nowMs = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+        game::server::setActive(s.printer || s.autoSelect || mPasteShown || nowMs < mPasteArmedUntil.load());
+        if (mPasteRequest.exchange(false)) startPaste(s, *lf);
         const double t = duration<double>(steady_clock::now() - start).count();
         auto cmds = buildFrame(s, *lf, t);
         pl::modmenu::submitDrawCommands(kModuleId, cmds);
@@ -685,6 +749,17 @@ private:
     const auto cam = game::latestCamera();
     text(out, x, y, game::cameraProbeStatus(), cam.valid ? kGrey : kYellow, 20);
     verify(s, lf, cam);
+    planAutoPlace(s, lf, cam);
+    if (s.printer || s.autoSelect || mPasteShown || s.debugText) {
+      for (const auto &l : game::server::statusLines()) {
+        y += 22;
+        text(out, x, y, l, kGreen, 18);
+      }
+      if (mInexact && (s.printer || mPasteShown)) {
+        y += 22;
+        text(out, x, y, std::to_string(mInexact) + " 种方块的状态名和游戏对不上，按最接近的放", kYellow, 18);
+      }
+    }
     if (cam.valid && lf.structure) {
       y += 24;
       using schematic::CellStatus;
@@ -1099,6 +1174,192 @@ private:
         auto [item, n] = schematic::itemFor(want);
         if (n) mMissingNear[item] += n;
       }
+    }
+  }
+
+  /** The game's Block for each entry of mExpected, once the game's block list has been read. */
+  void ensureHandles() {
+    auto pal = game::server::palette();
+    if (!pal) {
+      mHandles.clear();
+      mHandlesFrom.reset();
+      return;
+    }
+    if (pal == mHandlesFrom && mHandlesKey == mExpectedKey && mHandles.size() == mExpected.size()) return;
+    mHandlesFrom = pal;
+    mHandlesKey = mExpectedKey;
+    mHandles.assign(mExpected.size(), 0);
+    mInexact = mUnknown = 0;
+    for (std::size_t i = 0; i < mExpected.size(); i++) {
+      if (mExpected[i].isVoid()) continue;
+      auto m = pal->find(mExpected[i]);
+      if (!m) {
+        mUnknown++;
+        continue;
+      }
+      mHandles[i] = m->handle;
+      if (!m->exact) mInexact++;
+    }
+  }
+
+  /** Structure palette index expected at a world position, or -1 (outside, hidden layer, empty cell). */
+  static int expectedAt(const Settings &s, const schematic::McStructure &st, int x, int y, int z) {
+    const auto &p = s.placement;
+    const auto fp = schematic::footprint(st.size, p.transform.rot);
+    const auto &o = p.origin;
+    if (x < o.x || y < o.y || z < o.z || x >= o.x + fp.x || y >= o.y + fp.y || z >= o.z + fp.z) return -1;
+    if (!schematic::layerShown(p, y - o.y)) return -1;
+    auto local = schematic::toLocal(x - o.x, y - o.y, z - o.z, st.size, p.transform);
+    if (!local) return -1;
+    const auto idx = st.at(local->x, local->y, local->z);
+    return idx >= 0 && std::size_t(idx) < st.palette.size() ? int(idx) : -1;
+  }
+
+  static bool stateIs(const schematic::BlockSpec &b, const char *key, std::int32_t v) {
+    auto it = b.states.find(key);
+    return it != b.states.end() && std::holds_alternative<std::int32_t>(it->second) &&
+           std::get<std::int32_t>(it->second) == v;
+  }
+
+  /** A: every shown cell of the structure, bottom layer first, handed to the server thread. */
+  void startPaste(const Settings &s, const LoadedFile &lf) {
+    if (!lf.structure) {
+      notice("没有加载结构，无法粘贴");
+      return;
+    }
+    if (!game::server::inLocalWorld()) {
+      notice("一键粘贴只能在单人世界或本机开的世界里用");
+      return;
+    }
+    ensureExpected(s, lf);
+    ensureHandles();
+    if (mHandles.empty()) {
+      notice("还在读取游戏的方块表，过几秒再试");
+      return;
+    }
+    const auto &st = *lf.structure;
+    const auto &p = s.placement;
+    const auto fp = schematic::footprint(st.size, p.transform.rot);
+    std::vector<game::server::PlaceOp> ops;
+    std::size_t unknown = 0;
+    for (int y = 0; y < fp.y; y++) {
+      if (!schematic::layerShown(p, y)) continue;
+      for (int z = 0; z < fp.z; z++)
+        for (int x = 0; x < fp.x; x++) {
+          auto local = schematic::toLocal(x, y, z, st.size, p.transform);
+          if (!local) continue;
+          const auto idx = st.at(local->x, local->y, local->z);
+          if (idx < 0 || std::size_t(idx) >= mExpected.size()) continue;
+          const auto &want = mExpected[std::size_t(idx)];
+          if (want.isVoid() || (want.isAir() && !s.pasteAir)) continue;
+          const auto h = mHandles[std::size_t(idx)];
+          if (!h) {
+            unknown++;
+            continue;
+          }
+          ops.push_back({p.origin.x + x, p.origin.y + y, p.origin.z + z, h});
+          if (ops.size() >= 8'000'000) break;
+        }
+    }
+    const auto n = ops.size();
+    game::server::startPaste(std::move(ops));
+    mPasteShown = true;
+    notice("开始粘贴 " + std::to_string(n) + " 个方块" +
+           (unknown ? "（" + std::to_string(unknown) + " 个游戏里没有对应方块，跳过）" : std::string()) +
+           (p.layerMode != schematic::LayerMode::All ? "，只粘贴分层显示的部分" : ""));
+  }
+
+  /**
+   * B and C, on the worker thread: the printer's list of missing cells within reach (lowest first) and
+   * the item for the missing cell under the crosshair.
+   */
+  void planAutoPlace(const Settings &s, const LoadedFile &lf, const game::CameraState &cam) {
+    const auto now = std::chrono::steady_clock::now();
+    if (!(s.printer || s.autoSelect) || !lf.structure || !cam.valid || !projectionShown()) {
+      if (mPlanned) {
+        game::server::setPrinterPlan({});
+        game::server::setWantedItem("");
+        mPlanned = false;
+      }
+      return;
+    }
+    if (now < mNextPlan) return;
+    mNextPlan = now + std::chrono::milliseconds(100);
+    mPlanned = true;
+    ensureHandles();
+    if (mHandles.size() != mExpected.size()) return;
+    const auto &st = *lf.structure;
+    const double ex = cam.position[0], ey = cam.position[1], ez = cam.position[2];
+    const auto snap = game::blockSnapshot();
+
+    if (s.autoSelect) {
+      std::string wanted;
+      const double flip = s.flipForward ? -1.0 : 1.0;
+      const auto cells = render::rayCells({ex, ey, ez}, {cam.forward[0] * flip, cam.forward[1] * flip, cam.forward[2] * flip},
+                                          s.reach + 1.5);
+      for (std::size_t i = 1; i < cells.size(); i++) {
+        const auto &c = cells[i];
+        const int idx = expectedAt(s, st, c.x, c.y, c.z);
+        if (idx < 0) continue; // outside: not read, assume open
+        const game::BlockInfo *info = nullptr;
+        if (snap)
+          if (auto it = snap->find(game::packPos(c.x, c.y, c.z)); it != snap->end()) info = it->second;
+        if (info && !schematic::isReplaceable(info->name)) break; // the crosshair stops on a block
+        const auto &want = mExpected[std::size_t(idx)];
+        if (want.isAir() || want.isVoid()) continue;
+        wanted = schematic::heldItemFor(want).first;
+        break;
+      }
+      game::server::setWantedItem(wanted);
+    }
+
+    if (s.printer) {
+      struct Cand {
+        game::server::PrintOp op;
+        int y;
+        double d2;
+      };
+      std::vector<Cand> cands;
+      const double r2 = double(s.reach) * s.reach;
+      for (const auto &c : mChecks) {
+        if (c.status != schematic::CellStatus::Missing && c.status != schematic::CellStatus::Unknown) continue;
+        const auto &want = mExpected[std::size_t(c.palette)];
+        if (want.isAir() || want.isVoid() || !mHandles[std::size_t(c.palette)]) continue;
+        const double dx = c.x + 0.5 - ex, dy = c.y + 0.5 - ey, dz = c.z + 0.5 - ez;
+        const double d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 > r2) continue;
+        // Not inside the player (feet 1.62 below the eye, 1.8 tall, 0.6 wide).
+        const double feet = ey - 1.62;
+        if (c.x + 1 > ex - 0.3 && c.x < ex + 0.3 && c.z + 1 > ez - 0.3 && c.z < ez + 0.3 && c.y + 1 > feet &&
+            c.y < feet + 1.8)
+          continue;
+        auto [item, n] = schematic::heldItemFor(want);
+        if (item.empty()) continue; // upper halves come with their lower half
+        Cand cand{{{c.x, c.y, c.z, mHandles[std::size_t(c.palette)]}, item, n, false, {}}, c.y, d2};
+        // The other half of doors, tall plants and beds goes in with it.
+        auto pair = [&](int x, int y, int z, const char *bit) {
+          const int j = expectedAt(s, st, x, y, z);
+          if (j < 0 || !mHandles[std::size_t(j)]) return false;
+          const auto &other = mExpected[std::size_t(j)];
+          if (other.name != want.name || !stateIs(other, bit, 1)) return false;
+          cand.op.hasCompanion = true;
+          cand.op.companion = {x, y, z, mHandles[std::size_t(j)]};
+          return true;
+        };
+        if (stateIs(want, "upper_block_bit", 0)) pair(c.x, c.y + 1, c.z, "upper_block_bit");
+        if (stateIs(want, "head_piece_bit", 0))
+          pair(c.x + 1, c.y, c.z, "head_piece_bit") || pair(c.x - 1, c.y, c.z, "head_piece_bit") ||
+              pair(c.x, c.y, c.z + 1, "head_piece_bit") || pair(c.x, c.y, c.z - 1, "head_piece_bit");
+        cands.push_back(std::move(cand));
+      }
+      std::sort(cands.begin(), cands.end(), [](const Cand &a, const Cand &b) { return a.y != b.y ? a.y < b.y : a.d2 < b.d2; });
+      if (cands.size() > 64) cands.resize(64);
+      std::vector<game::server::PrintOp> plan;
+      plan.reserve(cands.size());
+      for (auto &c : cands) plan.push_back(std::move(c.op));
+      game::server::setPrinterPlan(std::move(plan));
+    } else {
+      game::server::setPrinterPlan({});
     }
   }
 

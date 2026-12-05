@@ -49,6 +49,11 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.ghostDetail = std::clamp(j.value("ghostDetail", s.ghostDetail), 0, 16);
   s.ghostAlpha = std::clamp(j.value("ghostAlpha", s.ghostAlpha), 0.1f, 1.0f);
   s.showTarget = j.value("showTarget", s.showTarget);
+  s.autoSelect = j.value("autoSelect", s.autoSelect);
+  s.printer = j.value("printer", s.printer);
+  s.printerSpeed = std::clamp(j.value("printerSpeed", s.printerSpeed), 1, 40);
+  s.reach = std::clamp(j.value("reach", s.reach), 2.0f, 8.0f);
+  s.pasteAir = j.value("pasteAir", s.pasteAir);
   return s;
 }
 
@@ -86,6 +91,11 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"ghostDetail", s.ghostDetail},
       {"ghostAlpha", s.ghostAlpha},
       {"showTarget", s.showTarget},
+      {"autoSelect", s.autoSelect},
+      {"printer", s.printer},
+      {"printerSpeed", s.printerSpeed},
+      {"reach", s.reach},
+      {"pasteAir", s.pasteAir},
   };
   std::error_code ec;
   std::filesystem::create_directories(file.parent_path(), ec);
