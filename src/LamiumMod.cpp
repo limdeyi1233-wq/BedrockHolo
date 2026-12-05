@@ -49,7 +49,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.11.0";
+constexpr const char *kVersion = "0.11.1";
 constexpr const char *kModuleId = "lamium.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -2013,7 +2013,7 @@ private:
     text(out, 24, top + 26, title, kCyan, 20);
     for (std::size_t i = 0; i < shown; i++) {
       const int col = int(i) / rows, row = int(i) % rows;
-      std::string line = shortName(mMaterials[i].name) + "  " + schematic::stacksText(mMaterials[i].count);
+      std::string line = shortName(mMaterials[i].name) + "  " + schematic::stacksText(mMaterials[i].count, schematic::stackSize(mMaterials[i].name));
       if (auto it = mMissingNear.find(mMaterials[i].name); it != mMissingNear.end())
         line += "  附近缺 " + std::to_string(it->second);
       const float lx = 24 + colW * float(col), ly = top + 36 + lineH * float(row + 1) - 4;

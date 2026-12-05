@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "schematic/McStructure.h"
@@ -31,7 +32,13 @@ std::pair<std::string, int> itemFor(const BlockSpec &block);
  */
 std::pair<std::string, int> heldItemFor(const BlockSpec &block);
 
-/** "19 组 + 18" for 1234 (stacks of 64); just the number below 64. */
-std::string stacksText(std::int64_t count);
+/** How many of an item make a stack: 64, 16 for signs and banners, 1 for buckets and beds. */
+int stackSize(std::string_view item);
+
+/**
+ * "1 潜影盒 + 3 组 + 18" for 1938 of an item stacking to 64: a shulker box holds 27 stacks (1728), a stack
+ * `stack` items; just the number below one stack. Items that do not stack count in boxes and single items.
+ */
+std::string stacksText(std::int64_t count, int stack = 64);
 
 } // namespace lamium::schematic

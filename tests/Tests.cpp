@@ -404,6 +404,15 @@ static void testMaterials() {
   CHECK(schematic::stacksText(5) == "5");
   CHECK(schematic::stacksText(64) == "1 组");
   CHECK(schematic::stacksText(1234) == "19 组 + 18");
+  CHECK(schematic::stacksText(1728) == "1 潜影盒");
+  CHECK(schematic::stacksText(1728 + 3 * 64 + 18) == "1 潜影盒 + 3 组 + 18");
+  CHECK(schematic::stacksText(2 * 1728 + 5) == "2 潜影盒 + 5");
+  CHECK(schematic::stacksText(40, 16) == "2 组 + 8");
+  CHECK(schematic::stacksText(432, 16) == "1 潜影盒");
+  CHECK(schematic::stacksText(20, 1) == "20");
+  CHECK(schematic::stacksText(30, 1) == "1 潜影盒 + 3");
+  CHECK(schematic::stackSize("minecraft:water_bucket") == 1 && schematic::stackSize("minecraft:oak_sign") == 16);
+  CHECK(schematic::stackSize("minecraft:stone") == 64);
 
   // Waterlogged: the second layer holds water under a slab and a door; a bucket each, not under air.
   s.palette.push_back(spec("minecraft:water", {{"liquid_depth", 0}}));

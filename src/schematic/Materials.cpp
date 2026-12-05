@@ -133,10 +133,27 @@ std::vector<MaterialLine> countMaterials(const McStructure &s, int yMin, int yMa
   return out;
 }
 
-std::string stacksText(std::int64_t count) {
-  if (count < 64) return std::to_string(count);
-  const auto stacks = count / 64, rest = count % 64;
-  return std::to_string(stacks) + " 组" + (rest ? " + " + std::to_string(rest) : "");
+int stackSize(std::string_view item) {
+  auto ends = [&](std::string_view s) { return item.size() >= s.size() && item.substr(item.size() - s.size()) == s; };
+  if (ends("_bucket") || ends(":bed") || ends("_bed") || ends(":cake")) return 1;
+  if (ends("_sign") || ends(":banner") || ends("_banner")) return 16;
+  return 64;
+}
+
+std::string stacksText(std::int64_t count, int stack) {
+  stack = std::max(stack, 1);
+  const std::int64_t box = 27LL * stack; // a shulker box: 27 slots
+  if (count < stack || (stack == 1 && count < box)) return std::to_string(count);
+  std::string out;
+  auto add = [&](std::int64_t n, const char *unit) {
+    if (!n) return;
+    if (!out.empty()) out += " + ";
+    out += std::to_string(n) + unit;
+  };
+  add(count / box, " 潜影盒");
+  if (stack > 1) add(count % box / stack, " 组");
+  add(count % (stack > 1 ? stack : box), "");
+  return out;
 }
 
 } // namespace lamium::schematic
