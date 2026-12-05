@@ -1,4 +1,4 @@
-// LitematicBE (formerly Lamium Projection) for LeviLauncher (Android).
+// BedrockHolo (formerly LitematicBE and Lamium Projection) for LeviLauncher (Android).
 //
 // Lists and reads .mcstructure files, keeps the placement settings in the
 // Mod Menu, and draws the projection over the game using the camera read from
@@ -51,14 +51,14 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.13.1";
-constexpr const char *kModuleId = "litematicbe.projection";
+constexpr const char *kVersion = "0.14.0";
+constexpr const char *kModuleId = "bedrockholo.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
-constexpr const char *kSwitchModule = "litematicbe.projection.switch";
-constexpr const char *kSwitchId = "litematicbe.projection.switch.toggle";
-constexpr const char *kMatSwitchModule = "litematicbe.projection.matswitch";
-constexpr const char *kMatSwitchId = "litematicbe.projection.matswitch.toggle";
+constexpr const char *kSwitchModule = "bedrockholo.projection.switch";
+constexpr const char *kSwitchId = "bedrockholo.projection.switch.toggle";
+constexpr const char *kMatSwitchModule = "bedrockholo.projection.matswitch";
+constexpr const char *kMatSwitchId = "bedrockholo.projection.matswitch.toggle";
 constexpr const char *kNoFiles = "（没有文件）";
 
 constexpr std::uint32_t kWhite = 0xFFFFFFFFu;
@@ -223,8 +223,8 @@ private:
   std::shared_ptr<const game::ghostgl::Atlas> mAtlas;
   std::string mAtlasKey;
   std::atomic_int mTextureGen{0};                    // bumped when the textures are read again
-  std::string mMigrateNote; // what the search for the old Lamium Projection folder found (set in load)
-  std::atomic_bool mOldModPresent{false};            // the old Lamium Projection is still installed
+  std::string mMigrateNote; // what the search for the old mod folders found (set in load)
+  std::atomic_bool mOldModPresent{false};            // an old version (LitematicBE or Lamium Projection) is still installed
   std::atomic_bool mGlCrashed{false};                // 3D drawing was switched off after a crash
   std::unordered_map<std::string, std::vector<std::string>> mChoiceLabels; // menu choices: key -> labels; mMutex
   std::array<int, 6> mCounts{};                // by CellStatus
@@ -249,15 +249,19 @@ private:
   std::thread mWorker;
 
   /**
-   * The mod was called Lamium Projection, and LeviLauncher keeps each mod in its own folder: copy the schematics,
-   * textures and settings from that folder once, and remember whether the old mod is still installed.
+   * The mod was called Lamium Projection, then LitematicBE, and LeviLauncher keeps each mod in its own folder.
+   * Returns 2 for a LitematicBE folder, 1 for a Lamium Projection one, 0 for anything else.
    */
-  static bool isOldMod(const std::filesystem::path &dir) {
+  static int oldModRank(const std::filesystem::path &dir) {
     std::error_code ec;
-    if (std::filesystem::exists(dir / "liblamium_projection.so", ec)) return true;
     std::ifstream in(dir / "manifest.json");
     const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    return text.find("\"Lamium Projection\"") != std::string::npos;
+    if (std::filesystem::exists(dir / "liblitematicbe.so", ec) || text.find("\"LitematicBE\"") != std::string::npos)
+      return 2;
+    if (std::filesystem::exists(dir / "liblamium_projection.so", ec) ||
+        text.find("\"Lamium Projection\"") != std::string::npos)
+      return 1;
+    return 0;
   }
 
   /** How many .mcstructure files are under dir (stops counting at limit). */
@@ -271,7 +275,8 @@ private:
   }
 
   /**
-   * Copies schematics, textures and settings from an old Lamium Projection folder: the mod's siblings first, then
+   * Copies schematics, textures and settings from an old version's folder (LitematicBE before Lamium Projection): the
+   * mod's siblings first, then
    * the mods of the launcher's other game versions. Runs at every start while this mod has no schematics, so it
    * keeps trying; it only copies and never deletes.
    */
@@ -283,15 +288,19 @@ private:
     std::vector<fs::path> found;
     const auto look = [&](const fs::path &mods) {
       for (const auto &entry : fs::directory_iterator(mods, ec))
-        if (entry.path() != root && isOldMod(entry.path())) found.push_back(entry.path());
+        if (entry.path() != root && oldModRank(entry.path()) > 0) found.push_back(entry.path());
     };
     look(root.parent_path());
     if (found.empty()) // .../minecraft/<version>/mods/<mod>: try the other versions' mods
       for (const auto &version : fs::directory_iterator(root.parent_path().parent_path().parent_path(), ec))
         if (version.path() != root.parent_path().parent_path()) look(version.path() / "mods");
+    std::stable_sort(found.begin(), found.end(), [&](const fs::path &a, const fs::path &b) {
+      const bool sa = a.parent_path() == root.parent_path(), sb = b.parent_path() == root.parent_path();
+      return sa != sb ? sa : oldModRank(a) > oldModRank(b); // this game version first, the newest name first
+    });
     for (const auto &old : found)
       if (old.parent_path() == root.parent_path()) mOldModPresent = true;
-    std::string note = found.empty() ? "没找到旧版「Lamium 投影」的文件夹" : "";
+    std::string note = found.empty() ? "没找到旧版（LitematicBE / Lamium 投影）的文件夹" : "";
     const bool empty = countSchematics(schematicsDir(), 1) == 0;
     for (const auto &old : found) {
       const int have = countSchematics(old / "data" / "schematics");
@@ -442,7 +451,7 @@ private:
         {"align", "调试", "dumpToggle", "按钮没反应时：拨一下这个开关也会导出", ConfigType::Toggle, "false", "", "", ""},
     };
 
-    pl::modmenu::ModuleBuilder menu(kModuleId, "LitematicBE");
+    pl::modmenu::ModuleBuilder menu(kModuleId, "BedrockHolo");
     menu.modId(mSelf.getId())
         .description("把 .mcstructure 结构投影到世界里，照着搭建。结构文件放在：" + schematicsDir().string() +
                      "；材质包（.zip/.mcpack 或 png 图片）放在：" + (mSelf.getDataDir() / "textures").string())
@@ -731,7 +740,7 @@ private:
 
   /** The on-screen "投影" switch: lit = projection shown. Turning its module off hides the switch. */
   void registerSwitch() {
-    const bool module = pl::modmenu::ModuleBuilder(kSwitchModule, "LitematicBE · 屏幕开关")
+    const bool module = pl::modmenu::ModuleBuilder(kSwitchModule, "BedrockHolo · 屏幕开关")
                             .modId(mSelf.getId())
                             .description("屏幕上的「投影」开关：亮着显示投影，暗着隐藏。关掉这一项就不显示开关，投影一直显示。")
                             .defaultEnabled(true)
@@ -740,7 +749,7 @@ private:
                               if (!on) instance().mSwitchOn = false;
                             })
                             .registerModule();
-    const bool button = module && pl::modmenu::ButtonBuilder(kSwitchId, "LitematicBE 开关")
+    const bool button = module && pl::modmenu::ButtonBuilder(kSwitchId, "BedrockHolo 开关")
                                       .moduleId(kSwitchModule)
                                       .modId(mSelf.getId())
                                       .label("投影")
@@ -761,7 +770,7 @@ private:
 
   /** The on-screen "材料" switch: lit = materials list shown. Turning its module off leaves the menu setting alone. */
   void registerMaterialsSwitch() {
-    const bool module = pl::modmenu::ModuleBuilder(kMatSwitchModule, "LitematicBE · 材料清单开关")
+    const bool module = pl::modmenu::ModuleBuilder(kMatSwitchModule, "BedrockHolo · 材料清单开关")
                             .modId(mSelf.getId())
                             .description("屏幕上的「材料」开关：亮着显示材料清单，暗着隐藏。关掉这一项就不显示开关，由菜单里的设置决定。")
                             .defaultEnabled(true)
@@ -770,7 +779,7 @@ private:
                               if (!on) instance().mMatSwitchOn = false;
                             })
                             .registerModule();
-    const bool button = module && pl::modmenu::ButtonBuilder(kMatSwitchId, "LitematicBE 材料清单开关")
+    const bool button = module && pl::modmenu::ButtonBuilder(kMatSwitchId, "BedrockHolo 材料清单开关")
                                       .moduleId(kMatSwitchModule)
                                       .modId(mSelf.getId())
                                       .label("材料")
@@ -822,7 +831,7 @@ private:
     const std::string name = "camera-" + std::to_string(stamp) + ".txt";
     // The mod folder always works; Download is easier to find but may be refused by Android.
     const std::filesystem::path places[] = {mSelf.getDataDir() / "debug" / name,
-                                            std::filesystem::path("/storage/emulated/0/Download/LitematicBE") / name};
+                                            std::filesystem::path("/storage/emulated/0/Download/BedrockHolo") / name};
     std::string written, lastError;
     for (const auto &file : places) {
       std::string error;
@@ -991,7 +1000,7 @@ private:
     bg.color = kPanelBg;
     bg.x3 = 10;
     out.push_back(bg);
-    text(out, x, y, std::string("LitematicBE ") + kVersion, kCyan, 28);
+    text(out, x, y, std::string("BedrockHolo ") + kVersion, kCyan, 28);
     y += 32;
     if (lf.structure) {
       const auto &st = *lf.structure;
@@ -1081,7 +1090,7 @@ private:
     }
     if (mOldModPresent) {
       y += 22;
-      text(out, x, y, "旧版「Lamium 投影」还装着，两个一起运行会冲突：先确认结构文件已经复制过来，再在 LeviLauncher 里删掉它", kYellow,
+      text(out, x, y, "旧版（LitematicBE / Lamium 投影）还装着，两个一起运行会冲突：先确认结构文件已经复制过来，再在 LeviLauncher 里删掉它", kYellow,
            18);
     }
     if (mGlCrashed && !s.gl3d) {

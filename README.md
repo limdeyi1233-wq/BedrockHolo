@@ -1,10 +1,10 @@
-# LitematicBE（安卓版）
+# BedrockHolo（安卓版）
 
-给 Minecraft 基岩版安卓用的结构投影模组（以前叫“Lamium 投影”），通过 [LeviLauncher 安卓版](https://github.com/LiteLDev/LeviLauncher-Android) 加载（原生 `.so` 模组，不是 Add-on，不用开实验玩法）。
+给 Minecraft 基岩版安卓用的结构投影模组（以前叫“LitematicBE”“Lamium 投影”），通过 [LeviLauncher 安卓版](https://github.com/LiteLDev/LeviLauncher-Android) 加载（原生 `.so` 模组，不是 Add-on，不用开实验玩法）。
 
 思路来自 [Lamium](https://github.com/amatouhake/Lamium) 的“设计图”功能。本仓库是独立实现，没有复制 Lamium 的代码。
 
-## 功能（0.13.0）
+## 功能（0.14.0）
 
 模组菜单里按 5 类分页（旧版启动器显示成按同样顺序分组的列表）：
 
@@ -27,10 +27,10 @@
 ## 安装
 
 1. 安装 LeviLauncher 安卓版，并用它装好基岩版（需要 Google Play 正版）。
-2. 下载 `litematicbe.levipack`（Releases 里有每个版本），在 LeviLauncher 里导入。
-3. 启动游戏，打开模组菜单，找到“LitematicBE”。
+2. 下载 `bedrockholo.levipack`（Releases 里有每个版本），在 LeviLauncher 里导入。
+3. 启动游戏，打开模组菜单，找到“BedrockHolo”。
 
-从旧版“Lamium 投影”升级：导入新版后第一次启动，会自动把旧文件夹里的结构文件、材质和设置复制过来；之后在 LeviLauncher 里删掉旧的 Lamium 投影（两个一起运行会冲突，没删的话屏幕上会提醒）。
+从旧版（LitematicBE 或“Lamium 投影”）升级：先别删旧版，导入新版后启动游戏，新版没有结构文件时会自动把旧文件夹里的结构文件、材质和设置复制过来（左上角会显示找到了什么）。确认结构文件都在之后，再在 LeviLauncher 里删掉旧版（两个一起运行会冲突，没删的话屏幕上会提醒）。删模组会连它文件夹里的结构文件一起删掉，最好另外备份一份。
 
 ## 放结构文件
 
@@ -46,7 +46,7 @@
 tools/build.sh /path/to/android-ndk
 ```
 
-产物在 `dist/litematicbe.levipack`。
+产物在 `dist/bedrockholo.levipack`。
 
 跑电脑上的单元测试（不需要 NDK）：
 
