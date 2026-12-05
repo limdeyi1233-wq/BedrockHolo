@@ -15,6 +15,7 @@ add_library(lamium_core STATIC
     src/schematic/PaletteIndex.cpp
     src/schematic/Verify.cpp
     src/render/Projection.cpp
+    src/render/Shapes.cpp
     src/game/CameraScan.cpp
     src/game/Memory.cpp
     src/game/BlockTag.cpp

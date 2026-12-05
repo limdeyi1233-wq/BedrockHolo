@@ -17,6 +17,7 @@
 #include "game/BlockReader.h"
 #include "game/Memory.h"
 #include "render/Projection.h"
+#include "render/Shapes.h"
 #include "schematic/Materials.h"
 #include "schematic/McStructure.h"
 #include "schematic/Names.h"
@@ -641,6 +642,123 @@ void testHeldItem() {
   CHECK(item("minecraft:wooden_door", {{"upper_block_bit", 0}}).first == "minecraft:wooden_door");
 }
 
+void testShapes() {
+  using render::Quad;
+  using render::Shape;
+  using render::TexFace;
+  using schematic::BlockSpec;
+  using schematic::StateMap;
+  auto upArea = [](const Shape &s, double atY) {
+    double a = 0;
+    for (const auto &q : s.quads)
+      if (q.n.y > 0.9 && std::abs(q.o.y - atY) < 1e-9) a += std::abs(q.u.x * q.v.z - q.u.z * q.v.x);
+    return a;
+  };
+  auto bounds = [](const Shape &s, double &lo, double &hi, char axis) {
+    lo = 1e9, hi = -1e9;
+    for (const auto &q : s.quads)
+      for (const auto &p : {q.o, render::Vec3{q.o.x + q.u.x + q.v.x, q.o.y + q.u.y + q.v.y, q.o.z + q.u.z + q.v.z}}) {
+        const double v = axis == 'x' ? p.x : axis == 'y' ? p.y : p.z;
+        lo = std::min(lo, v), hi = std::max(hi, v);
+      }
+  };
+
+  const auto stone = render::blockShape({"minecraft:stone", {}});
+  CHECK(stone.full && stone.quads.size() == 6);
+  for (const auto &q : stone.quads) CHECK(q.onSide && !q.twoSided);
+
+  const auto slab = render::blockShape({"minecraft:oak_slab", {{"minecraft:vertical_half", std::string("bottom")}}});
+  CHECK(!slab.full && slab.quads.size() == 6 && std::abs(upArea(slab, 0.5) - 1) < 1e-9);
+  const auto top = render::blockShape({"minecraft:oak_slab", {{"minecraft:vertical_half", std::string("top")}}});
+  CHECK(std::abs(upArea(top, 1.0) - 1) < 1e-9);
+  CHECK(render::isFullCube({"minecraft:double_stone_block_slab", {}}));
+
+  // Stairs: the faces pressed together are left out; half the top at 0.5, half at 1.
+  const auto east = render::blockShape({"minecraft:oak_stairs", StateMap{{"weirdo_direction", 0}}});
+  CHECK(east.quads.size() == 11 && std::abs(upArea(east, 0.5) - 0.5) < 1e-9 && std::abs(upArea(east, 1) - 0.5) < 1e-9);
+  for (const auto &q : east.quads)
+    if (q.n.y > 0.9 && q.o.y > 0.9) CHECK(q.o.x >= 0.5 - 1e-9); // high half to the east
+  const auto north = render::blockShape({"minecraft:oak_stairs", StateMap{{"weirdo_direction", 3}}});
+  for (const auto &q : north.quads)
+    if (q.n.y > 0.9 && q.o.y > 0.9) CHECK(q.o.z + q.v.z <= 0.5 + 1e-9 && q.o.z <= 0.5 + 1e-9);
+  const auto upside = render::blockShape({"minecraft:oak_stairs", StateMap{{"upside_down_bit", 1}}});
+  CHECK(std::abs(upArea(upside, 1) - 1) < 1e-9); // flat top
+
+  // Rails: flat, sloped toward the named side, curves use the turned texture.
+  const auto ns = render::blockShape({"minecraft:rail", StateMap{{"rail_direction", 0}}});
+  CHECK(ns.quads.size() == 1 && ns.quads[0].tex == TexFace::Side && ns.quads[0].twoSided);
+  CHECK(std::abs(ns.quads[0].v.z - 1) < 1e-9); // texture runs north-south
+  const auto ew = render::blockShape({"minecraft:rail", StateMap{{"rail_direction", 1}}});
+  CHECK(std::abs(std::abs(ew.quads[0].v.x) - 1) < 1e-9);
+  const auto curve = render::blockShape({"minecraft:rail", StateMap{{"rail_direction", 8}}});
+  CHECK(curve.quads[0].tex == TexFace::Up);
+  const auto risingEast = render::blockShape({"minecraft:rail", StateMap{{"rail_direction", 2}}});
+  {
+    const auto &q = risingEast.quads[0];
+    const render::Vec3 corners[4] = {q.o, {q.o.x + q.u.x, q.o.y + q.u.y, q.o.z + q.u.z},
+                                     {q.o.x + q.v.x, q.o.y + q.v.y, q.o.z + q.v.z},
+                                     {q.o.x + q.u.x + q.v.x, q.o.y + q.u.y + q.v.y, q.o.z + q.u.z + q.v.z}};
+    for (const auto &c : corners) CHECK((c.y > 0.5) == (c.x > 0.5));
+  }
+  const auto powered = render::blockShape({"minecraft:golden_rail", StateMap{{"rail_direction", 0}, {"rail_data_bit", 1}}});
+  CHECK(powered.quads[0].tex == TexFace::Up);
+
+  // Plants cross, torches too.
+  CHECK(render::blockShape({"minecraft:poppy", {}}).quads.size() == 2);
+  CHECK(render::blockShape({"minecraft:oak_sapling", {}}).quads.size() == 2);
+  CHECK(render::blockShape({"minecraft:torch", {}}).quads.size() == 2);
+  CHECK(render::blockShape({"minecraft:melon_stem", {}}).quads.size() == 2);
+  CHECK(render::blockShape({"minecraft:crimson_stem", {}}).full);
+
+  // Fences: arms only where connects says.
+  CHECK(render::connectFamily("minecraft:oak_fence") == render::Family::Fence);
+  CHECK(render::connectFamily("minecraft:glass_pane") == render::Family::Pane);
+  CHECK(render::connectFamily("minecraft:oak_fence_gate") == render::Family::None);
+  double lo, hi;
+  const auto post = render::blockShape({"minecraft:oak_fence", {}}, [](int, int) { return false; });
+  bounds(post, lo, hi, 'z');
+  CHECK(lo > 0.3 && hi < 0.7);
+  const auto armN = render::blockShape({"minecraft:oak_fence", {}}, [](int dx, int dz) { return dx == 0 && dz == -1; });
+  bounds(armN, lo, hi, 'z');
+  CHECK(lo < 1e-9 && hi < 0.7);
+  CHECK(render::joins(render::Family::Fence, {"minecraft:stone", {}}));
+  CHECK(render::joins(render::Family::Fence, {"minecraft:spruce_fence", {}}));
+  CHECK(!render::joins(render::Family::Fence, {"minecraft:air", {}}));
+  CHECK(!render::joins(render::Family::Pane, {"minecraft:oak_slab", {}}));
+
+  // Doors: facing east, closed, against the west side; trapdoors closed lie flat.
+  const auto door = render::blockShape({"minecraft:oak_door", StateMap{{"direction", 0}}});
+  bounds(door, lo, hi, 'x');
+  CHECK(lo < 1e-9 && hi < 0.2);
+  const auto trap = render::blockShape({"minecraft:oak_trapdoor", {}});
+  bounds(trap, lo, hi, 'y');
+  CHECK(lo < 1e-9 && hi < 0.2);
+  const auto trapOpen = render::blockShape({"minecraft:oak_trapdoor", StateMap{{"open_bit", 1}, {"direction", 3}}});
+  bounds(trapOpen, lo, hi, 'z');
+  CHECK(lo > 0.8); // facing north: against the south side
+
+  // Turning a shape like a placement: east stairs turned once face south.
+  auto turned = east;
+  render::transformShape(turned, false, false, 1);
+  for (const auto &q : turned.quads)
+    if (q.n.y > 0.9 && q.o.y > 0.9) CHECK(q.o.z >= 0.5 - 1e-9 || q.o.z + q.v.z >= 0.5 - 1e-9);
+  // Faces pressed together: hidden when the neighbour's face covers them.
+  auto eastFace = [](const Shape &s) {
+    for (const auto &q : s.quads)
+      if (q.onSide && q.n.x > 0.9) return q;
+    return Quad{};
+  };
+  CHECK(render::hiddenBy(eastFace(slab), slab));
+  CHECK(render::hiddenBy(eastFace(slab), stone));
+  CHECK(!render::hiddenBy(eastFace(stone), slab));
+  CHECK(!render::hiddenBy(eastFace(east), east)); // full-height side against the low step
+  CHECK(!render::hiddenBy(eastFace(slab), top));
+  auto mirrored = east;
+  render::transformShape(mirrored, true, false, 0);
+  for (const auto &q : mirrored.quads)
+    if (q.n.y > 0.9 && q.o.y > 0.9) CHECK(q.o.x + q.u.x <= 0.5 + 1e-9 && q.o.x <= 0.5 + 1e-9);
+}
+
 int main(int argc, char **argv) {
   if (argc > 1) {
     testSampleFile(argv[1]);
@@ -650,6 +768,7 @@ int main(int argc, char **argv) {
   testMaterials();
   testPaletteIndex();
   testHeldItem();
+  testShapes();
   testNames();
   testBrArchive();
   testVerify();
