@@ -59,7 +59,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.27.0";
+constexpr const char *kVersion = "0.28.0";
 constexpr const char *kModuleId = "bedrockholo.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1007,9 +1007,9 @@ private:
         {"player", "移动", "autoSprint", "自动疾跑", ConfigType::Toggle, b(s.autoSprint), "", "",
          "一直按住疾跑键：往前走就是疾跑。游戏照常判断能不能跑（要往前走、饱食度够）。联机也能用"},
         {"player", "移动", "edgeGuard", "防掉边", ConfigType::Toggle, b(s.edgeGuard), "", "",
-         "站在方块边上时自动按住潜行，走不下去；离开边就松开。需要第一人称视角（按镜头位置算脚的位置）。联机也能用"},
+         "走到方块边上会停住，不用潜行也不减速；往里走、沿着边走都照常。跳起来可以离开边。需要第一人称视角（按镜头位置算脚的位置）"},
         {"player", "移动", "edgeMargin", "提前量（1/100 格）", ConfigType::SliderInt, std::to_string(s.edgeMargin), "5",
-         "60", "离边多远就开始潜行；跑得快时调大一点"},
+         "60", "停在离边多远的地方（身体至少还有这么多压在方块上）；联机掉下去时调大一点"},
         {"player", "战斗", "autoAttack", "自动攻击", ConfigType::Toggle, b(mAutoAttack.load()), "", "",
          "按间隔自动点攻击（准星对着的生物或方块）。只在这次游戏里有效，重启后是关的。服务器可能把太快的点击当作作弊"},
         {"player", "战斗", "attackTicks", "间隔（游戏刻，20 刻 = 1 秒）", ConfigType::SliderInt,
@@ -1719,7 +1719,7 @@ private:
         game::server::setRestock(s.restock);
         game::nightvision::set(s.nightVision, float(s.nightStrength) / 100.0f);
         game::input::setSprint(s.autoSprint);
-        game::input::setEdgeGuard(s.edgeGuard);
+        game::input::setEdgeGuard(s.edgeGuard, float(s.edgeMargin) / 100.0f);
         game::setEdgeScan(s.edgeGuard, float(s.edgeMargin) / 100.0f);
         game::input::setAttack(mAutoAttack, s.attackTicks);
         if (auto r = game::server::takeRestocked())
@@ -1740,7 +1740,7 @@ private:
         }
         game::nightvision::set(false, 0);
         game::input::setSprint(false);
-        game::input::setEdgeGuard(false);
+        game::input::setEdgeGuard(false, 0);
         game::setEdgeScan(false, 0);
         game::input::setAttack(false, 10);
         game::server::setRestock(false);
@@ -1862,7 +1862,11 @@ private:
       if (s.autoSprint || s.edgeGuard || mAutoAttack) {
         y += 22;
         const int edge = game::edgeState();
-        text(out, x, y, game::input::status() + (s.edgeGuard ? edge == 1 ? "  在边上" : edge == 0 ? "  不在边上" : "  不在地面" : ""),
+        text(out, x, y,
+             game::input::status() +
+                 (s.edgeGuard ? (edge == 1 ? "  在边上" : edge == 0 ? "  不在边上" : "  不在地面") +
+                                    std::string("  拦下 ") + std::to_string(game::input::edgeGuarded()) + " 次"
+                              : ""),
              kGreen, 18);
       }
       // Waterlogged blocks near the camera: how many, how many still dry, whether their water layer was read.

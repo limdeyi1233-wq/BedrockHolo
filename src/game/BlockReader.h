@@ -105,6 +105,22 @@ std::shared_ptr<const SurfaceMap> surfaceSnapshot();
 void setEdgeScan(bool on, float margin);
 int edgeState();
 
+/**
+ * The ground around the feet for the edge guard, read each frame: for the 7 × 7 block columns around the feet,
+ * bit 0 = the block in the layer the feet stand on (ly) is there, bit 1 = the block under it is a full block.
+ */
+struct SupportGrid {
+  bool valid = false;
+  int ox = 0, oz = 0, ly = 0; // the grid's first column, the layer
+  std::uint8_t cells[49]{};
+  std::int64_t atMs = 0;      // steady clock, when read
+  [[nodiscard]] int at(int x, int z) const {
+    const int i = x - ox, k = z - oz;
+    return i < 0 || k < 0 || i >= 7 || k >= 7 ? -1 : cells[i * 7 + k];
+  }
+};
+SupportGrid supportGrid();
+
 /** For the info HUD, read every frame: the block under the crosshair and the light at the feet. */
 struct HudReads {
   bool valid = false;

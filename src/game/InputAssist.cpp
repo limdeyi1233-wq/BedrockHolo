@@ -1,6 +1,8 @@
 #include "game/InputAssist.h"
 
 #include <algorithm>
+#include <cmath>
+#include <thread>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -38,6 +40,18 @@ constexpr std::size_t kNodeKey = 0x20, kNodeFunc = 0x60;
 constexpr std::size_t kFuncCallSlot = 6; // std::__function::__base: operator() after the two destructors and the
                                          // __clone / destroy pairs
 
+// PlayerMovement::calculateMoveVector(MoveInputState const&, bool flying, ActorDataFlagComponent const&,
+// bool inWater, SneakingComponent const*) -> Vec2 (strafe, left positive; forward): its first 16 instructions.
+constexpr std::uint32_t kMoveCode[] = {0x6DBB23E9, 0xA9017BFD, 0xF90013F7, 0xA90357F6, 0xA9044FF4, 0x910043FD,
+                                       0x2D408400, 0xAA0403F3, 0x2A0303F4, 0xAA0203F5, 0x2A0103F6, 0x1E202008,
+                                       0x54000061, 0x1E202028, 0x54000340, 0x1E200802};
+// MoveInputState: the button flags first (bits 9-16 the eight move directions), then the analog move vector.
+constexpr std::uint32_t kDirectionBits = 0x1FE00;
+struct Vec2 {
+  float x, y;
+};
+using MoveFn = Vec2 (*)(const void *state, bool flying, const void *flags, bool inWater, const void *sneaking);
+
 using TickFn = void (*)(void *self, void *clientInstance, void *client, void *context, std::uint32_t multi);
 using CallFn = void (*)(void *func, std::uint8_t *focus, void *client);
 
@@ -53,7 +67,11 @@ std::mutex gMutex; // gStatus, gInstallDone
 bool gInstallDone = false;
 int gInstallTries = 0;
 std::string gStatus = "自动按键：等待游戏加载";
-void *gOriginal = nullptr;
+void *gOriginal = nullptr, *gMoveOriginal = nullptr;
+std::atomic_bool gMoveHooked{false};
+std::atomic<std::thread::id> gClientThread{};
+std::atomic<float> gMargin{0.15f};
+std::atomic<std::uint64_t> gGuarded{0};
 std::uintptr_t gCodeLo = 0, gCodeHi = 0;
 
 std::atomic_bool gWantSprint{false}, gWantSneak{false}, gWantAttack{false};
@@ -158,8 +176,9 @@ void afterTick(void *self, void *client) {
     check(self);
     std::lock_guard lock(gMutex);
     char buf[160];
-    std::snprintf(buf, sizeof(buf), st.usable ? "自动按键：可用（疾跑 %d 潜行 %d 攻击 %d）" : "自动按键：按钮表不对（%d %d %d），不可用",
-                  st.counts[0], st.counts[1], st.counts[2]);
+    std::snprintf(buf, sizeof(buf),
+                  st.usable ? "自动按键：可用（疾跑 %d 潜行 %d 攻击 %d）%s" : "自动按键：按钮表不对（%d %d %d），不可用%s",
+                  st.counts[0], st.counts[1], st.counts[2], gMoveHooked ? "  防掉边：改移动" : "  防掉边：用潜行");
     gStatus = buf;
   }
   if (!st.usable) return;
@@ -182,7 +201,7 @@ void afterTick(void *self, void *client) {
     st.sprintDown = false;
   }
 
-  const bool sneak = live && gWantSneak.load() && edgeState() == 1;
+  const bool sneak = live && gWantSneak.load() && !gMoveHooked && edgeState() == 1;
   if (sneak != st.sneakDown) {
     press(self, client, kSneak, sneak, 0);
     st.sneakDown = sneak;
@@ -199,7 +218,125 @@ void afterTick(void *self, void *client) {
   }
 }
 
+// ---- edge guard: the move vector itself keeps the player on the block, no sneaking ----
+
+constexpr double kHalf = 0.3, kFriction = 0.546; // body half width; ground speed kept per tick
+struct Guard {
+  SupportGrid grid;
+  double x = 0, z = 0, feet = 0, margin = 0.15;
+  /** Ground within a 0.6 step under the body moved by (dx, dz), kept `margin` inside its sides. */
+  [[nodiscard]] bool supported(double dx, double dz, double m) const {
+    const double x0 = x - kHalf + m + dx, x1 = x + kHalf - m + dx, z0 = z - kHalf + m + dz, z1 = z + kHalf - m + dz;
+    const bool lowStep = feet - grid.ly <= 0.6; // the block under the layer is within a step
+    for (int cx = int(std::floor(x0)); cx <= int(std::floor(x1 - 1e-9)); cx++)
+      for (int cz = int(std::floor(z0)); cz <= int(std::floor(z1 - 1e-9)); cz++) {
+        const int c = grid.at(cx, cz);
+        if (c < 0 || (c & 1) || (lowStep && (c & 2))) return true; // outside the grid: not known, let it go
+      }
+    return false;
+  }
+  [[nodiscard]] bool clear(double dx, double dz) const {
+    const int steps = std::max(1, int(std::ceil(std::max(std::abs(dx), std::abs(dz)) / 0.1)));
+    for (int i = 1; i <= steps; i++)
+      if (!supported(dx * i / steps, dz * i / steps, margin)) return false;
+    return true;
+  }
+};
+
+/**
+ * The input (world x, z) cut down so that the player, sliding to a stop afterwards, stays on the ground: per
+ * axis the largest share of the input that does, or a brake against the current velocity when even stopping
+ * the input would slide off.
+ */
+std::pair<double, double> guardInput(const Guard &g, double x, double z, double vx, double vz, double accel) {
+  const double slide = 1 / (1 - kFriction);
+  const auto axis = [&](double in, double v, bool alongX) {
+    const auto reaches = [&](double i) {
+      const double d = (v * kFriction + i * accel) * slide;
+      return alongX ? g.clear(d, 0) : g.clear(0, d);
+    };
+    if (reaches(in)) return in;
+    const auto best = [&](double good, double bad) { // the furthest from `good` toward `bad` that still reaches
+      for (int i = 0; i < 10; i++) {
+        const double mid = (good + bad) / 2;
+        (reaches(mid) ? good : bad) = mid;
+      }
+      return good;
+    };
+    if (reaches(0)) return in == 0 ? 0.0 : best(0, in);
+    if (v == 0) return 0.0;
+    const double brake = v > 0 ? -1.0 : 1.0;
+    return reaches(brake) ? best(brake, 0) : brake;
+  };
+  double gx = axis(x, vx, true), gz = axis(z, vz, false);
+  if (gx != 0 && gz != 0 && !g.clear((vx * kFriction + gx * accel) * slide, (vz * kFriction + gz * accel) * slide)) {
+    gx = axis(0, vx, true);
+    gz = axis(0, vz, false);
+  }
+  const double len = std::hypot(gx, gz);
+  if (len > 1) gx /= len, gz /= len;
+  return {gx, gz};
+}
+
+struct Motion { // the player's speed, from the camera between ticks (client thread)
+  double x = 0, z = 0, vx = 0, vz = 0;
+  Clock::time_point at{};
+} gMotion;
+
+Vec2 moveDetour(const void *state, bool flying, const void *flags, bool inWater, const void *sneaking) {
+  const Vec2 out = reinterpret_cast<MoveFn>(gMoveOriginal)(state, flying, flags, inWater, sneaking);
+  if (!gWantSneak.load(std::memory_order_relaxed) || flying || inWater || !state ||
+      std::this_thread::get_id() != gClientThread.load(std::memory_order_relaxed))
+    return out;
+  const auto cam = latestCamera();
+  if (!cam.valid) return out;
+  const auto now = Clock::now();
+  auto &m = gMotion;
+  const double dt = std::chrono::duration<double>(now - m.at).count();
+  if (dt > 0.3) {
+    m = {cam.position[0], cam.position[2], 0, 0, now};
+  } else if (dt >= 0.04) { // per tick (20 a second)
+    m.vx = (cam.position[0] - m.x) / dt * 0.05;
+    m.vz = (cam.position[2] - m.z) / dt * 0.05;
+    m.x = cam.position[0], m.z = cam.position[2], m.at = now;
+  }
+  Guard g;
+  g.grid = supportGrid();
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+  if (!g.grid.valid || ms - g.grid.atMs > 200) return out; // not standing on the ground (or not read)
+  g.x = cam.position[0], g.z = cam.position[2], g.feet = double(cam.position[1]) - 1.62;
+  g.margin = gMargin.load();
+  if (g.feet - g.grid.ly > 1.05 || !g.supported(0, 0, g.margin)) return out; // in the air, or already past the edge
+  // Input to world: yaw from the camera, facing +z at 0 and turning toward -x.
+  const double fl = std::hypot(double(cam.forward[0]), double(cam.forward[2]));
+  if (fl < 1e-6) return out;
+  const double c = cam.forward[2] / fl, s = -cam.forward[0] / fl;
+  const double wx = out.x * c - out.y * s, wz = out.x * s + out.y * c;
+  const double speed = std::hypot(m.vx, m.vz);
+  const auto [gx, gz] = guardInput(g, wx, wz, m.vx, m.vz, speed > 0.2 ? 0.18 : 0.14);
+  if (std::abs(gx - wx) < 1e-6 && std::abs(gz - wz) < 1e-6) return out;
+  const Vec2 guarded{float(gx * c + gz * s), float(-gx * s + gz * c)};
+  // What is sent to the server is the input state, not this vector: keep the state to the guarded vector, as an
+  // analog input without direction keys (sneaking scales it again).
+  auto *st = const_cast<std::uint8_t *>(static_cast<const std::uint8_t *>(state));
+  std::uint32_t bits;
+  std::memcpy(&bits, st, 4);
+  Vec2 analog;
+  std::memcpy(&analog, st + 4, sizeof(analog));
+  double raw = std::hypot(double(analog.x), double(analog.y));
+  raw = raw > 1e-6 ? std::min(raw, 1.0) : ((bits & kDirectionBits) ? 1.0 : 0.0);
+  const double outLen = std::hypot(double(out.x), double(out.y));
+  const double scale = raw > 0 && outLen > 1e-6 ? outLen / raw : 1.0;
+  bits &= ~kDirectionBits;
+  std::memcpy(st, &bits, 4);
+  const Vec2 sent{float(guarded.x / scale), float(guarded.y / scale)};
+  std::memcpy(st + 4, &sent, sizeof(sent));
+  gGuarded.fetch_add(1, std::memory_order_relaxed);
+  return guarded;
+}
+
 void tickDetour(void *self, void *clientInstance, void *client, void *context, std::uint32_t multi) {
+  gClientThread.store(std::this_thread::get_id(), std::memory_order_relaxed);
   reinterpret_cast<TickFn>(gOriginal)(self, clientInstance, client, context, multi);
   if (self && client) afterTick(self, client);
 }
@@ -224,20 +361,26 @@ bool install(std::string &status) {
     status = gStatus;
     return false;
   }
-  std::vector<std::uintptr_t> hits;
+  std::vector<std::uintptr_t> hits, moveHits;
   for (const auto &seg : mod->segments()) {
     if (!seg.exec || seg.size < sizeof(kTickCode)) continue;
     gCodeLo = gCodeLo ? std::min(gCodeLo, seg.start) : seg.start;
     gCodeHi = std::max(gCodeHi, seg.start + seg.size);
     const auto *w = reinterpret_cast<const std::uint32_t *>(seg.start);
     const std::size_t n = seg.size / 4 - std::size(kTickCode);
-    for (std::size_t i = 0; i < n && hits.size() < 2; i++)
-      if (w[i] == kTickCode[0] && std::memcmp(w + i, kTickCode, sizeof(kTickCode)) == 0)
+    for (std::size_t i = 0; i < n; i++) {
+      if (w[i] == kTickCode[0] && hits.size() < 2 && std::memcmp(w + i, kTickCode, sizeof(kTickCode)) == 0)
         hits.push_back(seg.start + i * 4);
+      if (w[i] == kMoveCode[0] && moveHits.size() < 2 && std::memcmp(w + i, kMoveCode, sizeof(kMoveCode)) == 0)
+        moveHits.push_back(seg.start + i * 4);
+    }
   }
   if (hits.size() != 1) return giveUp(hits.empty() ? "这个游戏版本里没找到输入处理函数" : "输入处理函数不唯一");
   if (pl::memory::hook(reinterpret_cast<void *>(hits[0]), reinterpret_cast<void *>(&tickDetour), &gOriginal) != 0)
     return giveUp("挂钩失败");
+  gMoveHooked = moveHits.size() == 1 &&
+                pl::memory::hook(reinterpret_cast<void *>(moveHits[0]), reinterpret_cast<void *>(&moveDetour),
+                                 &gMoveOriginal) == 0;
   gInstallDone = true;
   gStatus = "自动按键：已挂钩，等待输入";
   status = gStatus;
@@ -245,7 +388,12 @@ bool install(std::string &status) {
 }
 
 void setSprint(bool on) { gWantSprint = on; }
-void setEdgeGuard(bool on) { gWantSneak = on; }
+void setEdgeGuard(bool on, float margin) {
+  gWantSneak = on;
+  gMargin = margin;
+}
+
+std::uint64_t edgeGuarded() { return gGuarded.load(); }
 void setAttack(bool on, int intervalTicks) {
   gWantAttack = on;
   gAttackTicks = intervalTicks;

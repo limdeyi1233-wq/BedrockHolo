@@ -1,6 +1,7 @@
 #include "game/BlockReader.h"
 
 #include <algorithm>
+#include <chrono>
 #include <atomic>
 #include <cinttypes>
 #include <cmath>
@@ -315,6 +316,7 @@ void hudFrame(const ReadableMap &map, const float *pos, const float *fwd, std::u
   gHud = r;
 }
 
+SupportGrid gGrid; // under gMutex
 std::atomic_bool gEdgeOn{false};
 std::atomic<float> gEdgeMargin{0.2f};
 std::atomic_int gEdge{-1};
@@ -337,6 +339,8 @@ void edgeFrame(const ReadableMap &map, const float *pos) {
     for (const double dz : {-kHalf, kHalf}) ground = ground || solid(x + dx, z + dz);
   if (!ground || feet - ly > 1.05) {
     gEdge = -1;
+    std::lock_guard lock(gMutex);
+    gGrid.valid = false;
     return;
   }
   const double r = kHalf + std::clamp(double(gEdgeMargin.load()), 0.0, 1.0);
@@ -345,6 +349,22 @@ void edgeFrame(const ReadableMap &map, const float *pos) {
     for (const double dz : {-r, 0.0, r})
       if ((dx != 0 || dz != 0) && !solid(x + dx, z + dz)) edge = 1;
   gEdge = edge;
+
+  SupportGrid g;
+  g.valid = true;
+  g.ox = int(std::floor(x)) - 3;
+  g.oz = int(std::floor(z)) - 3;
+  g.ly = ly;
+  for (int i = 0; i < 7; i++)
+    for (int k = 0; k < 7; k++) {
+      const auto *at = infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(g.ox + i, ly, g.oz + k)));
+      const auto *under = infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(g.ox + i, ly - 1, g.oz + k)));
+      g.cells[i * 7 + k] = std::uint8_t((at && blockKind(at) != 0 ? 1 : 0) | (under && blockKind(under) == 1 ? 2 : 0));
+    }
+  g.atMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+               .count();
+  std::lock_guard lock(gMutex);
+  gGrid = g;
 }
 
 /** The power of a redstone dust (its redstone_signal state); -1 for anything else. */
@@ -544,6 +564,11 @@ void setEdgeScan(bool on, float margin) {
 }
 
 int edgeState() { return gEdge.load(); }
+
+SupportGrid supportGrid() {
+  std::lock_guard lock(gMutex);
+  return gGrid;
+}
 
 void setHudReads(bool on) {
   gHudOn = on;

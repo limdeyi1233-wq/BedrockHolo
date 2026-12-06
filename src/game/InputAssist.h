@@ -14,7 +14,14 @@ bool install(std::string &status);
 
 /** What to press. Paused while the world is not being drawn (menus, loading). */
 void setSprint(bool on);
-void setEdgeGuard(bool on);                 // sneak held while the player stands at a drop (BlockReader's edge scan)
+/**
+ * Edge guard: stops the player at block edges. Cuts the move input (PlayerMovement::calculateMoveVector) so the
+ * player, sliding to a stop, stays on the ground, `margin` blocks inside it; where that function is not found,
+ * holds sneak at edges instead.
+ */
+void setEdgeGuard(bool on, float margin);
+/** Ticks the move input was cut so far. */
+std::uint64_t edgeGuarded();
 void setAttack(bool on, int intervalTicks); // a click every interval (20 ticks = 1 second)
 
 /** One line for the overlay. */
