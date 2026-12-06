@@ -27,7 +27,8 @@
 ## 安装
 
 1. 安装 LeviLauncher 安卓版，并用它装好基岩版（需要 Google Play 正版）。
-2. 下载 `bedrockholo.levipack`（Releases 里有每个版本），在 LeviLauncher 里导入。
+2. 下载安装包 **[bedrockholo-0.14.0.levipack](https://github.com/limdeyi1233-wq/BedrockHolo/raw/claude/dreamy-ritchie-jig1ds/download/bedrockholo-0.14.0.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
+   仅支持 Minecraft 基岩版 1.26.66，安卓 64 位手机。
 3. 启动游戏，打开模组菜单，找到“BedrockHolo”。
 
 从旧版（LitematicBE 或“Lamium 投影”）升级：先别删旧版，导入新版后启动游戏，新版没有结构文件时会自动把旧文件夹里的结构文件、材质和设置复制过来（左上角会显示找到了什么）。确认结构文件都在之后，再在 LeviLauncher 里删掉旧版（两个一起运行会冲突，没删的话屏幕上会提醒）。删模组会连它文件夹里的结构文件一起删掉，最好另外备份一份。
