@@ -111,12 +111,19 @@ constexpr const char *kCompFs = R"(#version 300 es
 precision mediump float;
 uniform sampler2D uScene;
 uniform float uAlpha;
+uniform vec4 uKey; // w > 0.5: only the pixels of this colour, drawn as uOut
+uniform vec4 uOut;
 in vec2 vUv;
 out vec4 oColor;
 void main() {
   vec4 c = texture(uScene, vUv);
   if (c.a < 0.5) discard;
-  oColor = vec4(c.rgb, uAlpha);
+  if (uKey.w > 0.5) {
+    if (distance(c.rgb, uKey.rgb) > 0.2) discard;
+    oColor = uOut;
+  } else {
+    oColor = vec4(c.rgb, uAlpha);
+  }
 }
 )";
 
@@ -150,7 +157,7 @@ struct GL {
   EGLContext ctx = EGL_NO_CONTEXT;
   bool failed = false;
   GLuint prog = 0, comp = 0, vao = 0, emptyVao = 0, vbo = 0, ibo = 0, atlasTex = 0;
-  GLint uMvp = -1, uTex = -1, uTileSize = -1, uOutline = -1, uScene = -1, uAlpha = -1;
+  GLint uMvp = -1, uTex = -1, uTileSize = -1, uOutline = -1, uScene = -1, uAlpha = -1, uKey = -1, uOut = -1;
   GLuint fbo = 0, colorTex = 0, depthRb = 0;
   int fbW = 0, fbH = 0;
   const Mesh *mesh = nullptr; // uploaded (kept alive by meshKeep)
@@ -219,6 +226,8 @@ bool initComp() {
   }
   gGL.uScene = glGetUniformLocation(gGL.comp, "uScene");
   gGL.uAlpha = glGetUniformLocation(gGL.comp, "uAlpha");
+  gGL.uKey = glGetUniformLocation(gGL.comp, "uKey");
+  gGL.uOut = glGetUniformLocation(gGL.comp, "uOut");
   glGenVertexArrays(1, &gGL.emptyVao);
   return true;
 }
@@ -464,22 +473,56 @@ bool cameraMatrix(const CameraState &cam, const View &view, const double origin[
   return true;
 }
 
-/** Our buffer over the finished frame, see-through. */
-void composite(float alpha, int w, int h) {
+/** Prepares drawing our buffer over the finished frame. */
+void compositeBegin(int w, int h) {
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
   glViewport(0, 0, w, h);
   glDisable(GL_DEPTH_TEST);
   glDepthMask(GL_FALSE);
   glEnable(GL_BLEND);
   glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
-  glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
   glUseProgram(gGL.comp);
   glUniform1i(gGL.uScene, 0);
-  glUniform1f(gGL.uAlpha, std::clamp(alpha, 0.1f, 1.0f));
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, gGL.colorTex);
   glBindVertexArray(gGL.emptyVao);
+}
+
+/** Our buffer over the finished frame, see-through. */
+void composite(float alpha, int w, int h) {
+  compositeBegin(w, h);
+  glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+  glUniform1f(gGL.uAlpha, std::clamp(alpha, 0.1f, 1.0f));
+  glUniform4f(gGL.uKey, 0, 0, 0, 0);
   glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+/** The pixels of our buffer in colour `key` blended over the frame as `out` with the given factors. */
+void keyPass(const float key[3], const float out[4], GLenum src, GLenum dst) {
+  glBlendFuncSeparate(src, dst, GL_ZERO, GL_ONE);
+  glUniform4f(gGL.uKey, key[0], key[1], key[2], 1);
+  glUniform4f(gGL.uOut, out[0], out[1], out[2], out[3]);
+  glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
+/** The helpers' kinds of pixels, each changing the game's colour its own way (see HelperMesh). */
+void compositeHelpers(std::uint8_t kinds, int w, int h) {
+  compositeBegin(w, h);
+  static constexpr float kWhite[3] = {1, 1, 1}, kBlue[3] = {0, 0, 1}, kContrast[3] = {1, 0, 1};
+  if (kinds & kHelperWhite) {
+    static constexpr float out[4] = {1, 1, 1, 1};
+    keyPass(kWhite, out, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+  }
+  if (kinds & kHelperBlue) { // 20 % blue: c * 0.8 + blue * 0.2
+    static constexpr float out[4] = {0, 0, 1, 0.2f};
+    keyPass(kBlue, out, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+  }
+  if (kinds & kHelperContrast) { // c * 2.5 * (1 - c), in three steps that stay within 0..1
+    static constexpr float zero[4] = {0, 0, 0, 1}, one[4] = {1, 1, 1, 1}, quarter[4] = {0.25f, 0.25f, 0.25f, 1};
+    keyPass(kContrast, zero, GL_ZERO, GL_ONE_MINUS_DST_COLOR); // c (1 - c)
+    keyPass(kContrast, one, GL_DST_COLOR, GL_ONE);             // x 2
+    keyPass(kContrast, quarter, GL_DST_COLOR, GL_ONE);         // x 1.25
+  }
 }
 
 bool render(const Mesh &mesh, const std::shared_ptr<const Mesh> &meshPtr, const View &view, const CameraState &cam,
@@ -595,7 +638,7 @@ bool renderHelpers(const HelperMesh &mesh, const std::shared_ptr<const HelperMes
   if (mesh.indices.size() > occ)
     glDrawElements(GL_TRIANGLES, GLsizei(mesh.indices.size() - occ), GL_UNSIGNED_INT,
                    reinterpret_cast<const void *>(occ * sizeof(std::uint32_t)));
-  composite(view.alpha, w, h);
+  compositeHelpers(mesh.kinds, w, h);
   return true;
 }
 

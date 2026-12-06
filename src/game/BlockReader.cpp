@@ -33,7 +33,15 @@ std::string gReport;
 
 // Render thread only.
 std::uintptr_t gSource = 0;        // the IConstBlockSource
-std::size_t gSourceOffset = 0;     // its field in the renderer
+// Where it was found: a field of the renderer, or (inner != npos) a field of the object that field points to.
+struct SourcePath {
+  std::size_t off = 0, inner = std::string::npos;
+  std::uintptr_t p = 0;
+};
+SourcePath gSourcePath;
+std::vector<SourcePath> gSourceCands; // all found, the one in use among them
+std::uint64_t gFramesSinceCheck = 0;
+std::uintptr_t gSourceVtable = 0;
 const void *gLastRenderer = nullptr;
 std::unordered_map<std::uintptr_t, std::unique_ptr<BlockInfo>> gInfos; // by Block address
 std::vector<schematic::Vec3i> gWork, gExtraWork;
@@ -54,35 +62,109 @@ const BlockInfo *infoFor(const ReadableMap &map, std::uintptr_t block) {
   return gInfos.emplace(block, std::move(info)).first->second.get();
 }
 
-/** The renderer field holding the block source: an object whose dynamic type is a BlockSource. */
-bool findSource(const std::uint8_t *renderer, std::size_t len, const ReadableMap &map, std::uintptr_t lo,
-                std::uintptr_t hi) {
-  for (std::size_t off = 0; off + 8 <= len; off += 8) {
-    std::uintptr_t p;
-    std::memcpy(&p, renderer + off, 8);
-    if (untag(p) < 0x10000 || (p & 7)) continue;
-    const std::string type = typeNameOf(map, p);
-    if (type != "11BlockSource") continue; // not the tessellator's or other look-alikes
-    auto vptr = map.read<std::uintptr_t>(p);
-    auto offsetToTop = vptr ? map.read<std::int64_t>(*vptr - 16) : std::nullopt;
-    if (!offsetToTop || *offsetToTop != 0) continue; // must be the primary vtable, where slot 2 is getBlock
-    auto fn = vptr ? map.read<std::uintptr_t>(*vptr + kGetBlockSlot * 8) : std::nullopt;
-    if (!fn || !inModule(*fn, lo, hi)) continue;
-    gSource = p;
-    gSourceOffset = off;
-    char buf[160];
-    std::snprintf(buf, sizeof(buf), "block_source=+0x%zx %s getBlock=+0x%" PRIxPTR "\n", off, type.c_str(), *fn - lo);
-    gReport = buf;
-    return true;
-  }
-  return false;
-}
-
 const void *getBlock(int x, int y, int z, bool extra = false) {
   const BlockPos pos{x, y, z};
   const auto vptr = *reinterpret_cast<const std::uintptr_t *>(gSource);
   const auto fn = *reinterpret_cast<const GetBlockFn *>(vptr + (extra ? kGetExtraBlockSlot : kGetBlockSlot) * 8);
   return fn(reinterpret_cast<const void *>(gSource), &pos);
+}
+
+/** Whether p is a BlockSource whose getBlock is in the game. */
+bool isBlockSource(const ReadableMap &map, std::uintptr_t p, std::uintptr_t lo, std::uintptr_t hi,
+                   std::uintptr_t knownVtable) {
+  if (untag(p) < 0x10000 || (p & 7)) return false;
+  auto vptr = map.read<std::uintptr_t>(p);
+  if (!vptr) return false;
+  if (knownVtable) return *vptr == knownVtable;
+  if (typeNameOf(map, p) != "11BlockSource") return false; // not the tessellator's or other look-alikes
+  auto offsetToTop = map.read<std::int64_t>(*vptr - 16);
+  if (!offsetToTop || *offsetToTop != 0) return false; // must be the primary vtable, where slot 2 is getBlock
+  auto fn = map.read<std::uintptr_t>(*vptr + kGetBlockSlot * 8);
+  return fn && inModule(*fn, lo, hi);
+}
+
+std::uintptr_t readPath(const std::uint8_t *renderer, std::size_t len, const ReadableMap &map, const SourcePath &sp) {
+  if (sp.off + 8 > len) return 0;
+  std::uintptr_t p;
+  std::memcpy(&p, renderer + sp.off, 8);
+  if (sp.inner == std::string::npos) return p;
+  if (untag(p) < 0x10000 || (p & 7)) return 0;
+  return map.read<std::uintptr_t>(p + sp.inner).value_or(0);
+}
+
+/** Blocks other than air in a small box under the feet, through source p. */
+int solidAround(const ReadableMap &map, std::uintptr_t p, const float *pos) {
+  const auto keep = gSource;
+  gSource = p;
+  const int fx = int(std::floor(pos[0])), fy = int(std::floor(pos[1] - 1.62f + 0.01f)), fz = int(std::floor(pos[2]));
+  int solid = 0;
+  for (int dy = -1; dy >= -6; dy--)
+    for (int dz = -1; dz <= 1; dz++)
+      for (int dx = -1; dx <= 1; dx++) {
+        const auto *info = infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(fx + dx, fy + dy, fz + dz)));
+        if (info && info->name != "minecraft:air") solid++;
+      }
+  gSource = keep;
+  return solid;
+}
+
+/** Uses the candidate with the most blocks under the feet. */
+void pickSource(const std::uint8_t *renderer, std::size_t len, const ReadableMap &map, const float *pos) {
+  int best = -1;
+  SourcePath pick;
+  std::string counts;
+  for (auto &c : gSourceCands) {
+    c.p = readPath(renderer, len, map, c);
+    if (!c.p || map.read<std::uintptr_t>(c.p).value_or(0) != gSourceVtable) continue; // gone since
+    const int n = solidAround(map, c.p, pos);
+    counts += " " + std::to_string(n);
+    if (n > best) best = n, pick = c;
+  }
+  if (best < 0) return;
+  gSource = pick.p;
+  gSourcePath = pick;
+  char buf[200];
+  if (pick.inner == std::string::npos)
+    std::snprintf(buf, sizeof(buf), "block_source=+0x%zx, %zu found (solid:%s)\n", pick.off, gSourceCands.size(),
+                  counts.c_str());
+  else
+    std::snprintf(buf, sizeof(buf), "block_source=[+0x%zx]+0x%zx, %zu found (solid:%s)\n", pick.off, pick.inner,
+                  gSourceCands.size(), counts.c_str());
+  gReport = buf;
+}
+
+/** The renderer's fields holding a block source, then those of the objects its fields point to. */
+bool findSource(const std::uint8_t *renderer, std::size_t len, const ReadableMap &map, std::uintptr_t lo,
+                std::uintptr_t hi, const float *pos) {
+  gSourceCands.clear();
+  std::uintptr_t vtable = 0;
+  for (std::size_t off = 0; off + 8 <= len; off += 8) {
+    std::uintptr_t p;
+    std::memcpy(&p, renderer + off, 8);
+    if (!isBlockSource(map, p, lo, hi, 0)) continue;
+    gSourceCands.push_back({off, std::string::npos, p});
+    if (!vtable) vtable = *map.read<std::uintptr_t>(p);
+  }
+  gSourceVtable = vtable;
+  // One level further, by the same vtable (cheap to compare).
+  if (vtable) {
+    for (std::size_t off = 0; off + 8 <= len && gSourceCands.size() < 16; off += 8) {
+      std::uintptr_t obj;
+      std::memcpy(&obj, renderer + off, 8);
+      if (untag(obj) < 0x10000 || (obj & 7)) continue;
+      const std::size_t olen = map.span(obj, 0x800);
+      for (std::size_t in = 0; in + 8 <= olen && gSourceCands.size() < 16; in += 8) {
+        const auto p = map.read<std::uintptr_t>(obj + in);
+        if (!p || !isBlockSource(map, *p, lo, hi, vtable)) continue;
+        bool dup = false;
+        for (const auto &c : gSourceCands) dup |= c.p == *p;
+        if (!dup) gSourceCands.push_back({off, in, *p});
+      }
+    }
+  }
+  if (gSourceCands.empty()) return false;
+  pickSource(renderer, len, map, pos);
+  return gSource != 0;
 }
 
 // ---- light levels ----
@@ -303,6 +385,109 @@ void powerFrame(const ReadableMap &map, const float *cameraPos) {
   gPowerSnap = std::move(snap);
 }
 
+// ---- the floor, for the chunk borders ----
+
+constexpr int kSurfaceCallsPerFrame = 3000;
+
+std::atomic_bool gSurfOn{false};
+std::atomic_int gSurfRadius{48};
+std::shared_ptr<const SurfaceMap> gSurfSnap; // under gMutex
+
+struct SurfaceState {
+  bool active = false;
+  int cx = 0, cz = 0, r = 0, feet = 0;
+  std::vector<std::pair<int, int>> order; // column offsets, nearest ring first
+  int orderR = -1;
+  std::size_t cursor = 0;
+  std::vector<std::int16_t> top; // this pass
+  std::shared_ptr<const SurfaceMap> prev;
+  int wait = 0;                  // frames before the next pass
+} gSurf;
+
+void surfaceFrame(const ReadableMap &map, const float *cameraPos) {
+  auto &st = gSurf;
+  if (!gSurfOn.load(std::memory_order_relaxed)) {
+    if (st.active) {
+      st = SurfaceState{};
+      std::lock_guard lock(gMutex);
+      gSurfSnap.reset();
+    }
+    return;
+  }
+  st.active = true;
+  if (st.wait > 0) {
+    st.wait--;
+    return;
+  }
+  if (st.top.empty()) { // a new pass around the player
+    st.r = std::clamp(gSurfRadius.load(), 8, 96);
+    st.cx = int(std::floor(cameraPos[0]));
+    st.cz = int(std::floor(cameraPos[2]));
+    st.feet = int(std::floor(cameraPos[1] - 1.62f + 0.01f));
+    if (st.orderR != st.r) {
+      st.order.clear();
+      for (int ring = 0; ring <= st.r; ring++)
+        for (int dz = -ring; dz <= ring; dz++)
+          for (int dx = -ring; dx <= ring; dx++)
+            if (std::max(std::abs(dx), std::abs(dz)) == ring) st.order.emplace_back(dx, dz);
+      st.orderR = st.r;
+    }
+    const int size = 2 * st.r + 1;
+    st.top.assign(std::size_t(size) * std::size_t(size), SurfaceMap::kUnknown);
+    st.cursor = 0;
+  }
+  const int size = 2 * st.r + 1;
+  int calls = 0;
+  const auto solid = [&](int x, int y, int z) {
+    calls++;
+    return blockKind(infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(x, y, z)))) != 0;
+  };
+  const auto idx = [&](int dx, int dz) { return std::size_t(dz + st.r) * std::size_t(size) + std::size_t(dx + st.r); };
+  while (calls < kSurfaceCallsPerFrame && st.cursor < st.order.size()) {
+    const auto [dx, dz] = st.order[st.cursor++];
+    const int x = st.cx + dx, z = st.cz + dz;
+    // Where to start looking: this column last time, if near the player's height, else the neighbour on the way
+    // from the player, else under the feet.
+    int hint = SurfaceMap::kUnknown;
+    if (st.prev) {
+      const int p = st.prev->at(x, z);
+      if (p != SurfaceMap::kUnknown && std::abs(p - st.feet) <= 32) hint = p;
+    }
+    if (hint == SurfaceMap::kUnknown && (dx || dz)) {
+      const int sx = (dx > 0) - (dx < 0), sz = (dz > 0) - (dz < 0);
+      hint = st.top[idx(dx - sx, dz - sz)];
+    }
+    if (hint == SurfaceMap::kUnknown) hint = st.feet - 1;
+    hint = std::clamp(hint, -64, 318);
+    int found = SurfaceMap::kUnknown;
+    if (solid(x, hint, z)) {
+      for (int y = hint + 1; y <= std::min(hint + 32, 320); y++)
+        if (y == 320 || !solid(x, y, z)) {
+          found = y - 1;
+          break;
+        }
+    } else {
+      for (int y = hint - 1; y >= std::max(hint - 48, -64); y--)
+        if (solid(x, y, z)) {
+          found = y;
+          break;
+        }
+    }
+    st.top[idx(dx, dz)] = std::int16_t(found);
+  }
+  if (st.cursor < st.order.size()) return;
+  auto snap = std::make_shared<SurfaceMap>();
+  snap->minX = st.cx - st.r;
+  snap->minZ = st.cz - st.r;
+  snap->size = size;
+  snap->top = std::move(st.top);
+  st.top.clear();
+  st.prev = snap;
+  st.wait = 8;
+  std::lock_guard lock(gMutex);
+  gSurfSnap = std::move(snap);
+}
+
 } // namespace
 
 void setHudReads(bool on) {
@@ -316,6 +501,16 @@ void setHudReads(bool on) {
 HudReads hudReads() {
   std::lock_guard lock(gMutex);
   return gHud;
+}
+
+void setSurfaceScan(bool on, int radius) {
+  gSurfRadius = radius;
+  gSurfOn = on;
+}
+
+std::shared_ptr<const SurfaceMap> surfaceSnapshot() {
+  std::lock_guard lock(gMutex);
+  return gSurfSnap;
 }
 
 void setPowerScan(bool on, int radius, int height) {
@@ -372,30 +567,43 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
     gPendingExtra.reset();
     gCursor = 0;
     gPower = PowerState{};
+    gSurf = SurfaceState{};
     gRawSearched = false;
     gRawBrightness = nullptr;
     std::lock_guard lock(gMutex);
     gSnapshot.reset();
     gExtraSnapshot.reset();
     gPowerSnap.reset();
-
+    gSurfSnap.reset();
   }
   if (!gSource) {
     if (++gFramesSinceSearch < 60) return;
     gFramesSinceSearch = 0;
-    if (!findSource(renderer, rendererLen, map, moduleLo, moduleHi)) {
+    if (!findSource(renderer, rendererLen, map, moduleLo, moduleHi, cameraPos)) {
       std::lock_guard lock(gMutex);
       gStatus = "方块读取：没找到 BlockSource";
       return;
     }
   }
   // The field may be replaced (dimension change): check it still points at the source.
-  std::uintptr_t now;
-  std::memcpy(&now, renderer + gSourceOffset, 8);
-  if (now != gSource) {
+  if (readPath(renderer, rendererLen, map, gSourcePath) != gSource) {
     gSource = 0;
     gPower = PowerState{}; // another dimension
+    gSurf = SurfaceState{};
     return;
+  }
+
+  // Only air under the feet: another candidate may be the one with the world in it.
+  if (gSourceCands.size() > 1 && ++gFramesSinceCheck >= 90) {
+    gFramesSinceCheck = 0;
+    if (solidAround(map, gSource, cameraPos) == 0) {
+      const auto before = gSource;
+      pickSource(renderer, rendererLen, map, cameraPos);
+      if (gSource != before) {
+        gPower = PowerState{};
+        gSurf = SurfaceState{};
+      }
+    }
   }
 
   // Block under the feet, as a visible check that reading works.
@@ -418,6 +626,7 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
     }
   }
   powerFrame(map, cameraPos);
+  surfaceFrame(map, cameraPos);
   hudFrame(map, cameraPos, cameraForward, moduleLo, moduleHi);
 
   if (!gPending) gPending = std::make_shared<BlockSnapshot>();
@@ -443,8 +652,11 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
     gCursor = 0;
   }
   char buf[256];
-  std::snprintf(buf, sizeof(buf), "方块读取：脚下 %s  已知方块 %zu 种  检查 %zu 格%s", gFeetName.c_str(), gInfos.size(),
-                gWork.size(), failed ? "（有读不出的）" : "");
+  std::size_t which = 0;
+  for (std::size_t i = 0; i < gSourceCands.size(); i++)
+    if (gSourceCands[i].p == gSource) which = i + 1;
+  std::snprintf(buf, sizeof(buf), "方块读取：脚下 %s  已知方块 %zu 种  检查 %zu 格%s  来源 %zu/%zu", gFeetName.c_str(),
+                gInfos.size(), gWork.size(), failed ? "（有读不出的）" : "", which, gSourceCands.size());
   gStatus = buf;
   if (gTags.tagOffset() != SIZE_MAX && gReport.find("tag_offset") == std::string::npos) {
     std::snprintf(buf, sizeof(buf), "tag_offset=0x%zx\n", gTags.tagOffset());

@@ -56,7 +56,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.24.0";
+constexpr const char *kVersion = "0.25.0";
 constexpr const char *kModuleId = "bedrockholo.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -475,9 +475,9 @@ private:
   std::vector<std::optional<render::Shape>> mShapes; // ghost block shapes by palette index, placed
   std::string mShapesKey;                            // mExpectedKey they were made for
   std::shared_ptr<const game::ghostgl::Mesh> mScene; // 3D: what the GL renderer draws
-  std::shared_ptr<const game::ghostgl::HelperMesh> mHelpers; // redstone numbers, drawn by GL
+  std::shared_ptr<const game::ghostgl::HelperMesh> mHelpers; // chunk borders and redstone numbers, drawn by GL
   struct HelperKey {
-    const void *power = nullptr;
+    const void *power = nullptr, *surface = nullptr;
     bool hideZero = false;
     bool operator==(const HelperKey &) const = default;
   } mHelperKey;
@@ -848,6 +848,8 @@ private:
          "像夜视药水一样只把世界照亮，按钮和界面不变；不给药水效果，联机也能用"},
         {"assist", "夜视", "nightStrength", "夜视强度", ConfigType::SliderInt, std::to_string(s.nightStrength), "0",
          "100", ""},
+        {"assist", "区块", "chunkBorders", "显示区块边界", ConfigType::Toggle, b(s.chunkBorders), "", "",
+         "和「红区亮显」材质包一样，画在 48 格内的地面上：区块边上每个方块描一圈反色细边，16×16×16 区段的棱角带一点蓝色。需要「3D 绘制材质方块」开着（它也用来画这个）"},
         {"assist", "红石", "redstonePower", "显示红石能量", ConfigType::Toggle, b(s.redstonePower), "", "",
          "和「红区亮显」材质包一样：附近每根红石线上画一个白色小数字，就是它的能量等级（0–15），下面两条线中间是二进制（四格，左边是最高位）。数字朝北方向正着读。联机也能用；需要「3D 绘制材质方块」开着（它也用来画这个）"},
         {"assist", "红石", "redstoneHideZero", "不显示 0", ConfigType::Toggle, b(s.redstoneHideZero), "", "",
@@ -878,7 +880,7 @@ private:
         .category("build", "建造", "自动拿方块、打印机、一键粘贴")
         .category("wp", "路标", "当前世界：" + worldTitle + "。路标按世界分开保存")
         .category("hud", "信息 HUD", "坐标、朝向、准星方块等信息")
-        .category("assist", "辅助", "夜视、红石能量、自动补货")
+        .category("assist", "辅助", "夜视、区块边界、红石能量、自动补货")
         .category("align", "对齐与调试", "投影和游戏画面对不齐时用")
         .defaultCategory("place");
     std::unordered_map<std::string, std::vector<std::string>> choices;
@@ -1098,6 +1100,8 @@ private:
       mSettings.hudFps = parseBool(value);
     } else if (key == "hudClock") {
       mSettings.hudClock = parseBool(value);
+    } else if (key == "chunkBorders") {
+      mSettings.chunkBorders = parseBool(value);
     } else if (key == "redstonePower") {
       mSettings.redstonePower = parseBool(value);
     } else if (key == "redstoneHideZero") {
@@ -1386,7 +1390,7 @@ private:
         {
           std::lock_guard lock(mMutex);
           want = mSettings.gl3d &&
-                 (mSettings.ghostStyle == 1 || mSettings.redstonePower);
+                 (mSettings.ghostStyle == 1 || mSettings.redstonePower || mSettings.chunkBorders);
         }
         if (want) { // hooked only when used: switching it off before the first use leaves the game untouched
           std::string status;
@@ -1472,6 +1476,7 @@ private:
         game::nightvision::set(false, 0);
         game::server::setRestock(false);
         game::setPowerScan(false, 0, 0);
+        game::setSurfaceScan(false, 0);
         if (mHelpers) {
           game::ghostgl::setHelpers(nullptr, {});
           mHelpers.reset();
@@ -1639,7 +1644,7 @@ private:
       y += 22;
       text(out, x, y, game::nightvision::status(), kGrey, 18);
     }
-    if (s.gl3d && (s.ghostStyle == 1 || s.redstonePower) &&
+    if (s.gl3d && (s.ghostStyle == 1 || s.redstonePower || s.chunkBorders) &&
         (s.debugText || !game::ghostgl::active())) {
       y += 22;
       const auto verts = mScene ? mScene->indices.size() / 6 : 0;
@@ -1702,8 +1707,9 @@ private:
 
     if (cam.valid) drawWorld(out, s, lf, cam, W, H);
     game::setPowerScan(s.redstonePower && mModuleOn, s.redstoneRadius, std::max(6, s.redstoneRadius / 2));
+    game::setSurfaceScan(s.chunkBorders && mModuleOn, 48);
     updateHelperScene(s, cam, W, H);
-    if (s.redstonePower) drawHelperNotes(out, s, W, H);
+    if (s.redstonePower || s.chunkBorders) drawHelperNotes(out, s, W, H);
     if (cam.valid && s.waypoints) drawWaypoints(out, s, cam, W, H);
     if (s.preview && lf.structure) drawPreview(out, s, lf, t, W, H);
     return out;
@@ -1862,9 +1868,9 @@ private:
     return view;
   }
 
-  /** The redstone numbers, drawn by GL; rebuilt with each reading. */
+  /** The chunk borders and redstone numbers, drawn by GL; rebuilt with each reading. */
   void updateHelperScene(const Settings &s, const game::CameraState &cam, float W, float H) {
-    const bool want = mModuleOn && cam.valid && s.gl3d && s.redstonePower;
+    const bool want = mModuleOn && cam.valid && s.gl3d && (s.redstonePower || s.chunkBorders);
     if (!want) {
       if (mHelpers) {
         game::ghostgl::setHelpers(nullptr, {});
@@ -1873,16 +1879,20 @@ private:
       mHelperKey = {};
       return;
     }
-    const auto power = game::powerSnapshot();
+    const auto power = s.redstonePower ? game::powerSnapshot() : nullptr;
+    const auto surface = s.chunkBorders ? game::surfaceSnapshot() : nullptr;
     HelperKey key;
     key.power = power.get();
+    key.surface = surface.get();
     key.hideZero = s.redstoneHideZero;
     if (!(key == mHelperKey)) {
       mHelperKey = key;
       game::helpers::Options o;
+      o.redstone = s.redstonePower;
+      o.chunks = s.chunkBorders;
       o.hideZero = s.redstoneHideZero;
       o.eye[0] = cam.position[0], o.eye[1] = cam.position[1], o.eye[2] = cam.position[2];
-      mHelpers = game::helpers::build(power.get(), o);
+      mHelpers = game::helpers::build(power.get(), surface.get(), o);
     }
     game::ghostgl::setHelpers(mHelpers, glView(s, 1.0f, W, H));
   }
@@ -1891,9 +1901,9 @@ private:
   void drawHelperNotes(std::vector<DrawCommand> &out, const Settings &s, float W, float H) {
     std::string why;
     if (!s.gl3d)
-      why = "红石能量是画在方块上的，要先在「显示 → 3D 绘制」里打开「3D 绘制材质方块」";
+      why = "区块边界和红石能量是画在方块上的，要先在「显示 → 3D 绘制」里打开「3D 绘制材质方块」";
     else if (!game::ghostgl::installed())
-      why = "红石能量显示：正在接上 3D 绘制…";
+      why = "区块边界 / 红石能量：正在接上 3D 绘制…";
     if (why.empty()) return;
     text(out, W / 2 - textWidth(why, 20) / 2, H - 200, why, kYellow, 20);
   }

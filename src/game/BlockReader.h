@@ -70,6 +70,27 @@ std::shared_ptr<const PowerSnapshot> powerSnapshot();
 /** "" while fine, else why the light levels (info HUD) cannot be read (this game version). */
 std::string lightProblem();
 
+/**
+ * The floor around the player, one height per column: the top of the highest solid block of the floor nearest the
+ * player's height (followed from the player outwards, so it stays in a cave when the player is in one).
+ */
+struct SurfaceMap {
+  static constexpr std::int16_t kUnknown = -32768;
+  int minX = 0, minZ = 0, size = 0;
+  std::vector<std::int16_t> top; // index z * size + x
+  [[nodiscard]] int at(int x, int z) const {
+    x -= minX, z -= minZ;
+    if (x < 0 || z < 0 || x >= size || z >= size) return kUnknown;
+    return top[std::size_t(z) * std::size_t(size) + std::size_t(x)];
+  }
+};
+
+/** What the chunk borders want read: columns within radius of the player; off stops it. */
+void setSurfaceScan(bool on, int radius);
+
+/** Latest floor reading; null while off or before the first one. */
+std::shared_ptr<const SurfaceMap> surfaceSnapshot();
+
 /** For the info HUD, read every frame: the block under the crosshair and the light at the feet. */
 struct HudReads {
   bool valid = false;

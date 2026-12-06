@@ -65,6 +65,7 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.hudFps = j.value("hudFps", s.hudFps);
   s.hudClock = j.value("hudClock", s.hudClock);
   s.redstonePower = j.value("redstonePower", s.redstonePower);
+  s.chunkBorders = j.value("chunkBorders", s.chunkBorders);
   s.redstoneRadius = std::clamp(j.value("redstoneRadius", s.redstoneRadius), 4, 24);
   s.redstoneHideZero = j.value("redstoneHideZero", s.redstoneHideZero);
   s.locked = j.value("locked", s.locked);
@@ -132,6 +133,7 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"hudFps", s.hudFps},
       {"hudClock", s.hudClock},
       {"redstonePower", s.redstonePower},
+      {"chunkBorders", s.chunkBorders},
       {"redstoneRadius", s.redstoneRadius},
       {"redstoneHideZero", s.redstoneHideZero},
       {"locked", s.locked},

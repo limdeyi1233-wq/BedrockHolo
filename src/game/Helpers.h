@@ -1,6 +1,8 @@
-// Builds the redstone power display as a mesh drawn by ghostgl, the way the "红区亮显夜矿透" shader pack draws
-// it: on the top of every redstone dust near the player its power as a small white number, with two lines and the
-// power in binary (four marks, the highest bit on the left) under it. Fixed to the world, read facing north.
+// Builds what the "红区亮显夜矿透" shader pack draws on the terrain, as a mesh drawn by ghostgl:
+// - redstone power: on the top of every redstone dust its power as a small white number, with two lines and the
+//   power in binary (four marks, the highest bit on the left) under it; fixed to the world, read facing north;
+// - chunk borders, within 48 blocks: the edges of the 16 × 16 × 16 sections tinted blue, and the block outlines
+//   along the chunk edges in a contrasting colour.
 #pragma once
 
 #include <memory>
@@ -11,7 +13,9 @@
 namespace lamium::game::helpers {
 
 struct Options {
+  bool redstone = false;
   bool hideZero = false; // leave out the dust without power
+  bool chunks = false;
   double eye[3]{};       // camera position
 };
 
@@ -19,6 +23,6 @@ struct Options {
 std::shared_ptr<const ghostgl::Atlas> font();
 
 /** Null when there is nothing to draw. */
-std::shared_ptr<ghostgl::HelperMesh> build(const PowerSnapshot *power, const Options &o);
+std::shared_ptr<ghostgl::HelperMesh> build(const PowerSnapshot *power, const SurfaceMap *surface, const Options &o);
 
 } // namespace lamium::game::helpers

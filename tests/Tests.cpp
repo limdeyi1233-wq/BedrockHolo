@@ -950,7 +950,8 @@ static void testHelpers() {
   ps.cells.push_back({0, 64, 0, 15, 0.0f, true});
   ps.cells.push_back({1, 64, 0, 0, 0.0f, true});
   helpers::Options o;
-  auto m = helpers::build(&ps, o);
+  o.redstone = true;
+  auto m = helpers::build(&ps, nullptr, o);
   // 15: 10 pieces, 0: 6, as the shader pack draws them.
   CHECK(m && (m->indices.size() - m->occluderIndexCount) / 6 == 16);
   CHECK(m->occluderIndexCount / 6 == 2); // the two tops; the rest of the neighbours are outside the box
@@ -966,12 +967,46 @@ static void testHelpers() {
   }
   CHECK(minX > 0.39 && maxX < 1.61 && minZ > 0.38 && maxZ < 0.62 && minY > 64.0 && minY < 64.1);
   o.hideZero = true;
-  auto m2 = helpers::build(&ps, o);
+  auto m2 = helpers::build(&ps, nullptr, o);
   CHECK(m2 && (m2->indices.size() - m2->occluderIndexCount) / 6 == 10);
   ps.cells.pop_back();
   ps.cells.back().power = 0;
-  CHECK(!helpers::build(&ps, o));
+  CHECK(!helpers::build(&ps, nullptr, o));
   CHECK(helpers::font()->rgba[3] == 255);
+  CHECK(m->kinds == ghostgl::kHelperWhite);
+
+  // Chunk borders on a flat floor (tops at y 65, inside a section) around x, z 0..32: lines 1/32 wide on each side
+  // of the borders in the contrast colour; blue only at the chunk corners (the sections' upright edges).
+  SurfaceMap sm;
+  sm.minX = 0, sm.minZ = 0, sm.size = 33;
+  sm.top.assign(33 * 33, 64);
+  helpers::Options oc;
+  oc.chunks = true;
+  oc.eye[0] = 10, oc.eye[1] = 67, oc.eye[2] = 10;
+  auto mc = helpers::build(nullptr, &sm, oc);
+  CHECK(mc && (mc->kinds & ghostgl::kHelperContrast));
+  std::size_t blueQuads = 0;
+  for (std::size_t i = mc->occluderIndexCount; i < mc->indices.size(); i += 6)
+    blueQuads += mc->vertices[mc->indices[i]].color[0] == 0 && mc->vertices[mc->indices[i]].color[2] == 255;
+  CHECK(blueQuads > 0 && blueQuads <= 9 * 8); // each corner: four blocks, two pieces each
+  bool nearBorder = true;
+  for (std::size_t i = mc->occluderIndexCount; i < mc->indices.size(); i++) {
+    const auto &v = mc->vertices[mc->indices[i]];
+    const double x = v.pos[0] + mc->origin[0], z = v.pos[2] + mc->origin[2];
+    const auto near = [](double a) {
+      const double r = std::fmod(a + 1600.0, 16.0);
+      return r <= 3 / 32.0 + 1e-6 || r >= 16 - 3 / 32.0 - 1e-6 || std::fmod(a + 1600.0, 1.0) < 1e-6;
+    };
+    if (!near(x) && !near(z)) nearBorder = false;
+  }
+  CHECK(nearBorder);
+  // A floor whose tops are on a section edge (y 64 = 4 × 16): the chunk edge strips there turn blue.
+  sm.top.assign(33 * 33, 63);
+  auto mb = helpers::build(nullptr, &sm, oc);
+  std::size_t blueB = 0;
+  for (std::size_t i = mb->occluderIndexCount; i < mb->indices.size(); i += 6)
+    blueB += mb->vertices[mb->indices[i]].color[0] == 0 && mb->vertices[mb->indices[i]].color[2] == 255;
+  CHECK(blueB > blueQuads * 4);
 }
 
 int main(int argc, char **argv) {

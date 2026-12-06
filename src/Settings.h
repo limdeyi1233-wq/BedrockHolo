@@ -46,6 +46,7 @@ struct Settings {
   // Player helpers.
   bool nightVision = false;   // the world lit as with the night vision effect (the UI unchanged)
   int nightStrength = 100;    // 0..100
+  bool chunkBorders = false;   // the chunk edges painted on the terrain within 48 blocks, like the shader pack
   bool redstonePower = false;  // the power of the redstone parts around the player, as numbers on them
   int redstoneRadius = 12;     // blocks around the player
   bool redstoneHideZero = false; // leave out the parts without power

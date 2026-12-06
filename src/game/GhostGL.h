@@ -51,7 +51,14 @@ struct HelperVertex {
   std::uint8_t color[4];
 };
 
+/**
+ * Kinds of helper pixels, by the colour drawn into the helpers' own buffer: white is drawn white, blue tints the
+ * game's colour 20 % blue, magenta turns the game's colour c into c * 2.5 * (1 - c) (as the shader pack does).
+ */
+constexpr std::uint8_t kHelperWhite = 1, kHelperBlue = 2, kHelperContrast = 4;
+
 struct HelperMesh {
+  std::uint8_t kinds = 0; // which of the kinds above it has
   double origin[3]{};
   std::vector<HelperVertex> vertices;
   std::vector<std::uint32_t> indices;     // two triangles per quad
@@ -65,7 +72,7 @@ bool install(std::string &status);
 /** What to draw from the next frame on; a null mesh draws nothing. */
 void setScene(std::shared_ptr<const Mesh> mesh, const View &view);
 
-/** The helpers to draw from the next frame on (view.alpha: their opacity); null draws none. */
+/** The helpers to draw from the next frame on; null draws none. */
 void setHelpers(std::shared_ptr<const HelperMesh> mesh, const View &view);
 
 /** Whether the frame swap is hooked. */
