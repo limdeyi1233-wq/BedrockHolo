@@ -40,6 +40,9 @@ constexpr std::size_t kSlotMinHeight = 34, kSlotMaxHeight = 35;
 constexpr std::size_t kSlotSetNull = 5; // ItemStack::setNull(std::optional<std::string>)
 constexpr std::size_t kSlotIsValid = 6; // ItemStack::operator bool: reads mValid and mItem
 constexpr std::size_t kSlotReinitName = 4; // ItemStack::reinit(std::string_view name, int count, int aux)
+// Player: what the recovery compass uses, as Player::addAdditionalSaveData calls them for DeathPositionX/Y/Z and
+// DeathDimension (vtable +0x3f0, +0x3f8, +0x400).
+constexpr std::size_t kSlotLastDeathPos = 126, kSlotLastDeathDim = 127, kSlotHasDiedBefore = 128;
 
 constexpr int kFlagsPaste = 2; // network only: no neighbour updates, like a structure block
 constexpr int kFlagsPrint = 3; // neighbours and network, like a player placing
@@ -68,6 +71,17 @@ using SendInventoryFn = void (*)(void *player, bool shouldSelectSlot);
 using SendSelectedFn = void (*)(void *player);
 using SetNullFn = void (*)(void *stack, void *optionalReason);
 using ReinitNameFn = void (*)(void *stack, const char *name, std::size_t nameLen, int count, int aux);
+struct OptionalBlockPos { // std::optional<BlockPos>: 16 bytes, returned in x0 and x1
+  std::int32_t x, y, z;
+  bool engaged;
+};
+struct OptionalDimension { // std::optional<DimensionType>: returned in x0
+  std::int32_t id;
+  bool engaged;
+};
+using LastDeathPosFn = OptionalBlockPos (*)(const void *player);
+using LastDeathDimFn = OptionalDimension (*)(const void *player);
+using HasDiedFn = bool (*)(const void *player);
 
 /** What the game code told us at install; fixed afterwards. */
 struct Code {
@@ -80,6 +94,7 @@ struct Code {
   std::size_t minHeightOff = 0, maxHeightOff = 0; // shorts in BlockSource (0 = unknown)
   std::uintptr_t survivalVt = 0; // SurvivalMode: the player's GameMode in survival; other modes use plain GameMode
   bool place = false, extra = false, select = false, sendInventory = false, stacks = false, reinit = false;
+  bool death = false; // the last-death getters
 };
 
 std::mutex gMutex; // everything in this block
@@ -205,7 +220,11 @@ struct Server {
   double printBudget = 0;
   // auto select
   std::string lastWanted;
+  // player info
+  std::size_t dimensionOff = 0; // ServerPlayer field holding its Dimension (0 = not found yet)
+  std::uint64_t nextInfo = 0;
 } S;
+PlayerInfo gPlayerInfo; // under gMutex
 
 std::uintptr_t follow(std::uintptr_t base, const std::vector<std::size_t> &path) {
   std::uintptr_t p = base;
@@ -756,6 +775,54 @@ void runSelect(const std::string &wanted, std::string &note) {
   note = "背包里没有";
 }
 
+int dimensionFromName(const std::string &n) {
+  if (n.find("Nether") != std::string::npos) return 1;
+  if (n.find("End") != std::string::npos) return 2;
+  if (n.find("Overworld") != std::string::npos) return 0;
+  return -1;
+}
+
+/** Dimension and last death of the player: about once a second, on the server thread. */
+void readPlayerInfo(void *self) {
+  PlayerInfo info;
+  info.valid = true;
+  const auto p = reinterpret_cast<std::uintptr_t>(self);
+  if (S.map.empty()) S.map.load();
+  auto dimAt = [&](std::size_t o) -> int {
+    auto q = S.map.read<std::uintptr_t>(p + o);
+    if (!q || !heapPtr(*q)) return -1;
+    const auto name = typeNameOf(S.map, *q);
+    return endsWith(name, "Dimension") ? dimensionFromName(name) : -1;
+  };
+  if (S.dimensionOff) info.dimension = dimAt(S.dimensionOff);
+  if (info.dimension < 0) {
+    S.dimensionOff = 0;
+    for (std::size_t o = 8; o < kPlayerScan; o += 8)
+      if (int d = dimAt(o); d >= 0) {
+        S.dimensionOff = o;
+        info.dimension = d;
+        break;
+      }
+  }
+  if (gCode.death) {
+    const auto vt = vptrOf(p);
+    if (vt == gCode.playerVt && reinterpret_cast<HasDiedFn>(slotOf(vt, kSlotHasDiedBefore))(self)) {
+      const auto pos = reinterpret_cast<LastDeathPosFn>(slotOf(vt, kSlotLastDeathPos))(self);
+      const auto dim = reinterpret_cast<LastDeathDimFn>(slotOf(vt, kSlotLastDeathDim))(self);
+      if (pos.engaged && std::abs(pos.x) < 30'000'000 && std::abs(pos.z) < 30'000'000 && pos.y > -1000 &&
+          pos.y < 1000) {
+        info.died = true;
+        info.deathX = pos.x;
+        info.deathY = pos.y;
+        info.deathZ = pos.z;
+        info.deathDimension = dim.engaged && dim.id >= 0 && dim.id <= 2 ? dim.id : -1;
+      }
+    }
+  }
+  std::lock_guard lock(gMutex);
+  gPlayerInfo = info;
+}
+
 void serverTick(void *self) {
   const auto now = Clock::now();
   if (self != S.player) {
@@ -773,6 +840,10 @@ void serverTick(void *self) {
   {
     std::lock_guard lock(gMutex);
     gLastTick = now;
+  }
+  if (S.ticks >= S.nextInfo) {
+    S.nextInfo = S.ticks + 20;
+    readPlayerInfo(self);
   }
   if (!S.found) {
     if (!gActive.load(std::memory_order_relaxed) || S.ticks < S.nextDiscover) return;
@@ -939,6 +1010,9 @@ bool install(std::string &status) {
     }
   }
 
+  c.death = mod->isCode(slotOf(c.playerVt, kSlotLastDeathPos)) && mod->isCode(slotOf(c.playerVt, kSlotLastDeathDim)) &&
+            mod->isCode(slotOf(c.playerVt, kSlotHasDiedBefore));
+
   const auto tickFn = slotOf(c.playerVt, kSlotNormalTick);
   if (!mod->isCode(tickFn)) return giveUp("normalTick 地址无效");
   gCode = c;
@@ -947,9 +1021,9 @@ bool install(std::string &status) {
   gInstallDone = true;
   char buf[512];
   std::snprintf(buf, sizeof(buf),
-                "server: tick=+%s place=%d select=%d sendInventory=%d stacks=%d reinit=%d survivalVt=%d supplies=0x%zx selected=0x%zx "
+                "server: tick=+%s death=%d place=%d select=%d sendInventory=%d stacks=%d reinit=%d survivalVt=%d supplies=0x%zx selected=0x%zx "
                 "container=0x%zx stackItem=0x%zx stackValid=0x%zx height=0x%zx/0x%zx\n",
-                hex(tickFn - base).c_str(), c.place, c.select, c.sendInventory, c.stacks, c.reinit, c.survivalVt != 0, c.suppliesOff,
+                hex(tickFn - base).c_str(), c.death, c.place, c.select, c.sendInventory, c.stacks, c.reinit, c.survivalVt != 0, c.suppliesOff,
                 c.selectedOff, c.containerOff, c.stackItemOff, c.stackValidOff, c.minHeightOff, c.maxHeightOff);
   gInstallReport = buf;
   gInstallStatus = "自动放置：已挂钩";
@@ -1040,6 +1114,13 @@ std::shared_ptr<const InventoryCounts> inventoryCounts() {
 bool creativeMode() {
   std::lock_guard lock(gMutex);
   return gCreative;
+}
+
+PlayerInfo playerInfo() {
+  std::lock_guard lock(gMutex);
+  auto info = gPlayerInfo;
+  if (Clock::now() - gLastTick > std::chrono::seconds(3)) info.valid = false;
+  return info;
 }
 
 std::vector<std::string> statusLines() {

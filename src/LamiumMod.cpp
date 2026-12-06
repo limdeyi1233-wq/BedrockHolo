@@ -11,6 +11,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <ctime>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -30,6 +31,7 @@
 #include <pl/ModMenuConfig.hpp>
 
 #include "Settings.h"
+#include "Waypoints.h"
 #include "game/BlockReader.h"
 #include "game/CameraProbe.h"
 #include "game/ServerBridge.h"
@@ -52,7 +54,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.16.0";
+constexpr const char *kVersion = "0.17.0";
 constexpr const char *kModuleId = "bedrockholo.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -136,6 +138,234 @@ public:
   LamiumMod() : mSelf(*ll::mod::NativeMod::current()) {}
 
   [[nodiscard]] ll::mod::NativeMod &getSelf() const { return mSelf; }
+
+  // --- Waypoints -------------------------------------------------------------------------------------------
+
+  [[nodiscard]] std::filesystem::path waypointsFile() const {
+    return mHome / "waypoints" / ((mWorldId.empty() ? std::string("_other") : mWorldId) + ".json");
+  }
+
+  void saveWaypointsLocked() {
+    if (mWorldKnown) saveWaypoints(waypointsFile(), mWp);
+  }
+
+  /** Menu edits of the selected waypoint; on the menu's thread. */
+  void editWaypoint(std::string_view key, std::string_view value) {
+    std::string note;
+    {
+      std::lock_guard lock(mMutex);
+      auto &pts = mWp.points;
+      if (key == "clearDeaths") {
+        const auto before = pts.size();
+        std::erase_if(pts, [](const Waypoint &w) { return w.death; });
+        note = "删掉了 " + std::to_string(before - pts.size()) + " 个死亡点";
+      } else if (!pts.empty()) {
+        mWpSel = std::clamp(mWpSel, 0, int(pts.size()) - 1);
+        auto &w = pts[std::size_t(mWpSel)];
+        if (key == "wpSel") {
+          mWpSel = std::clamp(std::atoi(std::string(value).c_str()), 0, int(pts.size()) - 1);
+        } else if (key == "wpName") {
+          std::string name(value);
+          if (name.empty()) return;
+          w.name = name;
+        } else if (key == "wpColor") {
+          w.color = std::clamp(std::atoi(std::string(value).c_str()), 0, kWaypointColorCount - 1);
+        } else if (key == "wpDelete") {
+          note = "删除了路标「" + w.name + "」";
+          pts.erase(pts.begin() + mWpSel);
+          mWpSel = std::max(0, mWpSel - 1);
+        }
+      }
+      saveWaypointsLocked();
+    }
+    mMenuDirty = true; // names and the selection's fields
+    if (!note.empty()) notice(note);
+  }
+
+  /**
+   * Once a second on the worker: follows the open world (loading its waypoints), records a new death point,
+   * removes reached temporary waypoints, and adds or moves one at the player's feet when asked.
+   */
+  void updateWaypoints() {
+    const auto worldId = currentWorldId();
+    const auto info = game::server::playerInfo();
+    const auto cam = game::latestCamera();
+    Settings s;
+    std::vector<std::string> notes;
+    bool menu = false;
+    {
+      std::lock_guard lock(mMutex);
+      s = mSettings;
+      if (!mWorldKnown || worldId != mWorldId) {
+        mWorldId = worldId;
+        mWorldKnown = true;
+        mWorldName = worldName(worldId);
+        mWp = loadWaypoints(waypointsFile());
+        mWpSel = 0;
+        menu = true;
+      }
+      if (info.valid) mDimension = info.dimension;
+      else if (worldId.empty()) mDimension = -1;
+
+      if (s.waypoints && s.deathPoints && info.valid && info.died && !worldId.empty()) {
+        const std::array<int, 4> key{info.deathX, info.deathY, info.deathZ, info.deathDimension};
+        if (!mWp.lastDeath || *mWp.lastDeath != key) {
+          Waypoint w;
+          const auto now = std::time(nullptr);
+          char stamp[32];
+          std::strftime(stamp, sizeof(stamp), "%m-%d %H:%M", std::localtime(&now));
+          w.name = std::string("死亡点 ") + stamp;
+          w.x = info.deathX;
+          w.y = info.deathY;
+          w.z = info.deathZ;
+          w.dimension = info.deathDimension;
+          w.color = 5;
+          w.death = true;
+          w.temporary = s.deathTemporary;
+          w.armed = false;
+          mWp.points.push_back(w);
+          mWp.lastDeath = key;
+          mWpSel = int(mWp.points.size()) - 1;
+          saveWaypointsLocked();
+          notes.push_back("记下了死亡点：" + std::to_string(w.x) + ", " + std::to_string(w.y) + ", " +
+                          std::to_string(w.z));
+          menu = true;
+        }
+      }
+
+      if (cam.valid) {
+        const auto f = feetBlock(cam);
+        const int fx = f.x, fy = f.y + 1, fz = f.z; // the block the feet are in
+        bool changed = false;
+        for (auto it = mWp.points.begin(); it != mWp.points.end();) {
+          if (!it->temporary || (it->dimension >= 0 && mDimension >= 0 && it->dimension != mDimension)) {
+            ++it;
+            continue;
+          }
+          const double d = std::hypot(double(it->x - fx), double(it->y - fy), double(it->z - fz));
+          if (!it->armed && d > 8) {
+            it->armed = true;
+            changed = true;
+          }
+          if (it->armed && d < 3) {
+            notes.push_back("到达「" + it->name + "」，已删除");
+            it = mWp.points.erase(it);
+            changed = menu = true;
+            continue;
+          }
+          ++it;
+        }
+        if (mAddWaypoint.exchange(false)) {
+          Waypoint w;
+          w.name = "路标 " + std::to_string(mWp.points.size() + 1);
+          w.x = fx;
+          w.y = fy;
+          w.z = fz;
+          w.dimension = mDimension;
+          w.color = int(mWp.points.size()) % (kWaypointColorCount - 1); // red is for death points
+          mWp.points.push_back(w);
+          mWpSel = int(mWp.points.size()) - 1;
+          notes.push_back("加了路标「" + w.name + "」：" + std::to_string(fx) + ", " + std::to_string(fy) + ", " +
+                          std::to_string(fz) + "（可以在菜单「路标」里改名）");
+          changed = menu = true;
+        }
+        if (mWpMoveHere.exchange(false) && !mWp.points.empty()) {
+          auto &w = mWp.points[std::size_t(std::clamp(mWpSel, 0, int(mWp.points.size()) - 1))];
+          w.x = fx;
+          w.y = fy;
+          w.z = fz;
+          w.dimension = mDimension;
+          notes.push_back("「" + w.name + "」移到了 " + std::to_string(fx) + ", " + std::to_string(fy) + ", " +
+                          std::to_string(fz));
+          changed = true;
+        }
+        if (changed) saveWaypointsLocked();
+      } else if (mAddWaypoint.exchange(false) || mWpMoveHere.exchange(false)) {
+        notes.push_back("还没拿到相机位置，没法加路标");
+      }
+    }
+    if (menu) mMenuDirty = true;
+    for (auto &n : notes) notice(std::move(n));
+  }
+
+  void drawWaypoints(std::vector<DrawCommand> &out, const Settings &s, const game::CameraState &cam, float W,
+                     float H) {
+    std::vector<Waypoint> pts;
+    int dim;
+    {
+      std::lock_guard lock(mMutex);
+      pts = mWp.points;
+      dim = mDimension;
+    }
+    if (pts.empty()) return;
+    render::Camera c;
+    c.eye = {cam.position[0], cam.position[1], cam.position[2]};
+    c.useForward = true;
+    const double flip = s.flipForward ? -1.0 : 1.0;
+    c.forward = {cam.forward[0] * flip, cam.forward[1] * flip, cam.forward[2] * flip};
+    if (cam.fov > 0 && s.fovSource != 1) {
+      c.fovYDeg = cam.fov > 3.2f ? cam.fov : float(cam.fov * 180.0 / 3.14159265358979);
+      c.fovHorizontal = false;
+    } else {
+      c.fovYDeg = s.fovY;
+      c.fovHorizontal = s.fovHorizontal;
+    }
+    c.width = W;
+    c.height = H;
+    render::Projector proj(c);
+    const double fl = std::sqrt(c.forward.x * c.forward.x + c.forward.y * c.forward.y + c.forward.z * c.forward.z);
+    const render::Vec3 fwd{c.forward.x / fl, c.forward.y / fl, c.forward.z / fl};
+
+    for (const auto &w : pts) {
+      if (w.dimension >= 0 && dim >= 0 && w.dimension != dim) continue;
+      const render::Vec3 at{w.x + 0.5, w.y + 1.0, w.z + 0.5};
+      const render::Vec3 d{at.x - c.eye.x, at.y - c.eye.y, at.z - c.eye.z};
+      const double dist = std::sqrt(d.x * d.x + d.y * d.y + d.z * d.z);
+      const auto color = kWaypointColors[std::clamp(w.color, 0, kWaypointColorCount - 1)];
+      char label[160];
+      std::snprintf(label, sizeof(label), "%s  %.0fm", w.name.c_str(), dist);
+      // Behind the camera: mirror through the view plane, which keeps the side it is on.
+      const double depth = d.x * fwd.x + d.y * fwd.y + d.z * fwd.z;
+      render::Vec3 q = at;
+      if (depth < 0.1) {
+        const double k = 0.1 - 2 * depth;
+        q = {at.x + fwd.x * k, at.y + fwd.y * k, at.z + fwd.z * k};
+      }
+      const auto pt = proj.point(q);
+      if (!pt) continue;
+      float sx = (*pt)[0], sy = (*pt)[1];
+      const bool inside = depth >= 0.1 && sx >= 0 && sx <= W && sy >= 0 && sy <= H;
+      if (!inside) { // a small arrow at the screen edge, toward the waypoint
+        const float cx = W / 2, cy = H / 2, m = 48;
+        float dx = sx - cx, dy = sy - cy;
+        if (std::abs(dx) < 1e-3f && std::abs(dy) < 1e-3f) dy = 1;
+        const float t = std::min((cx - m) / std::max(std::abs(dx), 1e-3f), (cy - m) / std::max(std::abs(dy), 1e-3f));
+        sx = cx + dx * t;
+        sy = cy + dy * t;
+        const float len = std::hypot(dx, dy), ux = dx / len, uy = dy / len;
+        const float tipX = sx + ux * 14, tipY = sy + uy * 14;
+        line(out, {sx - uy * 9, sy + ux * 9, tipX, tipY}, color, 3);
+        line(out, {sx + uy * 9, sy - ux * 9, tipX, tipY}, color, 3);
+        const float tw = textWidth(label, 18);
+        text(out, std::clamp(sx - tw / 2, 8.0f, W - tw - 8), sy + (uy > 0 ? -34 : 16), label, color, 18);
+        continue;
+      }
+      // A beam from the block up, a marker, and the name with the distance.
+      if (auto l = proj.segment({at.x, w.y + 0.0, at.z}, {at.x, w.y + 3.0, at.z})) line(out, *l, color, 2);
+      const float r = std::clamp(float(600.0 / std::max(dist, 1.0)), 7.0f, 16.0f);
+      if (w.death) {
+        line(out, {sx - r, sy - r, sx + r, sy + r}, color, 4);
+        line(out, {sx - r, sy + r, sx + r, sy - r}, color, 4);
+      } else {
+        line(out, {sx, sy - r, sx + r, sy}, color, 3);
+        line(out, {sx + r, sy, sx, sy + r}, color, 3);
+        line(out, {sx, sy + r, sx - r, sy}, color, 3);
+        line(out, {sx - r, sy, sx, sy - r}, color, 3);
+      }
+      const float tw = textWidth(label, 20);
+      text(out, sx - tw / 2, sy - r - 30, label, color, 20);
+    }
+  }
 
   bool load() {
     std::error_code ec;
@@ -248,6 +478,15 @@ private:
   std::string mAtlasKey;
   std::atomic_int mTextureGen{0};                    // bumped when the textures are read again
   std::filesystem::path mHome; // schematics, textures and settings (set in load)
+  // Waypoints, under mMutex: the open world's list, the selected one, the player's dimension.
+  std::string mWorldId;
+  bool mWorldKnown = false;
+  std::string mWorldName;
+  WorldWaypoints mWp;
+  int mWpSel = 0;
+  int mDimension = -1;
+  std::atomic_bool mAddWaypoint{false};
+  std::atomic_bool mWpMoveHere{false};
   std::string mMigrateNote; // what the search for the old mod folders found (set in load)
   std::atomic_bool mOldModPresent{false};            // an old version (LitematicBE or Lamium Projection) is still installed
   std::atomic_bool mGlCrashed{false};                // 3D drawing was switched off after a crash
@@ -482,6 +721,23 @@ private:
       std::string hint;            // under the title on the category pages, after it in the plain list
     };
     const std::string layerMax = std::to_string(mLayerMax.load());
+    std::string wpOptions = "（还没有路标）", wpName, worldTitle;
+    int wpSel = 0, wpColor = 0;
+    {
+      std::lock_guard lock(mMutex);
+      std::vector<std::string> names;
+      for (const auto &w : mWp.points)
+        names.push_back(w.name + (w.dimension >= 0 && w.dimension != mDimension && mDimension >= 0
+                                      ? std::string("（") + dimensionName(w.dimension) + "）"
+                                      : ""));
+      if (!names.empty()) {
+        wpOptions = joinOptions(names);
+        wpSel = std::clamp(mWpSel, 0, int(names.size()) - 1);
+        wpName = mWp.points[std::size_t(wpSel)].name;
+        wpColor = mWp.points[std::size_t(wpSel)].color;
+      }
+      worldTitle = mWorldKnown ? mWorldName : "还没进世界";
+    }
     const std::vector<Item> items = {
         // Structure and where it goes.
         {"place", "结构文件", "file", "结构文件", ConfigType::Radio, std::to_string(fileIndex), fileOptions, "", ""},
@@ -551,6 +807,19 @@ private:
         {"align", "对齐", "fovHorizontal", "FOV 按水平计算", ConfigType::Toggle, b(s.fovHorizontal), "", "",
          "对不齐时试试"},
         {"align", "对齐", "flipForward", "前后翻转", ConfigType::Toggle, b(s.flipForward), "", "", "对不齐时试试"},
+        // Waypoints.
+        {"wp", "路标", "waypoints", "显示路标", ConfigType::Toggle, b(s.waypoints), "", "", "在世界里显示路标的名字和距离"},
+        {"wp", "路标", "addWaypoint", "在我脚下加一个路标", ConfigType::Button, "", "", "", ""},
+        {"wp", "死亡点", "deathPoints", "记录死亡点", ConfigType::Toggle, b(s.deathPoints), "", "",
+         "死后在死亡位置自动加一个红色叉号的「死亡点」（单人或本机开的世界）"},
+        {"wp", "死亡点", "deathTemporary", "走到死亡点后自动删掉", ConfigType::Toggle, b(s.deathTemporary), "", "",
+         "关掉：死亡点一直留着，需要手动删"},
+        {"wp", "死亡点", "clearDeaths", "删掉所有死亡点", ConfigType::Button, "", "", "", ""},
+        {"wp", "编辑路标", "wpSel", "选中的路标", ConfigType::Radio, std::to_string(wpSel), wpOptions, "", ""},
+        {"wp", "编辑路标", "wpName", "名字", ConfigType::Text, wpName, "", "", "改完按确定"},
+        {"wp", "编辑路标", "wpColor", "颜色", ConfigType::Radio, std::to_string(wpColor), kWaypointColorNames, "", ""},
+        {"wp", "编辑路标", "wpMoveHere", "把它移到我脚下", ConfigType::Button, "", "", "", ""},
+        {"wp", "编辑路标", "wpDelete", "删除这个路标", ConfigType::Button, "", "", "", ""},
         {"align", "调试", "debugText", "显示调试信息", ConfigType::Toggle, b(s.debugText), "", "", ""},
         {"align", "调试", "dump", "导出调试数据", ConfigType::Button, "", "", "", "发给开发者"},
         {"align", "调试", "dumpToggle", "按钮没反应时：拨一下这个开关也会导出", ConfigType::Toggle, "false", "", "", ""},
@@ -571,6 +840,7 @@ private:
         .category("layer", "分层", "一层一层地搭")
         .category("view", "显示", "缺的方块怎么画，屏幕上显示什么")
         .category("build", "建造", "自动拿方块、打印机、一键粘贴")
+        .category("wp", "路标", "当前世界：" + worldTitle + "。路标按世界分开保存")
         .category("align", "对齐与调试", "投影和游戏画面对不齐时用")
         .defaultCategory("place");
     std::unordered_map<std::string, std::vector<std::string>> choices;
@@ -663,6 +933,18 @@ private:
       mRescan = true; // re-registering from inside the callback is unsafe; the worker does it
       return;
     }
+    if (key == "addWaypoint") {
+      mAddWaypoint = true; // the worker knows where the player stands
+      return;
+    }
+    if (key == "wpMoveHere") {
+      mWpMoveHere = true;
+      return;
+    }
+    if (key == "wpSel" || key == "wpName" || key == "wpColor" || key == "wpDelete" || key == "clearDeaths") {
+      editWaypoint(key, value);
+      return;
+    }
     if (key == "moveHere" || key == "file" || key == "x" || key == "y" || key == "z" || key == "rot" ||
         key == "mirrorX" || key == "mirrorZ") {
       std::lock_guard lock(mMutex);
@@ -741,6 +1023,15 @@ private:
       mSettings.pasteAir = parseBool(value);
     } else if (key == "chineseNames") {
       mSettings.chineseNames = parseBool(value);
+    } else if (key == "waypoints") {
+      mSettings.waypoints = parseBool(value);
+    } else if (key == "deathPoints") {
+      mSettings.deathPoints = parseBool(value);
+    } else if (key == "deathTemporary") {
+      mSettings.deathTemporary = parseBool(value);
+      for (auto &w : mWp.points)
+        if (w.death) w.temporary = mSettings.deathTemporary;
+      saveWaypointsLocked();
     } else if (key == "hotReload") {
       mSettings.hotReload = parseBool(value);
       mNotice = mSettings.hotReload ? "热加载已开启：结构文件有变动会自动刷新" : "热加载已关闭：改了文件请点「重新扫描文件夹」";
@@ -981,6 +1272,7 @@ private:
     auto nextServerInstall = steady_clock::now();
     auto nextGlInstall = steady_clock::now();
     auto nextHotReload = steady_clock::now() + seconds(2);
+    auto nextWaypoints = steady_clock::now();
     bool hooked = false, serverDone = false, glDone = false;
     int glWatch = 0; // 0 nothing drawn yet, 1 first frames (marker on), 2 fine
     std::uint64_t glWatchFrom = 0;
@@ -1030,6 +1322,10 @@ private:
       if (mDump.exchange(false)) dump();
       if (int c = mSwitchChanged.exchange(-1); c >= 0) notice(c ? "投影：显示" : "投影：隐藏");
       if (hooked) autoDump();
+      if (steady_clock::now() >= nextWaypoints || mAddWaypoint || mWpMoveHere) {
+        nextWaypoints = steady_clock::now() + seconds(1);
+        updateWaypoints();
+      }
       if (steady_clock::now() >= nextHotReload) {
         nextHotReload = steady_clock::now() + seconds(2);
         bool hot;
@@ -1278,6 +1574,7 @@ private:
     if (s.errorAlert) drawAlerts(out, W, H);
 
     if (cam.valid) drawWorld(out, s, lf, cam, W, H);
+    if (cam.valid && s.waypoints) drawWaypoints(out, s, cam, W, H);
     if (s.preview && lf.structure) drawPreview(out, s, lf, t, W, H);
     return out;
   }

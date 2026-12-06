@@ -57,6 +57,16 @@ std::shared_ptr<const InventoryCounts> inventoryCounts();
 /** Whether the player is in creative mode (as of the last server tick). */
 bool creativeMode();
 
+/** The local player as the server sees it (single player / hosted worlds), read about once a second. */
+struct PlayerInfo {
+  bool valid = false;  // a server tick read it lately
+  int dimension = -1;  // 0 overworld, 1 nether, 2 the end, -1 unknown
+  bool died = false;   // the player has a last death position
+  int deathX = 0, deathY = 0, deathZ = 0;
+  int deathDimension = -1;
+};
+PlayerInfo playerInfo();
+
 /** Whether any feature is wanted: the server side only looks for the game objects then. */
 void setActive(bool active);
 

@@ -2,7 +2,7 @@
   "type": "preload-native",
   "name": "BedrockHolo",
   "author": "limdeyi1233-wq",
-  "version": "0.16.0",
+  "version": "0.17.0",
   "entry": "libbedrockholo.so",
   "minecraft_versions": []
 }

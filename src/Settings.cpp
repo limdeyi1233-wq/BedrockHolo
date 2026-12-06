@@ -45,6 +45,9 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.showExtra = j.value("showExtra", s.showExtra);
   s.errorAlert = j.value("errorAlert", s.errorAlert);
   s.hotReload = j.value("hotReload", s.hotReload);
+  s.waypoints = j.value("waypoints", s.waypoints);
+  s.deathPoints = j.value("deathPoints", s.deathPoints);
+  s.deathTemporary = j.value("deathTemporary", s.deathTemporary);
   s.chineseNames = j.value("chineseNames", s.chineseNames);
   s.locked = j.value("locked", s.locked);
   s.ghostStyle = std::clamp(j.value("ghostStyle", s.ghostStyle), 0, 1);
@@ -91,6 +94,9 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"showExtra", s.showExtra},
       {"errorAlert", s.errorAlert},
       {"hotReload", s.hotReload},
+      {"waypoints", s.waypoints},
+      {"deathPoints", s.deathPoints},
+      {"deathTemporary", s.deathTemporary},
       {"chineseNames", s.chineseNames},
       {"locked", s.locked},
       {"ghostStyle", s.ghostStyle},

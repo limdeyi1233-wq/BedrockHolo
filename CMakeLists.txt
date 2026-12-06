@@ -62,6 +62,7 @@ find_library(LOG_LIB log)
 add_library(bedrockholo SHARED
     src/LamiumMod.cpp
     src/Settings.cpp
+    src/Waypoints.cpp
     src/game/GameModule.cpp
     src/game/CameraProbe.cpp
     src/game/BlockReader.cpp

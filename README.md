@@ -4,7 +4,7 @@
 
 思路来自 [Lamium](https://github.com/amatouhake/Lamium) 的“设计图”功能。本仓库是独立实现，没有复制 Lamium 的代码。
 
-## 功能（0.16.0）
+## 功能（0.17.0）
 
 模组菜单里按 5 类分页（旧版启动器显示成按同样顺序分组的列表）：
 
@@ -22,12 +22,16 @@
   - 打印机：自动放好身边缺的方块，方向按投影；生存模式消耗背包材料，创造模式不消耗；铁轨被游戏掰弯会自动改回
   - 水和岩浆用桶放（生存模式返还空桶）；含水方块会往方块里灌水；气泡柱倒水后由游戏生成
   - 一键粘贴整个投影（直接改世界，先备份存档）
+- **路标**（0.17.0 起，从 Lamium 搬过来的第一批功能）
+  - 在脚下加路标，可以改名、改颜色、移动、删除；世界里显示名字和距离，不在画面里时屏幕边上有箭头指着
+  - 死亡点：死后自动在死亡位置加一个红色叉号的路标（单人或本机开的世界），走到附近自动删掉（可关）
+  - 按世界分开保存在 `BedrockHolo/waypoints/`；下界、末地的路标只在对应维度显示
 - **对齐与调试**：对齐测试、FOV 来源、调试信息、导出调试数据
 
 ## 安装
 
 1. 安装 LeviLauncher 安卓版，并用它装好基岩版（需要 Google Play 正版）。
-2. 下载安装包 **[bedrockholo-0.16.0.levipack](https://github.com/limdeyi1233-wq/BedrockHolo/raw/claude/dreamy-ritchie-jig1ds/download/bedrockholo-0.16.0.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
+2. 下载安装包 **[bedrockholo-0.17.0.levipack](https://github.com/limdeyi1233-wq/BedrockHolo/raw/claude/dreamy-ritchie-jig1ds/download/bedrockholo-0.17.0.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
    仅支持 Minecraft 基岩版 1.26.66，安卓 64 位手机。
 3. 启动游戏，打开模组菜单，找到“BedrockHolo”。
 
