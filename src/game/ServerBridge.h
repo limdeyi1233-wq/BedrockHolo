@@ -100,10 +100,6 @@ void setTools(bool autoSwitch, bool guard, int guardLeft);
  */
 void setNoBreakCooldown(bool on);
 std::string cooldownStatus();
-/** Whether this client's GameMode should be visited (switched on, or the game's wait still to be put back). */
-bool noBreakCooldownWanted();
-/** Client thread: applies the switch to this client's GameMode (found by the input hook). */
-void applyBreakCooldown(void *gameMode);
 /**
  * Auto elytra (survival; single player / hosted worlds): a worn elytra with `durability` or less left is traded
  * for the inventory's freshest one; at 0, an elytra goes on whenever the chest slot holds something else.

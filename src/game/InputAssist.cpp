@@ -354,62 +354,10 @@ Vec2 moveDetour(const void *state, bool flying, const void *flags, bool inWater,
   return guarded;
 }
 
-// This client's GameMode (ClientInstance -> LocalPlayer -> GameMode), for the break cooldown. Client thread.
-struct ModeFinder {
-  std::uintptr_t mode = 0, modeVt = 0;
-  Clock::time_point nextLook{};
-  int misses = 0; // looked and not found: look less often (the scan takes a few milliseconds)
-} gFinder;
-
-bool isMode(const std::string &t) { return t == "12SurvivalMode" || t == "8GameMode"; }
-
-std::uintptr_t modeIn(const ReadableMap &map, std::uintptr_t player) {
-  for (std::size_t o = 8; o < 0x1800; o += 8) {
-    const auto g = map.read<std::uintptr_t>(player + o);
-    if (g && readable(*g) && isMode(typeNameOf(map, *g))) return *g;
-  }
-  return 0;
-}
-
-std::uintptr_t findMode(std::uintptr_t ci) {
-  ReadableMap map;
-  map.load();
-  const auto player = [&](std::uintptr_t p) { return readable(p) && typeNameOf(map, p) == "11LocalPlayer"; };
-  for (std::size_t o = 8; o < 0x1000; o += 8) { // the player in the ClientInstance, or one object further
-    const auto p = map.read<std::uintptr_t>(ci + o);
-    if (!p || !readable(*p)) continue;
-    if (player(*p)) return modeIn(map, *p);
-  }
-  for (std::size_t o = 8; o < 0x1000; o += 8) {
-    const auto p = map.read<std::uintptr_t>(ci + o);
-    if (!p || !readable(*p) || !map.readable(*p, 0x200)) continue;
-    for (std::size_t o2 = 0; o2 < 0x200; o2 += 8) {
-      const auto q = map.read<std::uintptr_t>(*p + o2);
-      if (q && player(*q)) return modeIn(map, *q);
-    }
-  }
-  return 0;
-}
-
-void cooldownOnClient(void *clientInstance) {
-  if (!server::noBreakCooldownWanted() || !clientInstance) return;
-  auto &f = gFinder;
-  const auto now = Clock::now();
-  if (f.mode && *reinterpret_cast<const std::uintptr_t *>(f.mode) != f.modeVt) f.mode = 0; // gone (another world)
-  if (!f.mode && now >= f.nextLook) {
-    f.mode = findMode(reinterpret_cast<std::uintptr_t>(clientInstance));
-    f.misses = f.mode ? 0 : f.misses + 1;
-    f.nextLook = now + std::chrono::seconds(f.misses < 3 ? 3 : 30);
-    if (f.mode) f.modeVt = *reinterpret_cast<const std::uintptr_t *>(f.mode);
-  }
-  if (f.mode) server::applyBreakCooldown(reinterpret_cast<void *>(f.mode));
-}
-
 void tickDetour(void *self, void *clientInstance, void *client, void *context, std::uint32_t multi) {
   gClientThread.store(std::this_thread::get_id(), std::memory_order_relaxed);
   reinterpret_cast<TickFn>(gOriginal)(self, clientInstance, client, context, multi);
   if (self && client) afterTick(self, client);
-  cooldownOnClient(clientInstance);
 }
 
 } // namespace

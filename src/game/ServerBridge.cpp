@@ -211,7 +211,7 @@ void *gContinueOriginal = nullptr;
 
 /** No wait between broken blocks on this GameMode (or the game's own wait back, once switched off). */
 std::atomic_bool gDelaySeen{false}; // the game's 250 ms seen at the expected field: the layout checks out
-std::atomic<std::uint64_t> gClientModeSeen{0}, gServerModeSeen{0};
+std::atomic<std::uint64_t> gServerModeSeen{0};
 std::string gHookNote = "未安装"; // how finding / hooking startDestroyBlock went (under gMutex)
 
 void applyCooldown(void *gameMode) {
@@ -1861,21 +1861,16 @@ std::string elytraStatus() {
          (gElytraSeen.empty() ? std::string("还没查") : gElytraSeen);
 }
 
-bool noBreakCooldownWanted() { return gNoCooldown.load(std::memory_order_relaxed) || gDefaultDelay.load() > 0; }
-
-void applyBreakCooldown(void *gameMode) {
-  gClientModeSeen.fetch_add(1, std::memory_order_relaxed);
-  applyCooldown(gameMode);
-}
-
 std::string cooldownStatus() {
   std::lock_guard lock(gMutex);
   if (!gInstallDone || !gCode.playerVt) return "挖掘冷却：" + gInstallStatus;
-  return "挖掘冷却：" + std::string(gCode.cooldown || gDelaySeen ? "已去掉" : "还没找到冷却数值") + "（原来 " + std::to_string(gDefaultDelay.load()) + " 毫秒，跳过等待 " +
-         std::to_string(gWaitsSkipped.load()) + " 次）  挖：开始 " + std::to_string(gDestroyCalls.load()) + "  继续 本机 " +
-         std::to_string(gContinueClient.load()) + " / 世界 " + std::to_string(gContinueServer.load()) +
-         "  改：本机 " + std::to_string(gClientModeSeen.load()) + " / 世界 " + std::to_string(gServerModeSeen.load()) +
-         "  函数：" + gHookNote;
+  std::string out = "挖掘冷却：" + std::string(gCode.cooldown || gDelaySeen ? "已去掉" : "还没找到冷却数值") +
+                    "（原来 " + std::to_string(gDefaultDelay.load()) + " 毫秒，跳过等待 " +
+                    std::to_string(gWaitsSkipped.load()) + " 次）";
+  if (gWaitsSkipped.load() == 0) // nothing skipped yet: say what was found, for a report
+    out += "  挖：开始 " + std::to_string(gDestroyCalls.load()) + " 继续 " + std::to_string(gContinueClient.load()) + "/" +
+           std::to_string(gContinueServer.load()) + " 改 " + std::to_string(gServerModeSeen.load()) + "  函数：" + gHookNote;
+  return out;
 }
 
 void setContainerPreview(bool on) {

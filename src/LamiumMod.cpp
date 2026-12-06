@@ -61,7 +61,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.34.0";
+constexpr const char *kVersion = "0.34.1";
 constexpr const char *kModuleId = "bedrockholo.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -940,7 +940,6 @@ private:
         {"view", "屏幕上的信息", "preview", "右上角结构预览", ConfigType::Toggle, b(s.preview), "", "", ""},
         {"view", "屏幕上的信息", "materials", "材料清单", ConfigType::Toggle, b(s.materials), "", "", "跟着分层设置"},
         {"view", "屏幕上的信息", "showTarget", "准星指向的方块和材质", ConfigType::Toggle, b(s.showTarget), "", "", ""},
-        {"view", "屏幕上的信息", "chineseNames", "方块名称用中文", ConfigType::Toggle, b(s.chineseNames), "", "", ""},
         // Building.
         {"build", "报错模式", "errorAlert", "报错模式", ConfigType::Toggle, b(s.errorAlert), "", "",
          "打开：放错方块时在屏幕中间提醒，并在世界里闪烁框出那一格；关闭：不提醒"},
@@ -957,7 +956,9 @@ private:
         {"build", "一键粘贴", "pasteStop", "停止粘贴", ConfigType::Button, "", "", "", ""},
         {"build", "一键粘贴", "pasteAir", "粘贴时清掉多余方块", ConfigType::Toggle, b(s.pasteAir), "", "",
          "结构里是空气的位置"},
-        // Lining up with the game, and debugging.
+        // Settings, lining up with the game, and debugging.
+        {"align", "通用", "chineseNames", "方块名称用中文", ConfigType::Toggle, b(s.chineseNames), "", "",
+         "材料清单、准星方块、补货提示等处的方块和物品名称"},
         {"align", "对齐", "alignTest", "对齐测试：框出脚下的方块", ConfigType::Toggle, b(s.alignTest), "", "", ""},
         {"align", "对齐", "fovSource", "FOV 来源", ConfigType::Radio, std::to_string(s.fovSource),
          "自动,手动（下面的滑块）,候选1,候选2,候选3,候选4,候选5,候选6", "", "看左上角“投影候选”"},
@@ -1013,35 +1014,35 @@ private:
          "走到方块边上会停住，不用潜行也不减速；往里走、沿着边走都照常。跳起来可以离开边。需要第一人称视角（按镜头位置算脚的位置）"},
         {"player", "移动", "edgeMargin", "提前量（1/100 格）", ConfigType::SliderInt, std::to_string(s.edgeMargin), "5",
          "60", "停在离边多远的地方（身体至少还有这么多压在方块上）；联机掉下去时调大一点"},
-        {"player", "战斗", "autoAttack", "自动攻击", ConfigType::Toggle, b(mAutoAttack.load()), "", "",
+        {"player", "自动点击", "autoAttack", "自动攻击", ConfigType::Toggle, b(mAutoAttack.load()), "", "",
          "按间隔自动点攻击（准星对着的生物或方块）。只在这次游戏里有效，重启后是关的。服务器可能把太快的点击当作作弊"},
-        {"player", "战斗", "attackTicks", "间隔（游戏刻，20 刻 = 1 秒）", ConfigType::SliderInt,
+        {"player", "自动点击", "attackTicks", "间隔（游戏刻，20 刻 = 1 秒）", ConfigType::SliderInt,
          std::to_string(s.attackTicks), "1", "40", ""},
-        {"player", "战斗", "holdAttack", "持续攻击（一直按住左键）", ConfigType::Toggle, b(mHoldAttack.load()), "", "",
+        {"player", "自动点击", "holdAttack", "持续攻击（一直按住左键）", ConfigType::Toggle, b(mHoldAttack.load()), "", "",
          "像一直按着攻击键：对着方块就一直挖（挖很久的方块不用一直按着屏幕），对着生物就一直打。打开菜单或界面时会松开。只在这次游戏里有效"},
-        {"player", "战斗", "autoUse", "自动使用（右键连点）", ConfigType::Toggle, b(mAutoUse.load()), "", "",
+        {"player", "自动点击", "autoUse", "自动使用（右键连点）", ConfigType::Toggle, b(mAutoUse.load()), "", "",
          "按间隔自动点使用键：对着方块就放方块 / 点按钮 / 开拉杆，手里是食物、桶、骨粉、刷怪蛋等就照常使用。打开菜单或界面时暂停。只在这次游戏里有效"},
-        {"player", "战斗", "useTicks", "使用间隔（游戏刻，20 刻 = 1 秒）", ConfigType::SliderInt, std::to_string(s.useTicks),
+        {"player", "自动点击", "useTicks", "使用间隔（游戏刻，20 刻 = 1 秒）", ConfigType::SliderInt, std::to_string(s.useTicks),
          "1", "40", ""},
-        {"player", "工具", "toolSwitch", "自动切换工具", ConfigType::Toggle, b(s.toolSwitch), "", "",
+        {"player", "挖掘", "toolSwitch", "自动切换工具", ConfigType::Toggle, b(s.toolSwitch), "", "",
          "开始挖方块时，从快捷栏里挑挖得最快、而且能掉落东西的工具拿到手上（比如挖钻石矿不会挑金镐）。单人或本机开的世界、生存模式"},
-        {"player", "工具", "noBreakCooldown", "去掉挖掘冷却", ConfigType::Toggle, b(s.noBreakCooldown), "", "",
+        {"player", "挖掘", "noBreakCooldown", "去掉挖掘冷却", ConfigType::Toggle, b(s.noBreakCooldown), "", "",
          "挖掉一个方块后不用再等一下才能挖下一个，按住一路挖过去更快（配合「持续攻击」）。单人或本机开的世界完全有效；别人的服务器上可能仍然会等"},
-        {"player", "工具", "toolGuard", "濒损工具自动切换", ConfigType::Toggle, b(s.toolGuard), "", "",
+        {"player", "挖掘", "toolGuard", "濒损工具自动切换", ConfigType::Toggle, b(s.toolGuard), "", "",
          "手上的工具耐久快用完时自动换掉，免得把它用坏：先换同样的新工具，其次空格子，再其次不掉耐久的东西；快捷栏都满了就放回背包。单人或本机开的世界"},
-        {"player", "工具", "toolGuardLeft", "剩多少耐久时换掉", ConfigType::SliderInt, std::to_string(s.toolGuardLeft), "1",
+        {"player", "挖掘", "toolGuardLeft", "剩多少耐久时换掉", ConfigType::SliderInt, std::to_string(s.toolGuardLeft), "1",
          "50", ""},
-        {"player", "鞘翅", "autoElytra", "鞘翅自动切换", ConfigType::Toggle, b(s.autoElytra), "", "",
+        {"player", "物品", "restock", "自动补货", ConfigType::Toggle, b(s.restock), "", "",
+         "手里这一组用完（或工具坏了）时，从背包拿同样的一组到手上；单人或本机开的世界、生存模式"},
+        {"player", "物品", "autoElytra", "鞘翅自动切换", ConfigType::Toggle, b(s.autoElytra), "", "",
          "穿着的鞘翅耐久快用完时，自动换上背包里耐久最多的另一件鞘翅（旧的放回原来新鞘翅的格子）。单人或本机开的世界、生存模式。开关会记住，进入世界时就是上次的状态"},
-        {"player", "鞘翅", "autoElytraDurability", "剩多少耐久时换新", ConfigType::SliderInt,
+        {"player", "物品", "autoElytraDurability", "剩多少耐久时换新", ConfigType::SliderInt,
          std::to_string(s.autoElytraDurability), "0", "1000",
          "鞘翅总耐久 432。设成 0：只要胸甲位置不是鞘翅（比如穿着胸甲或空着），就换上背包里的鞘翅"},
-        {"player", "查看", "containerPreview", "容器预览", ConfigType::Toggle, b(s.containerPreview), "", "",
+        {"assist", "查看容器", "containerPreview", "容器预览", ConfigType::Toggle, b(s.containerPreview), "", "",
          "准星对着箱子、木桶、熔炉、漏斗、潜影盒等容器时，在屏幕上直接显示里面装的东西（熔炉分别显示要烧的、燃料和烧好的）。不穿墙，要在够得着的距离内。单人或本机开的世界"},
-        {"player", "查看", "shulkerTip", "潜影盒显示全部内容", ConfigType::Toggle, b(s.shulkerTip), "", "",
+        {"assist", "查看容器", "shulkerTip", "潜影盒显示全部内容", ConfigType::Toggle, b(s.shulkerTip), "", "",
          "在背包里看潜影盒的说明时，列出里面所有东西（同种合并、按数量排）和总数，不再只显示前 5 种。联机也能用"},
-        {"assist", "补货", "restock", "手上方块用完自动补", ConfigType::Toggle, b(s.restock), "", "",
-         "手里这一组用完（或工具坏了）时，从背包拿同样的一组到手上；单人或本机开的世界、生存模式"},
         {"align", "调试", "debugText", "显示调试信息", ConfigType::Toggle, b(s.debugText), "", "", ""},
         {"align", "调试", "dump", "导出调试数据", ConfigType::Button, "", "", "", "发给开发者"},
         {"align", "调试", "dumpToggle", "按钮没反应时：拨一下这个开关也会导出", ConfigType::Toggle, "false", "", "", ""},
@@ -1109,18 +1110,35 @@ private:
         });
     using pl::modmenu::ConfigControlTypeV2;
     pl::modmenu::ConfigSchemaBuilder schema;
-    schema.category("place", "结构与位置", "选文件，摆好位置和方向")
-        .category("layer", "分层", "一层一层地搭")
-        .category("view", "显示", "缺的方块怎么画，屏幕上显示什么")
-        .category("build", "建造", "自动拿方块、打印机、一键粘贴")
-        .category("wp", "路标", "当前世界：" + worldTitle + "。路标按世界分开保存")
+    schema.category("place", "投影：结构与位置", "选文件，摆好位置和方向")
+        .category("layer", "投影：分层", "一层一层地搭")
+        .category("view", "投影：显示", "缺的方块怎么画，屏幕上显示什么")
+        .category("build", "投影：建造", "报错模式、自动拿方块、打印机、一键粘贴（单人或本机开的世界）")
         .category("shape", "形状", "圆、圆柱、球、方块、圆锥、圆台、金字塔、椭球、穹顶、平面。当前世界：" + worldTitle +
                                        "，按世界分开保存")
-        .category("hud", "信息 HUD", "坐标、朝向、准星方块等信息")
-        .category("assist", "辅助", "夜视、区块边界、红石能量、自动补货")
-        .category("player", "玩家辅助", "自动疾跑、防掉边、自动攻击：替你按游戏自己的按键")
-        .category("align", "对齐与调试", "投影和游戏画面对不齐时用")
+        .category("wp", "路标", "当前世界：" + worldTitle + "。路标按世界分开保存")
+        .category("hud", "信息 HUD", "坐标、朝向、速度、准星方块、亮度、帧率等，联机也能用")
+        .category("assist", "视觉", "夜视、区块边界、红石能量、容器和潜影盒内容")
+        .category("player", "玩家", "移动、自动点击、挖掘、物品：替你按键、换工具、补货、换鞘翅")
+        .category("align", "设置与调试", "方块名称语言、投影和画面对不齐时的调整、调试信息")
         .defaultCategory("place");
+    { // the tabs' order, each tab's sections together (older launchers list the items in this order)
+      static constexpr std::string_view kTabs[] = {"place", "layer", "view", "build", "shape",
+                                                   "wp",    "hud",   "assist", "player", "align"};
+      const auto tab = [](std::string_view c) {
+        for (std::size_t i = 0; i < std::size(kTabs); i++)
+          if (c == kTabs[i]) return i;
+        return std::size(kTabs);
+      };
+      std::unordered_map<std::string, std::size_t> firstSeen; // "tab|section" -> first item
+      for (std::size_t i = 0; i < items.size(); i++)
+        firstSeen.try_emplace(std::string(items[i].category) + "|" + items[i].section, i);
+      std::stable_sort(items.begin(), items.end(), [&](const Item &a, const Item &b) {
+        const auto ta = tab(a.category), tb = tab(b.category);
+        if (ta != tb) return ta < tb;
+        return firstSeen[std::string(a.category) + "|" + a.section] < firstSeen[std::string(b.category) + "|" + b.section];
+      });
+    }
     std::unordered_map<std::string, std::vector<std::string>> choices;
     for (const auto &it : items) {
       const bool choice = it.type == ConfigType::Radio;
@@ -1680,10 +1698,6 @@ private:
           want = mSettings.autoSprint || mSettings.edgeGuard;
         }
         want = want || mAutoAttack || mHoldAttack || mAutoUse;
-        {
-          std::lock_guard lock(mMutex);
-          want = want || mSettings.noBreakCooldown; // this client's GameMode is reached from the input hook
-        }
         if (want) { // hooked only when used
           std::string status;
           inputDone = game::input::install(status);
