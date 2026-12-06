@@ -419,8 +419,10 @@ void airFrame(const ReadableMap &map, const float *pos) {
   if (gAir.air) gAir.maxVy = std::max(gAir.maxVy, vy);
   int want = -1;
   if (special) want = -1;
-  else if (gAir.air && ((gAir.maxVy >= 3.0 && ms - gAir.since >= 80) || gAir.startY - y >= 2.0)) want = 1;
-  else if (!gAir.air && ms - gAir.since >= 250) want = 0;
+  // A jump shows on the first frame off the ground (it starts at about 8 blocks a second upward).
+  else if (gAir.air && (gAir.maxVy >= 2.0 || gAir.startY - y >= 2.0)) want = 1;
+  // Back only after standing a while, so jumping again and again keeps the elytra on.
+  else if (!gAir.air && ms - gAir.since >= 600) want = 0;
   gFlightWant = want;
   gFlightState = special ? 2 : gAir.air ? 1 : 0;
   gFlightAt = ms;

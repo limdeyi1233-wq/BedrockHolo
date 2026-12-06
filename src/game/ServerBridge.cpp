@@ -1239,7 +1239,7 @@ void runFlight(int want) {
         if (const int r = chestplateRank(inv[std::size_t(i)].item); r > best) pick = i, best = r;
     note = pick >= 0 ? "落地：换回胸甲" : "落地：背包里没有胸甲";
   }
-  gFlightNext = S.ticks + 6;
+  gFlightNext = S.ticks + 2;
   if (pick >= 0) {
     if (!chest && want == 0) return; // can't happen: an elytra is worn
     wearOnChest(chest, inv[std::size_t(pick)]);
