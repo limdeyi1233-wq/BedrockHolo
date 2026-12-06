@@ -85,7 +85,7 @@
 | `/bot spawn 名字` | 在你脚下生成假人，朝向和你一样（不写名字就叫 Bot1、Bot2……） |
 | `/bot list` | 列出假人 |
 | `/bot 名字 kill` | 删除假人 |
-| `/bot 名字 tp` | 把假人传送到你这 |
+| `/bot 名字 tp` | 把假人传送到你这（要在同一个维度） |
 | `/bot 名字 look` / `lookme` | 看向你准星的方向 / 看着你 |
 | `/bot 名字 attack` | 左键打一下（打它面前的生物） |
 | `/bot 名字 use` | 右键一下（先跟方块、生物互动，不行就用手上的东西） |
@@ -97,6 +97,7 @@
 | `/bot 名字 drop` / `dropall` | 丢掉手上这一组 / 丢掉快捷栏全部 |
 | `/bot 名字 respawn` | 死了以后复活 |
 
+- 主世界、下界、末地都能生成，假人出生在你所在的维度；跨维度不能 tp，可以删掉在这边重新生成，或者让它走传送门
 - 名字写 `all` 就是对全部假人；指令词也可以用中文：`/假人 生成 小明`、`/假人 小明 攻击 连续`
 - 给假人东西：把物品扔到它脚下，它会自己捡起来
 - 只支持 1.26.66（核对游戏库的 build-id），版本对不上时一个钩子都不装
@@ -113,7 +114,7 @@
 2. 下载安装包 **[techki-0.36.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.36.0.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
    仅支持 Minecraft 基岩版 1.26.66，安卓 64 位手机。
 3. 启动游戏，打开模组菜单，找到“TechKi”。
-4. 想要假人的话，再导入 **[techki-bot-1.0.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.0.0.levipack)**（模组菜单里叫“TechKi 假人”）。
+4. 想要假人的话，再导入 **[techki-bot-1.0.1.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.0.1.levipack)**（模组菜单里叫“TechKi 假人”）。
 
 从 BedrockHolo 升级（只是改了名字）：**先在 LeviLauncher 里删掉 BedrockHolo，再导入 TechKi**（两个一起运行会冲突）。结构文件、材质、设置、路标和形状放在 `Android/media/org.levimc.launcher/BedrockHolo/`，不在模组文件夹里，删模组不会删掉它们；TechKi 第一次启动时会把这个文件夹整个改名成 `TechKi`，东西都还在。
 

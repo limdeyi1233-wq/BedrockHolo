@@ -47,7 +47,7 @@
 
 namespace {
 
-constexpr const char *kVersion = "1.0.0";
+constexpr const char *kVersion = "1.0.1";
 constexpr std::string_view kLib = "libminecraftpe.so";
 constexpr const char *kModuleId = "techki.bot";
 
@@ -300,6 +300,11 @@ void apply(Bot &b, const lamium::bot::Command &c, void *host) {
         break;
     case Verb::Tp: {
         if (!host) break;
+        // teleportTo 不换维度：你在别的维度时会把它放到它那个维度的同一坐标（可能卡在方块里或掉进虚空）
+        if (call<int>(gB->getDim, p) != call<int>(gB->getDim, host)) {
+            notice("假人 " + b.name + " 在别的维度，传送不过来：kill 掉再在这边 spawn，或者让它走传送门");
+            break;
+        }
         const Vec3 eye = actorPos(host);
         auto **vt = *reinterpret_cast<void ***>(p);
         using TpFn = void (*)(void *, const Vec3 *, bool, int, int, bool);
