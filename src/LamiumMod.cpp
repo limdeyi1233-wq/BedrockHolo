@@ -52,7 +52,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.15.0";
+constexpr const char *kVersion = "0.15.1";
 constexpr const char *kModuleId = "bedrockholo.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -119,6 +119,7 @@ public:
 
   bool load() {
     std::error_code ec;
+    mHome = findHome();
     std::filesystem::create_directories(schematicsDir(), ec);
     migrateOldFolder();
     if (ec) mSelf.getLogger().warn("Cannot create {}: {}", schematicsDir().string(), ec.message());
@@ -134,7 +135,7 @@ public:
         mSelf.getLogger().warn("3D drawing was on when the game stopped last time: switched off");
       }
     }
-    game::setTextureImportDir(mSelf.getDataDir() / "textures");
+    game::setTextureImportDir(texturesDir());
     mSelf.getLogger().info("Loaded settings; schematics folder: {}", schematicsDir().string());
     return true;
   }
@@ -224,6 +225,7 @@ private:
   std::shared_ptr<const game::ghostgl::Atlas> mAtlas;
   std::string mAtlasKey;
   std::atomic_int mTextureGen{0};                    // bumped when the textures are read again
+  std::filesystem::path mHome; // schematics, textures and settings (set in load)
   std::string mMigrateNote; // what the search for the old mod folders found (set in load)
   std::atomic_bool mOldModPresent{false};            // an old version (LitematicBE or Lamium Projection) is still installed
   std::atomic_bool mGlCrashed{false};                // 3D drawing was switched off after a crash
@@ -276,10 +278,26 @@ private:
   }
 
   /**
-   * Copies schematics, textures and settings from an old version's folder (LitematicBE before Lamium Projection): the
-   * mod's siblings first, then
-   * the mods of the launcher's other game versions. Runs at every start while this mod has no schematics, so it
-   * keeps trying; it only copies and never deletes.
+   * Where the schematics, textures and settings live: <launcher media folder>/BedrockHolo, outside the mod's own
+   * folder, which LeviLauncher replaces whole when the mod is imported again. Falls back to the mod's data folder.
+   */
+  std::filesystem::path findHome() const {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    for (auto p = mSelf.getModDir(); !p.empty() && p != p.parent_path(); p = p.parent_path())
+      if (p.parent_path().filename() == "media") { // .../Android/media/org.levimc.launcher
+        const auto home = p / "BedrockHolo";
+        if (fs::create_directories(home / "schematics", ec); fs::is_directory(home / "schematics", ec)) return home;
+        break;
+      }
+    return mSelf.getDataDir();
+  }
+
+  /**
+   * Copies schematics, textures and settings into the home folder from where earlier versions kept them: this mod's
+   * own folder, then an old version's folder (LitematicBE before Lamium Projection), first among this game
+   * version's mods, then the other versions'. Each kind is copied only while the home folder has none, so this
+   * keeps trying at every start; it only copies and never deletes.
    */
   void migrateOldFolder() {
     namespace fs = std::filesystem;
@@ -292,42 +310,49 @@ private:
         if (entry.path() != root && oldModRank(entry.path()) > 0) found.push_back(entry.path());
     };
     look(root.parent_path());
-    if (found.empty()) // .../minecraft/<version>/mods/<mod>: try the other versions' mods
-      for (const auto &version : fs::directory_iterator(root.parent_path().parent_path().parent_path(), ec))
-        if (version.path() != root.parent_path().parent_path()) look(version.path() / "mods");
+    for (const auto &version : fs::directory_iterator(root.parent_path().parent_path().parent_path(), ec))
+      if (version.path() != root.parent_path().parent_path()) look(version.path() / "mods");
     std::stable_sort(found.begin(), found.end(), [&](const fs::path &a, const fs::path &b) {
       const bool sa = a.parent_path() == root.parent_path(), sb = b.parent_path() == root.parent_path();
       return sa != sb ? sa : oldModRank(a) > oldModRank(b); // this game version first, the newest name first
     });
     for (const auto &old : found)
       if (old.parent_path() == root.parent_path()) mOldModPresent = true;
-    std::string note = found.empty() ? "没找到旧版（LitematicBE / Lamium 投影）的文件夹" : "";
+    if (mHome != mSelf.getDataDir()) found.insert(found.begin(), root); // this mod's folder, before 0.15.1
+
+    std::string note;
     const bool empty = countSchematics(schematicsDir(), 1) == 0;
     for (const auto &old : found) {
       const int have = countSchematics(old / "data" / "schematics");
-      if (empty && have > 0) {
+      if (have == 0) continue;
+      if (empty) {
         fs::copy(old / "data" / "schematics", schematicsDir(), fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
-        if (fs::is_directory(old / "data" / "textures", ec))
-          fs::copy(old / "data" / "textures", mSelf.getDataDir() / "textures",
-                   fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
-        if (fs::exists(old / "config" / "projection.json", ec) && !fs::exists(settingsFile(), ec)) {
-          fs::create_directories(settingsFile().parent_path(), ec);
-          fs::copy_file(old / "config" / "projection.json", settingsFile(), ec);
-        }
         mSelf.getLogger().info("Copied {} schematics from {}", have, old.string());
+        note = "从 " + old.string() + " 复制了 " + std::to_string(have) + " 个结构文件";
       }
-      note = "旧版文件夹 " + old.string() + "：" + std::to_string(have) + " 个结构文件" +
-             (empty && have > 0 ? "，已复制过来" : "");
-      if (have > 0) break;
+      break;
     }
-    mSelf.getLogger().info("Old folder: {}", note);
+    for (const auto &old : found)
+      if (fs::is_directory(old / "data" / "textures", ec) && !fs::is_directory(texturesDir(), ec)) {
+        fs::copy(old / "data" / "textures", texturesDir(), fs::copy_options::recursive | fs::copy_options::skip_existing, ec);
+        break;
+      }
+    for (const auto &old : found)
+      if (fs::exists(old / "config" / "projection.json", ec) && !fs::exists(settingsFile(), ec)) {
+        fs::create_directories(settingsFile().parent_path(), ec);
+        fs::copy_file(old / "config" / "projection.json", settingsFile(), ec);
+        break;
+      }
+    if (empty && note.empty()) note = "没找到以前的结构文件（重新导入模组时，旧版放在模组文件夹里的文件会被清掉）";
+    mSelf.getLogger().info("Old files: {}", note);
     mMigrateNote = note;
   }
 
-  [[nodiscard]] std::filesystem::path schematicsDir() const { return mSelf.getDataDir() / "schematics"; }
-  [[nodiscard]] std::filesystem::path settingsFile() const { return mSelf.getConfigDir() / "projection.json"; }
+  [[nodiscard]] std::filesystem::path schematicsDir() const { return mHome / "schematics"; }
+  [[nodiscard]] std::filesystem::path texturesDir() const { return mHome / "textures"; }
+  [[nodiscard]] std::filesystem::path settingsFile() const { return mHome / "config" / "projection.json"; }
   /** Present while 3D drawing is being set up and for its first frames: found at start = it crashed the game. */
-  [[nodiscard]] std::filesystem::path glMarkerFile() const { return mSelf.getConfigDir() / "gl3d-starting"; }
+  [[nodiscard]] std::filesystem::path glMarkerFile() const { return mHome / "config" / "gl3d-starting"; }
 
   void setGlMarker(bool on) {
     std::error_code ec;
@@ -453,7 +478,7 @@ private:
     pl::modmenu::ModuleBuilder menu(kModuleId, "BedrockHolo");
     menu.modId(mSelf.getId())
         .description("把结构投影到世界里，照着搭建。支持基岩版 .mcstructure，以及 Java 版的 .litematic、.schem、.nbt（自动换成基岩版方块）。结构文件放在：" + schematicsDir().string() +
-                     "；材质包（.zip/.mcpack 或 png 图片）放在：" + (mSelf.getDataDir() / "textures").string())
+                     "；材质包（.zip/.mcpack 或 png 图片）放在：" + texturesDir().string())
         .defaultEnabled(true)
         .onToggle([](std::string_view, bool on) { instance().mModuleOn = on; })
         .onConfigChanged([](std::string_view id, std::string_view key, std::string_view value) {
@@ -829,7 +854,7 @@ private:
     auto stamp = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
     const std::string name = "camera-" + std::to_string(stamp) + ".txt";
     // The mod folder always works; Download is easier to find but may be refused by Android.
-    const std::filesystem::path places[] = {mSelf.getDataDir() / "debug" / name,
+    const std::filesystem::path places[] = {mHome / "debug" / name,
                                             std::filesystem::path("/storage/emulated/0/Download/BedrockHolo") / name};
     std::string written, lastError;
     for (const auto &file : places) {

@@ -4,7 +4,7 @@
 
 思路来自 [Lamium](https://github.com/amatouhake/Lamium) 的“设计图”功能。本仓库是独立实现，没有复制 Lamium 的代码。
 
-## 功能（0.15.0）
+## 功能（0.15.1）
 
 模组菜单里按 5 类分页（旧版启动器显示成按同样顺序分组的列表）：
 
@@ -27,7 +27,7 @@
 ## 安装
 
 1. 安装 LeviLauncher 安卓版，并用它装好基岩版（需要 Google Play 正版）。
-2. 下载安装包 **[bedrockholo-0.15.0.levipack](https://github.com/limdeyi1233-wq/BedrockHolo/raw/claude/dreamy-ritchie-jig1ds/download/bedrockholo-0.15.0.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
+2. 下载安装包 **[bedrockholo-0.15.1.levipack](https://github.com/limdeyi1233-wq/BedrockHolo/raw/claude/dreamy-ritchie-jig1ds/download/bedrockholo-0.15.1.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
    仅支持 Minecraft 基岩版 1.26.66，安卓 64 位手机。
 3. 启动游戏，打开模组菜单，找到“BedrockHolo”。
 
@@ -35,7 +35,9 @@
 
 ## 放结构文件
 
-把结构文件放到模组文件夹下的 `data/schematics/`（可以建子文件夹）。具体路径在模组菜单的说明里，没有文件时屏幕上也会显示。放好后在菜单里点“重新扫描文件夹”。
+把结构文件放到 `Android/media/org.levimc.launcher/BedrockHolo/schematics/`（可以建子文件夹）。具体路径在模组菜单的说明里，没有文件时屏幕上也会显示。放好后在菜单里点“重新扫描文件夹”。
+
+这个文件夹在模组文件夹外面：在 LeviLauncher 里重新导入或更新模组时，模组文件夹会被整个换掉，放在外面的结构文件、材质和设置不受影响（0.15.0 及以前放在模组文件夹的 `data/` 里，更新时会被清掉）。
 
 支持的格式：
 
