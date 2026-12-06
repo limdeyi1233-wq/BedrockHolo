@@ -61,7 +61,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.31.3";
+constexpr const char *kVersion = "0.32.0";
 constexpr const char *kModuleId = "bedrockholo.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1031,6 +1031,11 @@ private:
          "手上的工具耐久快用完时自动换掉，免得把它用坏：先换同样的新工具，其次空格子，再其次不掉耐久的东西；快捷栏都满了就放回背包。单人或本机开的世界"},
         {"player", "工具", "toolGuardLeft", "剩多少耐久时换掉", ConfigType::SliderInt, std::to_string(s.toolGuardLeft), "1",
          "50", ""},
+        {"player", "鞘翅", "autoElytra", "鞘翅自动切换", ConfigType::Toggle, b(s.autoElytra), "", "",
+         "穿着的鞘翅耐久快用完时，自动换上背包里耐久最多的另一件鞘翅（旧的放回原来新鞘翅的格子）。单人或本机开的世界、生存模式。开关会记住，进入世界时就是上次的状态"},
+        {"player", "鞘翅", "autoElytraDurability", "剩多少耐久时换新", ConfigType::SliderInt,
+         std::to_string(s.autoElytraDurability), "0", "1000",
+         "鞘翅总耐久 432。设成 0：只要胸甲位置不是鞘翅（比如穿着胸甲或空着），就换上背包里的鞘翅"},
         {"player", "查看", "containerPreview", "容器预览", ConfigType::Toggle, b(s.containerPreview), "", "",
          "准星对着箱子、木桶、熔炉、漏斗、潜影盒等容器时，在屏幕上直接显示里面装的东西（熔炉分别显示要烧的、燃料和烧好的）。不穿墙，要在够得着的距离内。单人或本机开的世界"},
         {"player", "查看", "shulkerTip", "潜影盒显示全部内容", ConfigType::Toggle, b(s.shulkerTip), "", "",
@@ -1375,6 +1380,10 @@ private:
       mSettings.toolGuard = parseBool(value);
     } else if (key == "toolGuardLeft") {
       if (auto v = parseInt(value)) mSettings.toolGuardLeft = std::clamp(*v, 1, 50);
+    } else if (key == "autoElytra") {
+      mSettings.autoElytra = parseBool(value);
+    } else if (key == "autoElytraDurability") {
+      if (auto v = parseInt(value)) mSettings.autoElytraDurability = std::clamp(*v, 0, 1000);
     } else if (key == "containerPreview") {
       mSettings.containerPreview = parseBool(value);
     } else if (key == "shulkerTip") {
@@ -1785,6 +1794,7 @@ private:
         game::server::setTools(s.toolSwitch, s.toolGuard, s.toolGuardLeft);
         game::server::setContainerPreview(s.containerPreview);
         game::server::setNoBreakCooldown(s.noBreakCooldown);
+        game::server::setAutoElytra(s.autoElytra, s.autoElytraDurability);
         game::shulkertip::set(s.shulkerTip, s.chineseNames);
         if (auto note = game::server::takeToolNote()) notice(*note);
         if (auto r = game::server::takeRestocked())
@@ -1792,7 +1802,7 @@ private:
                  (r->from >= 9 ? "（从背包）" : "（从第 " + std::to_string(r->from + 1) + " 格）"));
         const auto nowMs = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
         game::server::setActive(s.printer || s.autoSelect || s.materials || s.restock || s.toolSwitch || s.toolGuard ||
-                                s.noBreakCooldown ||
+                                s.noBreakCooldown || s.autoElytra ||
                                 s.containerPreview || mPasteShown ||
                                 nowMs < mPasteArmedUntil.load());
         if (mPasteRequest.exchange(false)) startPaste(s, *lf);
@@ -1938,6 +1948,10 @@ private:
       if (s.noBreakCooldown) {
         y += 22;
         text(out, x, y, game::server::cooldownStatus(), kGreen, 18);
+      }
+      if (s.autoElytra) {
+        y += 22;
+        text(out, x, y, game::server::elytraStatus(), kGreen, 18);
       }
       if (s.shulkerTip) {
         y += 22;

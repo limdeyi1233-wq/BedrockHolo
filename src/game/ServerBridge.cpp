@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <dlfcn.h>
 #include <mutex>
 #include <thread>
 #include <unordered_map>
@@ -54,6 +55,9 @@ constexpr std::size_t kSlotGetBlockEntity = 4, kSlotContainerItem = 8, kSlotCont
 constexpr std::size_t kSlotStartDestroy = 2; // GameMode::startDestroyBlock(BlockPos const&, uchar face, bool&)
 // GameMode::continueDestroyBlock(BlockPos const&, uchar face, Vec3 const& playerPos, bool&): not overridden.
 constexpr std::size_t kSlotContinueDestroy = 4;
+// Actor::setArmor(ArmorSlot, ItemStack const&); Mob::getAllHandEquipment() / getAllEquipment(): the non-empty
+// stacks (hands first, then armor) as std::vector<ItemStack const*>.
+constexpr std::size_t kSlotSetArmor = 72, kSlotHandEquipment = 159, kSlotAllEquipment = 160;
 // Their first instructions, for when the SurvivalMode vtable does not lead to them (another mod replaced the slot).
 constexpr std::uint32_t kStartDestroyCode[] = {0xD10183FF, 0xA9017BFD, 0xF90013F9, 0xA9035FF8, 0xA90457F6, 0xA9054FF4,
                                                0x910043FD, 0xD53BD059, 0xAA0003F4, 0xAA0303F5, 0xF9401728, 0x2A0203F6,
@@ -87,6 +91,13 @@ using MaxDamageFn = std::int16_t (*)(const void *item);
 using GetBlockEntityFn = void *(*)(void *source, const void *pos);
 using ContainerItemFn = const void *(*)(const void *container, int slot);
 using ContainerSizeFn = int (*)(const void *container);
+struct StackList { // std::vector<ItemStack const*> returned in memory (x8), freed with the game's delete
+  const void **begin = nullptr, **end = nullptr, **cap = nullptr;
+  ~StackList() {}
+};
+using EquipmentFn = StackList (*)(const void *mob);
+using SetArmorFn = void (*)(void *actor, int slot, const void *stack);
+using GameDeleteFn = void (*)(void *);
 using StartDestroyFn = bool (*)(void *gameMode, const void *pos, std::uint8_t face, bool *destroyed);
 using ContinueDestroyFn = bool (*)(void *gameMode, const void *pos, std::uint8_t face, const void *playerPos,
                                    bool *destroyed);
@@ -127,6 +138,7 @@ struct Code {
   std::uintptr_t startDestroy = 0;  // GameMode::startDestroyBlock (hooked when found)
   bool cooldown = false; // GameMode keeps the break cooldown where expected (mNoDestroyUntil +0x90, delay +0xa0)
   std::uintptr_t continueDestroy = 0; // GameMode::continueDestroyBlock (hooked when its cooldown check is found)
+  bool equipment = false; // the equipment list functions checked out
 };
 
 std::mutex gMutex; // everything in this block
@@ -224,6 +236,10 @@ bool continueDestroyDetour(void *gameMode, const void *pos, std::uint8_t face, c
   applyCooldown(gameMode);
   return reinterpret_cast<ContinueDestroyFn>(gContinueOriginal)(gameMode, pos, face, playerPos, destroyed);
 }
+// Auto elytra
+bool gAutoElytra = false;
+int gElytraLeft = 10;
+GameDeleteFn gGameDelete = nullptr;
 // Container preview
 bool gPreview = false;
 ContainerView gView;
@@ -1122,6 +1138,83 @@ void runToolGuard(int guardLeft, HandInfo &hand) {
   gToolNoteAt = S.ticks;
 }
 
+// ---- auto elytra ----------------------------------------------------------------------------------------------
+
+/** Which armor slot an item goes in by its name (0 head, 1 chest, 2 legs, 3 feet), -1 if not armor. */
+int armorSlotOf(const std::string &n) {
+  if (n == "minecraft:elytra" || endsWith(n, "_chestplate")) return 1;
+  if (endsWith(n, "_helmet") || endsWith(n, "_head") || endsWith(n, "_skull") || n == "minecraft:carved_pumpkin")
+    return 0;
+  if (endsWith(n, "_leggings")) return 2;
+  if (endsWith(n, "_boots")) return 3;
+  return -1;
+}
+
+std::vector<std::uintptr_t> equipment(std::size_t slot) {
+  std::vector<std::uintptr_t> out;
+  if (!gGameDelete) return out;
+  StackList l = virtualFn<EquipmentFn>(S.player, slot)(S.player);
+  if (l.begin && l.end >= l.begin && l.end - l.begin <= 16)
+    for (auto **p = l.begin; p != l.end; p++) out.push_back(reinterpret_cast<std::uintptr_t>(*p));
+  if (l.begin) gGameDelete(static_cast<void *>(l.begin));
+  return out;
+}
+
+/** The chest armor stack: from a worn piece and the armor slots' order (they lie side by side); 0 if none worn. */
+std::uintptr_t chestStack(std::string &chestItem) {
+  const auto hands = equipment(kSlotHandEquipment);
+  for (const auto p : equipment(kSlotAllEquipment)) {
+    if (std::find(hands.begin(), hands.end(), p) != hands.end() || rd(p) != gCode.stackVt) continue;
+    InvSlot slot;
+    if (!readStack(p, slot)) continue;
+    const int k = armorSlotOf(slot.item);
+    if (k < 0) continue;
+    const auto chest = p + std::uintptr_t(std::intptr_t(1 - k) * std::intptr_t(S.stride));
+    if (rd(chest) != gCode.stackVt) continue;
+    InvSlot c;
+    readStack(chest, c);
+    chestItem = c.item;
+    return chest;
+  }
+  return 0;
+}
+
+/** Server thread, every half second: a fresh elytra on when the worn one is worn out (or, at 0, when none is on). */
+void runAutoElytra(int threshold) {
+  std::string chestItem;
+  const auto chest = chestStack(chestItem);
+  const bool wearing = chestItem == "minecraft:elytra";
+  const int left = wearing ? durabilityLeft(chest) : -1;
+  const int keep = std::max(threshold, 1); // an elytra at 1 durability no longer flies
+  const bool need = wearing ? left >= 0 && left <= keep : threshold == 0;
+  if (!need) return;
+  auto inv = readInventory();
+  int best = -1, bestLeft = keep;
+  for (int i = 0; i < kInventorySlots && !inv.empty(); i++)
+    if (inv[std::size_t(i)].item == "minecraft:elytra")
+      if (const int l = durabilityLeft(inv[std::size_t(i)].stack); l > bestLeft) best = i, bestLeft = l;
+  if (best < 0) return;
+  std::array<std::uint8_t, 512> tmp{};
+  if (S.stride > tmp.size()) return;
+  std::string note;
+  if (chest) { // trade places: what was worn goes where the elytra was
+    auto *a = reinterpret_cast<std::uint8_t *>(inv[std::size_t(best)].stack);
+    auto *b = reinterpret_cast<std::uint8_t *>(chest);
+    std::memcpy(tmp.data(), a, S.stride);
+    std::memcpy(a, b, S.stride);
+    std::memcpy(b, tmp.data(), S.stride);
+  } else { // nothing worn at all: the game puts a copy on, the inventory one goes
+    virtualFn<SetArmorFn>(S.player, kSlotSetArmor)(S.player, 1, reinterpret_cast<const void *>(inv[std::size_t(best)].stack));
+    consume(inv[std::size_t(best)], inv[std::size_t(best)].count);
+  }
+  virtualFn<SendInventoryFn>(S.player, kSlotSendInventory)(S.player, true); // inventory and armor
+  note = wearing ? "鞘翅快坏了（剩 " + std::to_string(left) + "），换上新的（剩 " + std::to_string(bestLeft) + "）"
+                 : "穿上鞘翅（剩 " + std::to_string(bestLeft) + "）";
+  std::lock_guard lock(gMutex);
+  gToolNote = note;
+  gToolNoteAt = S.ticks;
+}
+
 // ---- container preview ----------------------------------------------------------------------------------------
 
 /** The Container inside a block actor (a base class at some offset), or 0. */
@@ -1232,8 +1325,8 @@ void serverTick(void *self) {
   std::shared_ptr<const std::vector<PrintOp>> plan;
   std::shared_ptr<const std::unordered_set<std::uintptr_t>> replaceable, rails;
   std::uint64_t pasteGen;
-  bool stop, printerOn, autoSelect, restock, toolGuard, preview;
-  int rate, guardLeft;
+  bool stop, printerOn, autoSelect, restock, toolGuard, preview, autoElytra;
+  int rate, guardLeft, elytraLeft;
   std::shared_ptr<const schematic::PaletteIndex> pal;
   std::string wanted;
   {
@@ -1252,6 +1345,8 @@ void serverTick(void *self) {
     toolGuard = gToolGuard;
     guardLeft = gToolGuardLeft;
     preview = gPreview;
+    autoElytra = gAutoElytra;
+    elytraLeft = gElytraLeft;
     pal = gPalette;
   }
   if ((gNoCooldown.load(std::memory_order_relaxed) || gDefaultDelay.load() > 0) && S.gameModeOff) {
@@ -1261,6 +1356,9 @@ void serverTick(void *self) {
       applyCooldown(reinterpret_cast<void *>(g));
     }
   }
+  if (autoElytra && S.inventory && gCode.items && gCode.sendInventory && gCode.equipment && S.ticks % 10 == 5 &&
+      !creative())
+    runAutoElytra(elytraLeft);
   HandInfo hand;
   if (toolGuard && S.inventory && gCode.items && gCode.select && !creative()) runToolGuard(guardLeft, hand);
   std::optional<ContainerView> view;
@@ -1435,6 +1533,15 @@ bool install(std::string &status) {
               (word(maxFn) & 0xFFC003FFu) == kLdrh && word(maxFn + 4) == kRet && word(specialFn) == 0x2A1F03E0u &&
               word(specialFn + 4) == kRet && word(speedFn) == 0x52800028u && word(speedFn + 4) == 0x1E220100u;
   }
+  // Mob::getAllHandEquipment / getAllEquipment: allocate room for 2 / 14 pointers, then ask for the carried item.
+  {
+    const auto hand = slotOf(c.playerVt, kSlotHandEquipment), all = slotOf(c.playerVt, kSlotAllEquipment);
+    c.equipment = mod->isCode(hand) && mod->isCode(all) && hasWord(*mod, hand, 12, 0x52800200u) &&
+                  hasWord(*mod, all, 16, 0x52800E00u) && mod->isCode(slotOf(c.playerVt, kSlotSetArmor));
+    if (void *lib = dlopen("libminecraftpe.so", RTLD_NOLOAD | RTLD_NOW))
+      gGameDelete = reinterpret_cast<GameDeleteFn>(dlsym(lib, "_ZdlPv"));
+    c.equipment = c.equipment && gGameDelete;
+  }
   if (const auto contVt = mod->findVtable("Container"); contVt && mod->isCode(slotOf(contVt, kSlotContainerInit)))
     c.containerInit = slotOf(contVt, kSlotContainerInit);
   // SurvivalMode::startDestroyBlock: a trial-mode check, then a tail call to GameMode::startDestroyBlock, which
@@ -1494,9 +1601,9 @@ bool install(std::string &status) {
   gInstallDone = true;
   char buf[512];
   std::snprintf(buf, sizeof(buf),
-                "server: cooldown=%d items=%d container=%d startDestroy=%d tick=+%s death=%d place=%d select=%d sendInventory=%d stacks=%d reinit=%d survivalVt=%d supplies=0x%zx selected=0x%zx "
+                "server: equipment=%d cooldown=%d items=%d container=%d startDestroy=%d tick=+%s death=%d place=%d select=%d sendInventory=%d stacks=%d reinit=%d survivalVt=%d supplies=0x%zx selected=0x%zx "
                 "container=0x%zx stackItem=0x%zx stackValid=0x%zx height=0x%zx/0x%zx\n",
-                gCode.cooldown, c.items, c.containerInit != 0, gCode.startDestroy != 0, hex(tickFn - base).c_str(), c.death, c.place, c.select, c.sendInventory, c.stacks, c.reinit, c.survivalVt != 0, c.suppliesOff,
+                c.equipment, gCode.cooldown, c.items, c.containerInit != 0, gCode.startDestroy != 0, hex(tickFn - base).c_str(), c.death, c.place, c.select, c.sendInventory, c.stacks, c.reinit, c.survivalVt != 0, c.suppliesOff,
                 c.selectedOff, c.containerOff, c.stackItemOff, c.stackValidOff, c.minHeightOff, c.maxHeightOff);
   gInstallReport = buf;
   gInstallStatus = "自动放置：已挂钩";
@@ -1664,6 +1771,21 @@ void setTools(bool autoSwitch, bool guard, int guardLeft) {
 }
 
 void setNoBreakCooldown(bool on) { gNoCooldown = on; }
+
+void setAutoElytra(bool on, int durability) {
+  std::lock_guard lock(gMutex);
+  gAutoElytra = on;
+  gElytraLeft = durability;
+}
+
+std::string elytraStatus() {
+  std::lock_guard lock(gMutex);
+  if (!gInstallDone || !gCode.playerVt) return "鞘翅：" + gInstallStatus;
+  if (!gCode.equipment || !gCode.items) return "鞘翅：读装备的函数和预期不一致，不可用";
+  if (gLastTick == Clock::time_point{} || Clock::now() - gLastTick > std::chrono::seconds(2))
+    return "鞘翅：只能在单人世界或本机开的世界里用";
+  return "鞘翅：自动切换已开（剩 " + std::to_string(gElytraLeft) + " 以下换新" + (gElytraLeft == 0 ? "，没穿鞘翅就穿上" : "") + "）";
+}
 
 bool noBreakCooldownWanted() { return gNoCooldown.load(std::memory_order_relaxed) || gDefaultDelay.load() > 0; }
 

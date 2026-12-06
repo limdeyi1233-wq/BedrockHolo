@@ -56,6 +56,8 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.toolGuard = j.value("toolGuard", s.toolGuard);
   s.noBreakCooldown = j.value("noBreakCooldown", s.noBreakCooldown);
   s.toolGuardLeft = std::clamp(j.value("toolGuardLeft", s.toolGuardLeft), 1, 50);
+  s.autoElytra = j.value("autoElytraDefault", s.autoElytra);
+  s.autoElytraDurability = std::clamp(j.value("autoElytraDurability", s.autoElytraDurability), 0, 1000);
   s.containerPreview = j.value("containerPreview", s.containerPreview);
   s.shulkerTip = j.value("shulkerTip", s.shulkerTip);
   s.infoHud = j.value("infoHud", s.infoHud);
@@ -136,6 +138,8 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"toolGuard", s.toolGuard},
       {"noBreakCooldown", s.noBreakCooldown},
       {"toolGuardLeft", s.toolGuardLeft},
+      {"autoElytraDefault", s.autoElytra},
+      {"autoElytraDurability", s.autoElytraDurability},
       {"containerPreview", s.containerPreview},
       {"shulkerTip", s.shulkerTip},
       {"infoHud", s.infoHud},

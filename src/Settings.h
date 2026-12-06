@@ -60,6 +60,8 @@ struct Settings {
   bool noBreakCooldown = false; // no wait between broken blocks
   bool toolGuard = false;      // a nearly broken tool leaves the hand (single player)
   int toolGuardLeft = 3;       // ... at this much durability left
+  bool autoElytra = false;     // a fresh elytra on when the worn one is about to break
+  int autoElytraDurability = 10; // ... at this much left (0: put one on whenever the chest isn't an elytra)
   bool containerPreview = false; // what the chest / furnace under the crosshair holds (single player)
   bool shulkerTip = true;      // shulker box tooltips list everything inside
   bool restock = false;       // refill the hand from the inventory when its stack runs out (single player)
