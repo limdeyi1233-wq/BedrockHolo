@@ -68,8 +68,20 @@ std::shared_ptr<const LightSnapshot> lightSnapshot();
 /** "" while fine, else why the light levels cannot be read (this game version). */
 std::string lightProblem();
 
+/** For the info HUD, read every frame: the block under the crosshair and the light at the feet. */
+struct HudReads {
+  bool valid = false;
+  const BlockInfo *target = nullptr; // null: nothing within reach
+  int tx = 0, ty = 0, tz = 0;
+  bool lightOk = false;
+  std::uint8_t blockLight = 0, skyLight = 0;
+};
+void setHudReads(bool on);
+HudReads hudReads();
+
 /** Render thread, from the frame hook: finds the block source once, then reads a batch of queries. */
 void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, const ReadableMap &map,
-                      std::uintptr_t moduleLo, std::uintptr_t moduleHi, const float *cameraPos);
+                      std::uintptr_t moduleLo, std::uintptr_t moduleHi, const float *cameraPos,
+                      const float *cameraForward);
 
 } // namespace lamium::game

@@ -55,7 +55,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.20.0";
+constexpr const char *kVersion = "0.21.0";
 constexpr const char *kModuleId = "bedrockholo.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -821,6 +821,21 @@ private:
         {"wp", "编辑路标", "wpColor", "颜色", ConfigType::Radio, std::to_string(wpColor), kWaypointColorNames, "", ""},
         {"wp", "编辑路标", "wpMoveHere", "把它移到我脚下", ConfigType::Button, "", "", "", ""},
         {"wp", "编辑路标", "wpDelete", "删除这个路标", ConfigType::Button, "", "", "", ""},
+        // Info HUD.
+        {"hud", "信息 HUD", "infoHud", "显示信息 HUD", ConfigType::Toggle, b(s.infoHud), "", "",
+         "坐标、区块、朝向、准星方块、亮度这些，联机也能用"},
+        {"hud", "信息 HUD", "hudCorner", "位置", ConfigType::Radio, std::to_string(s.hudCorner),
+         "左上（信息面板下面）,右上,左边中间", "", ""},
+        {"hud", "信息 HUD", "hudSize", "文字大小", ConfigType::SliderInt, std::to_string(s.hudSize), "12", "36", ""},
+        {"hud", "显示哪些", "hudCoords", "坐标", ConfigType::Toggle, b(s.hudCoords), "", "", "脚的位置和所在方块；知道维度时也写上"},
+        {"hud", "显示哪些", "hudScaled", "下界/主世界换算", ConfigType::Toggle, b(s.hudScaled), "", "", "÷8 或 ×8 后的坐标"},
+        {"hud", "显示哪些", "hudChunk", "区块", ConfigType::Toggle, b(s.hudChunk), "", "", "区块坐标、区块内位置、子区块"},
+        {"hud", "显示哪些", "hudFacing", "朝向", ConfigType::Toggle, b(s.hudFacing), "", "", "东南西北和角度"},
+        {"hud", "显示哪些", "hudSpeed", "速度", ConfigType::Toggle, b(s.hudSpeed), "", "", "格/秒"},
+        {"hud", "显示哪些", "hudTarget", "准星对着的方块", ConfigType::Toggle, b(s.hudTarget), "", "", "名字、坐标、距离"},
+        {"hud", "显示哪些", "hudLight", "脚下亮度", ConfigType::Toggle, b(s.hudLight), "", "", "方块光和天空光"},
+        {"hud", "显示哪些", "hudFps", "帧率", ConfigType::Toggle, b(s.hudFps), "", "", ""},
+        {"hud", "显示哪些", "hudClock", "现实时间", ConfigType::Toggle, b(s.hudClock), "", "", ""},
         // Player helpers.
         {"assist", "夜视", "nightVision", "夜视", ConfigType::Toggle, b(s.nightVision), "", "",
          "像夜视药水一样只把世界照亮，按钮和界面不变；不给药水效果，联机也能用"},
@@ -857,6 +872,7 @@ private:
         .category("view", "显示", "缺的方块怎么画，屏幕上显示什么")
         .category("build", "建造", "自动拿方块、打印机、一键粘贴")
         .category("wp", "路标", "当前世界：" + worldTitle + "。路标按世界分开保存")
+        .category("hud", "信息 HUD", "坐标、朝向、准星方块等信息")
         .category("assist", "辅助", "夜视、区块边界、亮度显示、自动补货")
         .category("align", "对齐与调试", "投影和游戏画面对不齐时用")
         .defaultCategory("place");
@@ -1053,6 +1069,30 @@ private:
       mSettings.nightVision = parseBool(value);
     } else if (key == "nightStrength") {
       if (auto v = parseInt(value)) mSettings.nightStrength = std::clamp(*v, 0, 100);
+    } else if (key == "infoHud") {
+      mSettings.infoHud = parseBool(value);
+    } else if (key == "hudCorner") {
+      if (auto v = parseInt(value)) mSettings.hudCorner = std::clamp(*v, 0, 2);
+    } else if (key == "hudSize") {
+      if (auto v = parseInt(value)) mSettings.hudSize = std::clamp(*v, 12, 36);
+    } else if (key == "hudCoords") {
+      mSettings.hudCoords = parseBool(value);
+    } else if (key == "hudScaled") {
+      mSettings.hudScaled = parseBool(value);
+    } else if (key == "hudChunk") {
+      mSettings.hudChunk = parseBool(value);
+    } else if (key == "hudFacing") {
+      mSettings.hudFacing = parseBool(value);
+    } else if (key == "hudSpeed") {
+      mSettings.hudSpeed = parseBool(value);
+    } else if (key == "hudTarget") {
+      mSettings.hudTarget = parseBool(value);
+    } else if (key == "hudLight") {
+      mSettings.hudLight = parseBool(value);
+    } else if (key == "hudFps") {
+      mSettings.hudFps = parseBool(value);
+    } else if (key == "hudClock") {
+      mSettings.hudClock = parseBool(value);
     } else if (key == "chunkBorders") {
       mSettings.chunkBorders = parseBool(value);
     } else if (key == "lightOverlay") {
@@ -1428,6 +1468,7 @@ private:
         game::nightvision::set(false, 0);
         game::server::setRestock(false);
         game::setLightScan(false, 0, 0);
+        game::setHudReads(false);
       }
       std::this_thread::sleep_for(milliseconds(33));
     }
@@ -1631,6 +1672,19 @@ private:
         bottom = 100;
       }
     }
+    game::setHudReads(s.infoHud);
+    if (s.infoHud) {
+      const auto lines = infoHudLines(s, cam);
+      const float size = float(s.hudSize);
+      if (s.hudCorner == 0) {
+        bottom = drawLinesBox(out, lines, 12, bottom + 10, size, false, W);
+      } else if (s.hudCorner == 1) {
+        const float top = s.preview && lf.structure ? 56 + std::min(W, H) * 0.42f + 12 : 56;
+        drawLinesBox(out, lines, W - 12, top, size, true, W);
+      } else {
+        drawLinesBox(out, lines, 12, H * 0.35f, size, false, W);
+      }
+    }
     mIconBudget = 6;
     if (s.materials && (!mMatModuleOn || mMatSwitchOn) && lf.structure) drawMaterials(out, s, lf, bottom + 10, W, H);
     if (s.showTarget && cam.valid && lf.structure) drawTarget(out, s, lf, cam, W);
@@ -1642,6 +1696,145 @@ private:
     if (cam.valid && s.waypoints) drawWaypoints(out, s, cam, W, H);
     if (s.preview && lf.structure) drawPreview(out, s, lf, t, W, H);
     return out;
+  }
+
+  // ---- info HUD (worker thread) ----
+  struct Sample {
+    double x, y, z, t;
+  };
+  std::vector<Sample> mSpeedWindow;
+  std::uint64_t mFpsFrames = 0;
+  std::chrono::steady_clock::time_point mFpsAt{};
+  int mFps = -1;
+
+  using HudLine = std::pair<std::string, std::uint32_t>;
+
+  std::vector<HudLine> infoHudLines(const Settings &s, const game::CameraState &cam) {
+    std::vector<HudLine> lines;
+    char buf[256];
+    const auto now = std::chrono::steady_clock::now();
+    // Frame rate: the game's frames counted by the camera hook.
+    const auto frames = game::cameraProbeInfo().frames;
+    if (mFpsAt == std::chrono::steady_clock::time_point{}) {
+      mFpsAt = now;
+      mFpsFrames = frames;
+    } else if (const double dt = std::chrono::duration<double>(now - mFpsAt).count(); dt >= 1.0) {
+      mFps = int(std::lround(double(frames - mFpsFrames) / dt));
+      mFpsAt = now;
+      mFpsFrames = frames;
+    }
+    if (!cam.valid) {
+      lines.emplace_back("信息：还没拿到相机位置", kYellow);
+      return lines;
+    }
+    const double x = cam.position[0], y = cam.position[1] - 1.62, z = cam.position[2];
+    const int bx = int(std::floor(x)), by = int(std::floor(y + 0.01)), bz = int(std::floor(z));
+    int dim;
+    {
+      std::lock_guard lock(mMutex);
+      dim = mDimension;
+    }
+    if (s.hudCoords) {
+      std::snprintf(buf, sizeof(buf), "坐标 %.1f, %.1f, %.1f   方块 %d, %d, %d%s%s", x, y, z, bx, by, bz,
+                    dim >= 0 ? "   " : "", dim >= 0 ? dimensionName(dim) : "");
+      lines.emplace_back(buf, kWhite);
+    }
+    if (s.hudScaled) {
+      if (dim == 0) std::snprintf(buf, sizeof(buf), "下界对应 %d, %d", int(std::floor(x / 8)), int(std::floor(z / 8)));
+      else if (dim == 1) std::snprintf(buf, sizeof(buf), "主世界对应 %d, %d", bx * 8, bz * 8);
+      else
+        std::snprintf(buf, sizeof(buf), "÷8 → %d, %d    ×8 → %d, %d", int(std::floor(x / 8)), int(std::floor(z / 8)),
+                      bx * 8, bz * 8);
+      if (dim != 2) lines.emplace_back(buf, kGrey);
+    }
+    if (s.hudChunk) {
+      const int cx = int(std::floor(x / 16)), cz = int(std::floor(z / 16));
+      std::snprintf(buf, sizeof(buf), "区块 %d, %d（区块内 %d, %d）  子区块 %d", cx, cz, bx - cx * 16, bz - cz * 16,
+                    int(std::floor(double(by) / 16)));
+      lines.emplace_back(buf, kWhite);
+    }
+    if (s.hudFacing) {
+      const double fx = cam.forward[0] * (s.flipForward ? -1 : 1), fy = cam.forward[1] * (s.flipForward ? -1 : 1),
+                   fz = cam.forward[2] * (s.flipForward ? -1 : 1);
+      const char *dir = std::abs(fx) > std::abs(fz) ? (fx > 0 ? "东（+X）" : "西（-X）") : (fz > 0 ? "南（+Z）" : "北（-Z）");
+      const double yaw = std::atan2(-fx, fz) * 180.0 / 3.14159265358979;
+      const double pitch = -std::asin(std::clamp(fy, -1.0, 1.0)) * 180.0 / 3.14159265358979;
+      std::snprintf(buf, sizeof(buf), "朝向 %s   水平 %.1f°   俯仰 %.1f°", dir, yaw, pitch);
+      lines.emplace_back(buf, kWhite);
+    }
+    if (s.hudSpeed) {
+      const double t = std::chrono::duration<double>(now.time_since_epoch()).count();
+      if (!mSpeedWindow.empty()) {
+        const auto &last = mSpeedWindow.back();
+        const double gap = t - last.t, jump = std::hypot(x - last.x, y - last.y, z - last.z);
+        if (gap > 2 || jump > 50) mSpeedWindow.clear(); // a pause or a teleport
+      }
+      mSpeedWindow.push_back({x, y, z, t});
+      while (mSpeedWindow.size() > 2 && mSpeedWindow.back().t - mSpeedWindow.front().t > 1) mSpeedWindow.erase(mSpeedWindow.begin());
+      const auto &a = mSpeedWindow.front(), &b = mSpeedWindow.back();
+      const double span = b.t - a.t;
+      if (span >= 0.3) {
+        const double h = std::hypot(b.x - a.x, b.z - a.z) / span, v = (b.y - a.y) / span;
+        std::snprintf(buf, sizeof(buf), "速度 %.1f 格/秒（水平 %.1f，垂直 %+.1f）", std::hypot(h, v), h, v);
+        lines.emplace_back(buf, kWhite);
+      }
+    }
+    const auto reads = game::hudReads();
+    if (s.hudTarget && reads.valid) {
+      if (reads.target) {
+        const double d = std::hypot(reads.tx + 0.5 - cam.position[0], reads.ty + 0.5 - cam.position[1],
+                                    reads.tz + 0.5 - cam.position[2]);
+        std::snprintf(buf, sizeof(buf), "准星 %s  %d, %d, %d（%.1f 格）",
+                      schematic::displayName(reads.target->name, s.chineseNames).c_str(), reads.tx, reads.ty, reads.tz, d);
+        lines.emplace_back(buf, kCyan);
+      } else {
+        lines.emplace_back("准星 —（12 格内没有方块）", kGrey);
+      }
+    }
+    if (s.hudLight && reads.valid) {
+      if (reads.lightOk) {
+        std::snprintf(buf, sizeof(buf), "脚下亮度  方块光 %d   天空光 %d%s", reads.blockLight, reads.skyLight,
+                      reads.blockLight == 0 ? "   （会刷怪）" : "");
+        lines.emplace_back(buf, reads.blockLight == 0 ? kYellow : kWhite);
+      } else if (const auto why = game::lightProblem(); !why.empty()) {
+        lines.emplace_back("脚下亮度：" + why, kGrey);
+      }
+    }
+    if (s.hudFps && mFps >= 0) lines.emplace_back("帧率 " + std::to_string(mFps), kWhite);
+    if (s.hudClock) {
+      const std::time_t tt = std::time(nullptr);
+      std::tm tm{};
+      localtime_r(&tt, &tm);
+      std::strftime(buf, sizeof(buf), "现实时间 %H:%M", &tm);
+      lines.emplace_back(buf, kWhite);
+    }
+    return lines;
+  }
+
+  /** Lines in a dark box; x is its left edge, or its right edge when alignRight. Returns its bottom. */
+  float drawLinesBox(std::vector<DrawCommand> &out, const std::vector<HudLine> &lines, float x, float y, float size,
+                     bool alignRight, float W) {
+    if (lines.empty()) return y;
+    float w = 0;
+    for (const auto &[t, c] : lines) w = std::max(w, textWidth(t, size));
+    const float pad = 10, lineH = size + 6, h = lineH * float(lines.size()) + pad * 2 - 6;
+    w = std::min(w + pad * 2, W - 24);
+    const float left = alignRight ? x - w : x;
+    DrawCommand bg;
+    bg.type = DrawCommandType::RectFilled;
+    bg.x = left;
+    bg.y = y;
+    bg.w = w;
+    bg.h = h;
+    bg.color = kPanelBg;
+    bg.x3 = 8;
+    out.push_back(bg);
+    float ty = y + pad + size * 0.85f;
+    for (const auto &[t, c] : lines) {
+      text(out, left + pad, ty, t, c, size);
+      ty += lineH;
+    }
+    return y + h;
   }
 
   render::Projector projectorFor(const Settings &s, const game::CameraState &cam, float W, float H) const {

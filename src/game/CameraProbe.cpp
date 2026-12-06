@@ -305,7 +305,7 @@ void onFrame(void *self) {
   gCamera.frame = gFrames;
   gHistory[gFrames % gHistory.size()] = gCamera;
   if (gFrames % 600 == 0) gMap.load(); // new allocations since the last scan
-  blockReaderFrame(mem, gRegionLen, gMap, gModuleLo, gModuleHi, gCamera.position);
+  blockReaderFrame(mem, gRegionLen, gMap, gModuleLo, gModuleHi, gCamera.position, gCamera.forward);
 }
 
 void frameUpdateDetour(void *self, void *ctx) {

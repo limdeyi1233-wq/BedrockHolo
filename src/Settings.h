@@ -37,6 +37,12 @@ struct Settings {
   bool waypoints = true;      // draw them in the world
   bool deathPoints = true;    // add one where the player dies (single player / hosted worlds)
   bool deathTemporary = true; // a death point goes away once reached
+  // Info HUD.
+  bool infoHud = false;
+  int hudCorner = 0;        // 0 top left (under the status panel), 1 top right, 2 left middle
+  int hudSize = 20;         // text size
+  bool hudCoords = true, hudScaled = true, hudChunk = true, hudFacing = true, hudSpeed = false, hudTarget = true,
+       hudLight = true, hudFps = true, hudClock = false;
   // Player helpers.
   bool nightVision = false;   // the world lit as with the night vision effect (the UI unchanged)
   int nightStrength = 100;    // 0..100

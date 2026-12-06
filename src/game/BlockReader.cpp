@@ -9,6 +9,7 @@
 
 #include "game/BlockTag.h"
 #include "game/Memory.h"
+#include "render/Projection.h"
 
 namespace lamium::game {
 
@@ -174,6 +175,59 @@ std::uint8_t lightKind(const BlockInfo *b) {
   return k;
 }
 
+void ensureRawBrightness(std::uintptr_t lo, std::uintptr_t hi) {
+  if (gRawSearched) return;
+  gRawSearched = true;
+  std::string why;
+  gRawBrightness = findRawBrightness(lo, hi, why);
+  std::lock_guard lock(gMutex);
+  gLightProblem = why;
+}
+
+// ---- info HUD ----
+
+std::atomic_bool gHudOn{false};
+HudReads gHud; // under gMutex
+
+bool targetable(const BlockInfo *b) {
+  if (!b) return false;
+  std::string_view n = b->name;
+  if (n.starts_with("minecraft:")) n.remove_prefix(10);
+  return !(n == "air" || n == "water" || n == "flowing_water" || n == "lava" || n == "flowing_lava" ||
+           n == "structure_void" || n.find("light_block") != std::string_view::npos);
+}
+
+void hudFrame(const ReadableMap &map, const float *pos, const float *fwd, std::uintptr_t lo, std::uintptr_t hi) {
+  if (!gHudOn.load(std::memory_order_relaxed)) return;
+  HudReads r;
+  r.valid = true;
+  const double fl = std::sqrt(double(fwd[0]) * fwd[0] + double(fwd[1]) * fwd[1] + double(fwd[2]) * fwd[2]);
+  if (fl > 1e-6) {
+    for (const auto &c : render::rayCells({pos[0], pos[1], pos[2]}, {fwd[0] / fl, fwd[1] / fl, fwd[2] / fl}, 12.0, 64)) {
+      const auto *info = infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(c.x, c.y, c.z)));
+      if (!targetable(info)) continue;
+      r.target = info;
+      r.tx = c.x;
+      r.ty = c.y;
+      r.tz = c.z;
+      break;
+    }
+  }
+  ensureRawBrightness(lo, hi);
+  if (gRawBrightness) {
+    const BlockPos feet{int(std::floor(pos[0])), int(std::floor(pos[1] - 1.62f + 0.01f)), int(std::floor(pos[2]))};
+    const auto block = gRawBrightness(reinterpret_cast<const void *>(gSource), &feet, 15, true);
+    const auto both = gRawBrightness(reinterpret_cast<const void *>(gSource), &feet, 0, true);
+    if (block <= 15 && both <= 15) {
+      r.lightOk = true;
+      r.blockLight = block;
+      r.skyLight = both > block ? both : 0;
+    }
+  }
+  std::lock_guard lock(gMutex);
+  gHud = r;
+}
+
 void lightFrame(const ReadableMap &map, const float *cameraPos, std::uintptr_t lo, std::uintptr_t hi) {
   auto &st = gLight;
   if (!gLightOn.load(std::memory_order_relaxed)) {
@@ -185,13 +239,7 @@ void lightFrame(const ReadableMap &map, const float *cameraPos, std::uintptr_t l
     return;
   }
   st.active = true;
-  if (!gRawSearched) {
-    gRawSearched = true;
-    std::string why;
-    gRawBrightness = findRawBrightness(lo, hi, why);
-    std::lock_guard lock(gMutex);
-    gLightProblem = why;
-  }
+  ensureRawBrightness(lo, hi);
   if (st.grid.empty()) { // a new pass around the player
     const int r = std::clamp(gLightRadius.load(), 2, 32), h = std::clamp(gLightHeight.load(), 2, 24);
     const int px = int(std::floor(cameraPos[0])), pz = int(std::floor(cameraPos[2]));
@@ -261,6 +309,19 @@ void lightFrame(const ReadableMap &map, const float *cameraPos, std::uintptr_t l
 
 } // namespace
 
+void setHudReads(bool on) {
+  gHudOn = on;
+  if (!on) {
+    std::lock_guard lock(gMutex);
+    gHud = {};
+  }
+}
+
+HudReads hudReads() {
+  std::lock_guard lock(gMutex);
+  return gHud;
+}
+
 void setLightScan(bool on, int radius, int height) {
   gLightRadius = radius;
   gLightHeight = height;
@@ -305,7 +366,8 @@ std::string blockReaderReport() {
 }
 
 void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, const ReadableMap &map,
-                      std::uintptr_t moduleLo, std::uintptr_t moduleHi, const float *cameraPos) {
+                      std::uintptr_t moduleLo, std::uintptr_t moduleHi, const float *cameraPos,
+                      const float *cameraForward) {
   if (renderer != gLastRenderer) { // new world: everything is found again
     gLastRenderer = renderer;
     gSource = 0;
@@ -359,6 +421,7 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
     }
   }
   lightFrame(map, cameraPos, moduleLo, moduleHi);
+  hudFrame(map, cameraPos, cameraForward, moduleLo, moduleHi);
 
   if (!gPending) gPending = std::make_shared<BlockSnapshot>();
   if (!gPendingExtra) gPendingExtra = std::make_shared<BlockSnapshot>();
