@@ -951,27 +951,27 @@ static void testHelpers() {
   ps.cells.push_back({1, 64, 0, 0, 0.0f, true});
   helpers::Options o;
   auto m = helpers::build(&ps, o);
-  // "15" and "0": three digits, each with a shadow.
-  CHECK(m && (m->indices.size() - m->occluderIndexCount) / 6 == 6);
+  // 15: 10 pieces, 0: 6, as the shader pack draws them.
+  CHECK(m && (m->indices.size() - m->occluderIndexCount) / 6 == 16);
   CHECK(m->occluderIndexCount / 6 == 2); // the two tops; the rest of the neighbours are outside the box
-  // The digits lie just above the dust, centred on the cell.
-  double minX = 1e9, maxX = -1e9, minY = 1e9;
+  // In the middle of each block's top, just above it.
+  double minX = 1e9, maxX = -1e9, minY = 1e9, minZ = 1e9, maxZ = -1e9;
   for (std::size_t i = m->occluderIndexCount; i < m->indices.size(); i++) {
     const auto &v = m->vertices[m->indices[i]];
     minX = std::min(minX, v.pos[0] + m->origin[0]);
     maxX = std::max(maxX, v.pos[0] + m->origin[0]);
+    minZ = std::min(minZ, v.pos[2] + m->origin[2]);
+    maxZ = std::max(maxZ, v.pos[2] + m->origin[2]);
     minY = std::min(minY, double(v.pos[1]) + m->origin[1]);
   }
-  CHECK(minX > 0.1 && maxX < 1.9 && minY > 64.0 && minY < 64.05);
+  CHECK(minX > 0.39 && maxX < 1.61 && minZ > 0.38 && maxZ < 0.62 && minY > 64.0 && minY < 64.1);
   o.hideZero = true;
   auto m2 = helpers::build(&ps, o);
-  CHECK(m2 && (m2->indices.size() - m2->occluderIndexCount) / 6 == 4);
+  CHECK(m2 && (m2->indices.size() - m2->occluderIndexCount) / 6 == 10);
   ps.cells.pop_back();
   ps.cells.back().power = 0;
   CHECK(!helpers::build(&ps, o));
-  const auto font = helpers::font();
-  CHECK(font->width == 64 && font->rgba[3] == 255 && font->rgba[(3) * 4 + 3] == 0);
-  CHECK(helpers::facingOf(0.1, 0.9) == 0 && helpers::facingOf(-0.9, 0.1) == 1 && helpers::facingOf(0.9, 0) == 3);
+  CHECK(helpers::font()->rgba[3] == 255);
 }
 
 int main(int argc, char **argv) {

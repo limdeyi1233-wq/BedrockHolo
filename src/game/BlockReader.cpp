@@ -232,40 +232,16 @@ void hudFrame(const ReadableMap &map, const float *pos, const float *fwd, std::u
   gHud = r;
 }
 
-/** The redstone power a block shows, and the height of its top in the cell; power -1: not a redstone part. */
+/** The power of a redstone dust (its redstone_signal state); -1 for anything else. */
 std::pair<int, float> powerOf(const BlockInfo *b) {
   if (!b) return {-1, 0};
   auto &cache = gPower.powers;
   if (auto it = cache.find(b); it != cache.end()) return it->second;
-  std::string_view n = b->name;
-  if (n.starts_with("minecraft:")) n.remove_prefix(10);
-  const auto has = [&](std::string_view part) { return n.find(part) != std::string_view::npos; };
-  const auto state = [&](std::string_view key) -> int {
-    auto it = b->states.find(key);
-    if (it == b->states.end()) return -1;
-    if (const auto *v = std::get_if<std::int32_t>(&it->second)) return *v;
-    return -1;
-  };
   std::pair<int, float> r{-1, 0};
-  if (const int sig = state("redstone_signal"); sig >= 0) { // wire, weighted plates, daylight detectors
-    r.first = std::clamp(sig, 0, 15);
-    r.second = n == "redstone_wire" ? 0.0f : has("daylight_detector") ? 0.375f : has("plate") ? 0.0625f : 1.0f;
-  } else if (n == "powered_repeater" || n == "unpowered_repeater") {
-    r = {n == "powered_repeater" ? 15 : 0, 0.125f};
-  } else if (n == "powered_comparator" || n == "unpowered_comparator") {
-    r = {n == "powered_comparator" ? 15 : 0, 0.125f};
-  } else if (n == "redstone_torch" || n == "unlit_redstone_torch") {
-    r = {n == "redstone_torch" ? 15 : 0, 0.625f};
-  } else if (n == "lever") {
-    r = {state("open_bit") > 0 ? 15 : 0, 0.6f};
-  } else if (has("button")) {
-    r = {state("button_pressed_bit") > 0 ? 15 : 0, 0.6f};
-  } else if (n == "observer") {
-    r = {state("powered_bit") > 0 ? 15 : 0, 1.0f};
-  } else if (n == "redstone_block") {
-    r = {15, 1.0f};
-  } else if ((has("pressure_plate")) && state("redstone_signal") < 0) {
-    r = {state("powered_bit") > 0 ? 15 : 0, 0.0625f}; // wooden, stone: on or off
+  if (b->name == "minecraft:redstone_wire") {
+    r.first = 0;
+    if (auto it = b->states.find("redstone_signal"); it != b->states.end())
+      if (const auto *v = std::get_if<std::int32_t>(&it->second)) r.first = std::clamp(*v, 0, 15);
   }
   cache.emplace(b, r);
   return r;

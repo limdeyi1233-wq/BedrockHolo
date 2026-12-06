@@ -56,7 +56,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.23.0";
+constexpr const char *kVersion = "0.24.0";
 constexpr const char *kModuleId = "bedrockholo.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -478,7 +478,6 @@ private:
   std::shared_ptr<const game::ghostgl::HelperMesh> mHelpers; // redstone numbers, drawn by GL
   struct HelperKey {
     const void *power = nullptr;
-    int facing = -1;
     bool hideZero = false;
     bool operator==(const HelperKey &) const = default;
   } mHelperKey;
@@ -850,9 +849,9 @@ private:
         {"assist", "夜视", "nightStrength", "夜视强度", ConfigType::SliderInt, std::to_string(s.nightStrength), "0",
          "100", ""},
         {"assist", "红石", "redstonePower", "显示红石能量", ConfigType::Toggle, b(s.redstonePower), "", "",
-         "附近的红石线、压力板、阳光传感器上平铺一个数字，就是它的能量等级（0–15，灰色是 0，越亮越强）；中继器、比较器、红石火把、拉杆、按钮、侦测器显示 15 或 0（开或关）。联机也能用；需要「3D 绘制材质方块」开着（它也用来画这个）"},
+         "和「红区亮显」材质包一样：附近每根红石线上画一个白色小数字，就是它的能量等级（0–15），下面两条线中间是二进制（四格，左边是最高位）。数字朝北方向正着读。联机也能用；需要「3D 绘制材质方块」开着（它也用来画这个）"},
         {"assist", "红石", "redstoneHideZero", "不显示 0", ConfigType::Toggle, b(s.redstoneHideZero), "", "",
-         "只标出有能量的"},
+         "只标出有能量的红石线"},
         {"assist", "红石", "redstoneRadius", "范围（格）", ConfigType::SliderInt, std::to_string(s.redstoneRadius), "4",
          "24", ""},
         {"assist", "补货", "restock", "手上方块用完自动补", ConfigType::Toggle, b(s.restock), "", "",
@@ -1863,7 +1862,7 @@ private:
     return view;
   }
 
-  /** The redstone numbers, drawn by GL; rebuilt when a reading or the facing changes. */
+  /** The redstone numbers, drawn by GL; rebuilt with each reading. */
   void updateHelperScene(const Settings &s, const game::CameraState &cam, float W, float H) {
     const bool want = mModuleOn && cam.valid && s.gl3d && s.redstonePower;
     if (!want) {
@@ -1875,20 +1874,17 @@ private:
       return;
     }
     const auto power = game::powerSnapshot();
-    const double flip = s.flipForward ? -1.0 : 1.0;
     HelperKey key;
     key.power = power.get();
-    key.facing = game::helpers::facingOf(cam.forward[0] * flip, cam.forward[2] * flip);
     key.hideZero = s.redstoneHideZero;
     if (!(key == mHelperKey)) {
       mHelperKey = key;
       game::helpers::Options o;
       o.hideZero = s.redstoneHideZero;
       o.eye[0] = cam.position[0], o.eye[1] = cam.position[1], o.eye[2] = cam.position[2];
-      o.facing = key.facing;
       mHelpers = game::helpers::build(power.get(), o);
     }
-    game::ghostgl::setHelpers(mHelpers, glView(s, 0.95f, W, H));
+    game::ghostgl::setHelpers(mHelpers, glView(s, 1.0f, W, H));
   }
 
   /** Why the redstone numbers are not shown, if they cannot be. */

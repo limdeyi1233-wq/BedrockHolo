@@ -42,7 +42,7 @@ std::string blockReaderStatus();
 /** Text for the debug dump. */
 std::string blockReaderReport();
 
-/** A redstone part and the power it shows (0..15; on/off parts 0 or 15). */
+/** A redstone dust and its power (0..15). */
 struct PowerCell {
   int x = 0, y = 0, z = 0;
   std::uint8_t power = 0;
