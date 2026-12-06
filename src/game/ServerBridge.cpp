@@ -54,6 +54,13 @@ constexpr std::size_t kSlotGetBlockEntity = 4, kSlotContainerItem = 8, kSlotCont
 constexpr std::size_t kSlotStartDestroy = 2; // GameMode::startDestroyBlock(BlockPos const&, uchar face, bool&)
 // GameMode::continueDestroyBlock(BlockPos const&, uchar face, Vec3 const& playerPos, bool&): not overridden.
 constexpr std::size_t kSlotContinueDestroy = 4;
+// Their first instructions, for when the SurvivalMode vtable does not lead to them (another mod replaced the slot).
+constexpr std::uint32_t kStartDestroyCode[] = {0xD10183FF, 0xA9017BFD, 0xF90013F9, 0xA9035FF8, 0xA90457F6, 0xA9054FF4,
+                                               0x910043FD, 0xD53BD059, 0xAA0003F4, 0xAA0303F5, 0xF9401728, 0x2A0203F6,
+                                               0xAA0103F3, 0xF90007E8, 0xF9400400, 0x390013E2};
+constexpr std::uint32_t kContinueDestroyCode[] = {0xD10383FF, 0x6D0723E9, 0xA9087BFD, 0xA9096FFC, 0xA90A67FA, 0xA90B5FF8,
+                                                  0xA90C57F6, 0xA90D4FF4, 0x910203FD, 0xD53BD048, 0xAA0003F3, 0xAA0403F6,
+                                                  0xF9000BE8, 0xAA0303F9, 0x2A0203F7, 0xF9401508};
 
 constexpr int kFlagsPaste = 2; // network only: no neighbour updates, like a structure block
 constexpr int kFlagsPrint = 3; // neighbours and network, like a player placing
@@ -212,8 +219,8 @@ void applyCooldown(void *gameMode) {
 }
 
 bool continueDestroyDetour(void *gameMode, const void *pos, std::uint8_t face, const void *playerPos, bool *destroyed) {
-  (std::this_thread::get_id() == gServerThread.load(std::memory_order_relaxed) ? gContinueServer : gContinueClient)
-      .fetch_add(1, std::memory_order_relaxed);
+  const bool server = std::this_thread::get_id() == gServerThread.load(std::memory_order_relaxed);
+  (server ? gContinueServer : gContinueClient).fetch_add(1, std::memory_order_relaxed);
   applyCooldown(gameMode);
   return reinterpret_cast<ContinueDestroyFn>(gContinueOriginal)(gameMode, pos, face, playerPos, destroyed);
 }
@@ -1311,6 +1318,22 @@ void tickDetour(void *self) {
   serverTick(self);
 }
 
+/** The one place in the game's code that starts with these words; 0 if none or several. */
+template <std::size_t N> std::uintptr_t findCode(const GameModule &mod, const std::uint32_t (&code)[N]) {
+  std::uintptr_t found = 0;
+  for (const auto &seg : mod.segments()) {
+    if (!seg.exec || seg.size < sizeof(code)) continue;
+    const auto *w = reinterpret_cast<const std::uint32_t *>(seg.start);
+    const std::size_t n = seg.size / 4 - N;
+    for (std::size_t i = 0; i < n; i++)
+      if (w[i] == code[0] && std::memcmp(w + i, code, sizeof(code)) == 0) {
+        if (found) return 0;
+        found = seg.start + i * 4;
+      }
+  }
+  return found;
+}
+
 std::string hex(std::uintptr_t v) {
   char buf[32];
   std::snprintf(buf, sizeof(buf), "0x%" PRIxPTR, v);
@@ -1437,6 +1460,19 @@ bool install(std::string &status) {
     if (c.cooldown && mod->isCode(cont) && hasWord(*mod, cont, 400, 0xF9404A68u) && hasWord(*mod, cont, 400, 0xF9004A68u))
       c.continueDestroy = cont;
   }
+  if (!c.startDestroy) { // the vtable did not lead there: by its code
+    if (const auto target = findCode(*mod, kStartDestroyCode)) {
+      c.startDestroy = target;
+      c.cooldown = hasWord(*mod, target, 200, 0xF9405288u) && hasWord(*mod, target, 200, 0xF9004A88u);
+      hookNote += "，按代码找到 +" + hex(target - mod->base());
+    } else {
+      hookNote += "，按代码也没找到";
+    }
+  }
+  if (!c.continueDestroy && c.cooldown)
+    if (const auto cont = findCode(*mod, kContinueDestroyCode);
+        cont && hasWord(*mod, cont, 400, 0xF9404A68u) && hasWord(*mod, cont, 400, 0xF9004A68u))
+      c.continueDestroy = cont;
 
   const auto tickFn = slotOf(c.playerVt, kSlotNormalTick);
   if (!mod->isCode(tickFn)) return giveUp("normalTick 地址无效");
@@ -1449,11 +1485,12 @@ bool install(std::string &status) {
     gCode.startDestroy = 0, gCode.cooldown = false, hookNote += " 挂钩失败";
   else if (c.startDestroy)
     hookNote += c.cooldown ? " 已挂钩" : " 已挂钩（冷却字段没对上）";
-  gHookNote = hookNote;
-  if (c.continueDestroy && gCode.cooldown &&
-      pl::memory::hook(reinterpret_cast<void *>(c.continueDestroy), reinterpret_cast<void *>(&continueDestroyDetour),
-                       &gContinueOriginal) != 0)
+  if (!(c.continueDestroy && gCode.cooldown &&
+        pl::memory::hook(reinterpret_cast<void *>(c.continueDestroy), reinterpret_cast<void *>(&continueDestroyDetour),
+                         &gContinueOriginal) == 0))
     gCode.continueDestroy = 0;
+  if (c.continueDestroy) hookNote += gCode.continueDestroy ? "，继续挖已挂钩" : "，继续挖没挂上";
+  gHookNote = hookNote;
   gInstallDone = true;
   char buf[512];
   std::snprintf(buf, sizeof(buf),
