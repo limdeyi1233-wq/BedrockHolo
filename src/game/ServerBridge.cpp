@@ -240,6 +240,8 @@ bool continueDestroyDetour(void *gameMode, const void *pos, std::uint8_t face, c
 bool gAutoElytra = false;
 int gElytraLeft = 10;
 GameDeleteFn gGameDelete = nullptr;
+std::string gElytraSeen;         // what the last check saw (for the overlay)
+std::uint64_t gElytraChecks = 0; // checks done
 // Container preview
 bool gPreview = false;
 ContainerView gView;
@@ -1161,9 +1163,11 @@ std::vector<std::uintptr_t> equipment(std::size_t slot) {
 }
 
 /** The chest armor stack: from a worn piece and the armor slots' order (they lie side by side); 0 if none worn. */
-std::uintptr_t chestStack(std::string &chestItem) {
+std::uintptr_t chestStack(std::string &chestItem, std::string &seen) {
   const auto hands = equipment(kSlotHandEquipment);
-  for (const auto p : equipment(kSlotAllEquipment)) {
+  const auto all = equipment(kSlotAllEquipment);
+  seen = "装备 " + std::to_string(all.size()) + " 件（手上 " + std::to_string(hands.size()) + "）";
+  for (const auto p : all) {
     if (std::find(hands.begin(), hands.end(), p) != hands.end() || rd(p) != gCode.stackVt) continue;
     InvSlot slot;
     if (!readStack(p, slot)) continue;
@@ -1181,19 +1185,31 @@ std::uintptr_t chestStack(std::string &chestItem) {
 
 /** Server thread, every half second: a fresh elytra on when the worn one is worn out (or, at 0, when none is on). */
 void runAutoElytra(int threshold) {
-  std::string chestItem;
-  const auto chest = chestStack(chestItem);
+  std::string chestItem, seen;
+  const auto chest = chestStack(chestItem, seen);
   const bool wearing = chestItem == "minecraft:elytra";
-  const int left = wearing ? durabilityLeft(chest) : -1;
+  int maxDamage = 0;
+  const int left = wearing ? durabilityLeft(chest, &maxDamage) : -1;
   const int keep = std::max(threshold, 1); // an elytra at 1 durability no longer flies
   const bool need = wearing ? left >= 0 && left <= keep : threshold == 0;
-  if (!need) return;
   auto inv = readInventory();
-  int best = -1, bestLeft = keep;
+  int best = -1, bestLeft = keep, spare = 0;
   for (int i = 0; i < kInventorySlots && !inv.empty(); i++)
-    if (inv[std::size_t(i)].item == "minecraft:elytra")
+    if (inv[std::size_t(i)].item == "minecraft:elytra") {
+      spare++;
       if (const int l = durabilityLeft(inv[std::size_t(i)].stack); l > bestLeft) best = i, bestLeft = l;
-  if (best < 0) return;
+    }
+  seen += "，胸甲位置：" + (chest == 0 ? std::string("没找到") : chestItem.empty() ? std::string("空")
+                                                    : chestItem.substr(chestItem.find(':') + 1));
+  if (wearing) seen += "（剩 " + std::to_string(left) + "/" + std::to_string(maxDamage) + "）";
+  seen += "，背包鞘翅 " + std::to_string(spare) + " 件" + (best >= 0 ? "（最好的剩 " + std::to_string(bestLeft) + "）" : "");
+  seen += need ? (best >= 0 ? "，换" : "，要换但没有更好的") : "，不用换";
+  {
+    std::lock_guard lock(gMutex);
+    gElytraSeen = seen;
+    gElytraChecks++;
+  }
+  if (!need || best < 0) return;
   std::array<std::uint8_t, 512> tmp{};
   if (S.stride > tmp.size()) return;
   std::string note;
@@ -1356,9 +1372,18 @@ void serverTick(void *self) {
       applyCooldown(reinterpret_cast<void *>(g));
     }
   }
-  if (autoElytra && S.inventory && gCode.items && gCode.sendInventory && gCode.equipment && S.ticks % 10 == 5 &&
-      !creative())
-    runAutoElytra(elytraLeft);
+  if (autoElytra && S.ticks % 10 == 5) {
+    if (!S.inventory || !gCode.items || !gCode.sendInventory || !gCode.equipment) {
+      std::lock_guard lock(gMutex);
+      gElytraSeen = std::string("缺：") + (S.inventory ? "" : "背包 ") + (gCode.items ? "" : "物品 ") +
+                    (gCode.sendInventory ? "" : "同步 ") + (gCode.equipment ? "" : "装备");
+    } else if (creative()) {
+      std::lock_guard lock(gMutex);
+      gElytraSeen = "创造模式不换";
+    } else {
+      runAutoElytra(elytraLeft);
+    }
+  }
   HandInfo hand;
   if (toolGuard && S.inventory && gCode.items && gCode.select && !creative()) runToolGuard(guardLeft, hand);
   std::optional<ContainerView> view;
@@ -1781,10 +1806,12 @@ void setAutoElytra(bool on, int durability) {
 std::string elytraStatus() {
   std::lock_guard lock(gMutex);
   if (!gInstallDone || !gCode.playerVt) return "鞘翅：" + gInstallStatus;
-  if (!gCode.equipment || !gCode.items) return "鞘翅：读装备的函数和预期不一致，不可用";
+  if (!gCode.equipment || !gCode.items)
+    return std::string("鞘翅：读装备的函数和预期不一致，不可用") + (gGameDelete ? "" : "（找不到游戏的 delete）");
   if (gLastTick == Clock::time_point{} || Clock::now() - gLastTick > std::chrono::seconds(2))
     return "鞘翅：只能在单人世界或本机开的世界里用";
-  return "鞘翅：自动切换已开（剩 " + std::to_string(gElytraLeft) + " 以下换新" + (gElytraLeft == 0 ? "，没穿鞘翅就穿上" : "") + "）";
+  return "鞘翅（≤" + std::to_string(gElytraLeft) + " 换，查 " + std::to_string(gElytraChecks) + " 次）：" +
+         (gElytraSeen.empty() ? std::string("还没查") : gElytraSeen);
 }
 
 bool noBreakCooldownWanted() { return gNoCooldown.load(std::memory_order_relaxed) || gDefaultDelay.load() > 0; }
