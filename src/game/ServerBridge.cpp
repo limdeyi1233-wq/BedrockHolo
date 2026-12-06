@@ -52,6 +52,8 @@ constexpr std::size_t kSlotCanDestroySpecial = 34, kSlotMaxDamage = 37, kSlotDes
 // BlockSource: getBlockEntity(BlockPos const&). Container: getItem(int), getContainerSize(), init() (not overridden).
 constexpr std::size_t kSlotGetBlockEntity = 4, kSlotContainerItem = 8, kSlotContainerSize = 21, kSlotContainerInit = 2;
 constexpr std::size_t kSlotStartDestroy = 2; // GameMode::startDestroyBlock(BlockPos const&, uchar face, bool&)
+// GameMode::continueDestroyBlock(BlockPos const&, uchar face, Vec3 const& playerPos, bool&): not overridden.
+constexpr std::size_t kSlotContinueDestroy = 4;
 
 constexpr int kFlagsPaste = 2; // network only: no neighbour updates, like a structure block
 constexpr int kFlagsPrint = 3; // neighbours and network, like a player placing
@@ -79,6 +81,8 @@ using GetBlockEntityFn = void *(*)(void *source, const void *pos);
 using ContainerItemFn = const void *(*)(const void *container, int slot);
 using ContainerSizeFn = int (*)(const void *container);
 using StartDestroyFn = bool (*)(void *gameMode, const void *pos, std::uint8_t face, bool *destroyed);
+using ContinueDestroyFn = bool (*)(void *gameMode, const void *pos, std::uint8_t face, const void *playerPos,
+                                   bool *destroyed);
 using GetBlockFn = const void *(*)(void *source, const BlockPos *pos);
 using SetExtraBlockFn = bool (*)(void *source, const BlockPos *pos, const void *block, int flags);
 using SetBlockFn = bool (*)(void *source, const BlockPos *pos, const void *block, int flags, const void *syncMsg,
@@ -115,6 +119,7 @@ struct Code {
   std::uintptr_t containerInit = 0; // Container::init, slot 2 of every container's vtable
   std::uintptr_t startDestroy = 0;  // GameMode::startDestroyBlock (hooked when found)
   bool cooldown = false; // GameMode keeps the break cooldown where expected (mNoDestroyUntil +0x90, delay +0xa0)
+  std::uintptr_t continueDestroy = 0; // GameMode::continueDestroyBlock (hooked when its cooldown check is found)
 };
 
 std::mutex gMutex; // everything in this block
@@ -173,6 +178,37 @@ constexpr std::size_t kNoDestroyUntilOff = 0x90, kDestroyDelayOff = 0xa0;
 std::atomic_bool gNoCooldown{false};
 std::atomic<std::int64_t> gDefaultDelay{0};
 std::atomic<std::uint64_t> gCooldownCleared{0};
+std::atomic<std::uint64_t> gContinueClient{0}, gContinueServer{0}, gWaitsSkipped{0};
+void *gContinueOriginal = nullptr;
+
+/** No wait between broken blocks on this GameMode (or the game's own wait back, once switched off). */
+void applyCooldown(void *gameMode) {
+  if (!gameMode || !gCode.cooldown) return;
+  auto *base = static_cast<std::uint8_t *>(gameMode);
+  auto *delay = reinterpret_cast<std::int64_t *>(base + kDestroyDelayOff);
+  if (gNoCooldown.load(std::memory_order_relaxed)) {
+    if (*delay < 0 || *delay >= 10000) return; // not the layout expected: leave it alone
+    if (*delay > 0) {
+      gDefaultDelay = *delay;
+      gCooldownCleared.fetch_add(1, std::memory_order_relaxed);
+    }
+    *delay = 0;
+    auto *until = reinterpret_cast<std::int64_t *>(base + kNoDestroyUntilOff);
+    if (*until) {
+      gWaitsSkipped.fetch_add(1, std::memory_order_relaxed);
+      *until = 0;
+    }
+  } else if (*delay == 0 && gDefaultDelay.load() > 0) {
+    *delay = gDefaultDelay.load(); // switched off again: the game's own wait
+  }
+}
+
+bool continueDestroyDetour(void *gameMode, const void *pos, std::uint8_t face, const void *playerPos, bool *destroyed) {
+  (std::this_thread::get_id() == gServerThread.load(std::memory_order_relaxed) ? gContinueServer : gContinueClient)
+      .fetch_add(1, std::memory_order_relaxed);
+  applyCooldown(gameMode);
+  return reinterpret_cast<ContinueDestroyFn>(gContinueOriginal)(gameMode, pos, face, playerPos, destroyed);
+}
 // Container preview
 bool gPreview = false;
 ContainerView gView;
@@ -1016,19 +1052,7 @@ void chooseTool(const BlockPos &pos) {
 
 bool startDestroyDetour(void *gameMode, const void *pos, std::uint8_t face, bool *destroyed) {
   gDestroyCalls.fetch_add(1, std::memory_order_relaxed);
-  if (gameMode && gCode.cooldown) { // every GameMode (this client's too): no wait between blocks
-    auto *delay = reinterpret_cast<std::int64_t *>(static_cast<std::uint8_t *>(gameMode) + kDestroyDelayOff);
-    if (gNoCooldown.load(std::memory_order_relaxed)) {
-      if (*delay > 0 && *delay < 10000) gDefaultDelay = *delay;
-      if (*delay >= 0 && *delay < 10000) {
-        if (*delay) gCooldownCleared.fetch_add(1, std::memory_order_relaxed);
-        *delay = 0;
-        *reinterpret_cast<std::int64_t *>(static_cast<std::uint8_t *>(gameMode) + kNoDestroyUntilOff) = 0;
-      }
-    } else if (*delay == 0 && gDefaultDelay.load() > 0) {
-      *delay = gDefaultDelay.load(); // switched off again: the game's own wait
-    }
-  }
+  applyCooldown(gameMode); // every GameMode (this client's too)
   if (gameMode && pos && std::this_thread::get_id() == gServerThread.load(std::memory_order_relaxed) &&
       reinterpret_cast<void *>(rd(reinterpret_cast<std::uintptr_t>(gameMode) + 8)) == S.player) {
     bool on;
@@ -1390,6 +1414,10 @@ bool install(std::string &status) {
       }
       break;
     }
+    // continueDestroyBlock checks the wait (ldr x8, [x19, #0x90]) and sets it after a break (str x8, [x19, #0x90]).
+    const auto cont = slotOf(c.survivalVt, kSlotContinueDestroy);
+    if (c.cooldown && mod->isCode(cont) && hasWord(*mod, cont, 400, 0xF9404A68u) && hasWord(*mod, cont, 400, 0xF9004A68u))
+      c.continueDestroy = cont;
   }
 
   const auto tickFn = slotOf(c.playerVt, kSlotNormalTick);
@@ -1401,6 +1429,10 @@ bool install(std::string &status) {
       pl::memory::hook(reinterpret_cast<void *>(c.startDestroy), reinterpret_cast<void *>(&startDestroyDetour),
                        &gStartDestroyOriginal) != 0)
     gCode.startDestroy = 0, gCode.cooldown = false;
+  if (c.continueDestroy && gCode.cooldown &&
+      pl::memory::hook(reinterpret_cast<void *>(c.continueDestroy), reinterpret_cast<void *>(&continueDestroyDetour),
+                       &gContinueOriginal) != 0)
+    gCode.continueDestroy = 0;
   gInstallDone = true;
   char buf[512];
   std::snprintf(buf, sizeof(buf),
@@ -1579,8 +1611,10 @@ std::string cooldownStatus() {
   std::lock_guard lock(gMutex);
   if (!gInstallDone || !gCode.playerVt) return "挖掘冷却：" + gInstallStatus;
   if (!gCode.startDestroy || !gCode.cooldown) return "挖掘冷却：没找到挖方块的函数，不可用";
-  return "挖掘冷却：已去掉（原来 " + std::to_string(gDefaultDelay.load()) + " 毫秒，清掉 " +
-         std::to_string(gCooldownCleared.load()) + " 次）";
+  return "挖掘冷却：已去掉（原来 " + std::to_string(gDefaultDelay.load()) + " 毫秒，跳过等待 " +
+         std::to_string(gWaitsSkipped.load()) + " 次）  挖：开始 " + std::to_string(gDestroyCalls.load()) + "  继续 本机 " +
+         std::to_string(gContinueClient.load()) + " / 世界 " + std::to_string(gContinueServer.load()) +
+         (gCode.continueDestroy ? "" : "（继续挖的函数没接上）");
 }
 
 void setContainerPreview(bool on) {
