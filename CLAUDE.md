@@ -3,7 +3,7 @@
 - 用中文回复。不要创建 PR；只推送到 `claude/dreamy-ritchie-jig1ds`（默认分支，仓库 `limdeyi1233-wq/TechKi`）。
 - 不能用 gh 创建 GitHub Release（403），用户自己发。不要访问别的 GitHub 仓库。
 - 两个模组：TechKi 本体（`src/`，入口 `src/LamiumMod.cpp`）和假人（`bot/BotMod.cpp`、`src/bot/`）。
-  游戏 1.26.20 arm64（build-id e96ddd68…66c51232）。锁版本的代码（灵魂出窍、假人）按 build-id 检查，不对就不装钩子。
+  游戏 1.26.66 arm64（库里 build_version = 1.26.66.01；以前误写成 1.26.20，那只是资源格式版本号。build-id e96ddd68…66c51232）。锁版本的代码（灵魂出窍、假人）按 build-id 检查，不对就不装钩子。
 
 ## 编译和测试
 

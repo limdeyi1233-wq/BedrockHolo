@@ -1,6 +1,6 @@
 // SoulFreecam.cpp —— 灵魂出窍（自由视角），并入自 SoulFreecam 0.8.1（同一作者的独立模组）。
 //
-// 只用到下面这些【逆向确认】的接口（libminecraftpe.so 1.26.20，
+// 只用到下面这些【逆向确认】的接口（libminecraftpe.so 1.26.66，
 // MD5 91f59829cceb47e82020ac5e471591b2，见 docs/灵魂出窍.md）：
 //   * UpdatePlayerFromCamera (VA 0x8a42900)：每帧按相机朝向转玩家
 //     参数 x0 = 当前激活相机的 Camera，x2 = 玩家
@@ -60,7 +60,7 @@ namespace {
 
 constexpr std::string_view kLib = "libminecraftpe.so";
 
-// UpdatePlayerFromCamera，1.26.20 唯一命中（VA 0x8a42900）
+// UpdatePlayerFromCamera，1.26.66 唯一命中（VA 0x8a42900）
 constexpr std::string_view kSigUpdatePlayerFromCamera =
     "? ? ? D1 ? ? ? FD ? ? ? A9 ? ? ? F9 ? ? ? A9 ? ? ? A9 ? ? ? 91 "
     "54 D0 3B D5 ? ? ? 52";
@@ -483,12 +483,12 @@ void restoreLook(const void *camera, const void *player, float frac) {
 }
 
 // =====================================================================
-// v0.8.0 新功能。下面用到的地址全部只对 1.26.20（build-id 见 kBuildNote）成立，
+// v0.8.0 新功能。下面用到的地址全部只对 1.26.66（build-id 见 kBuildNote）成立，
 // 推导过程见 docs/灵魂出窍.md 第 13 节。版本不对时一个 hook 都不装。
 // =====================================================================
 
 // ---- 版本保护 ----
-// libminecraftpe.so 1.26.20 的 NOTE 段（文件 VA 0x14320098，在只读 LOAD 段里，运行时有映射）：
+// libminecraftpe.so 1.26.66 的 NOTE 段（文件 VA 0x14320098，在只读 LOAD 段里，运行时有映射）：
 //   namesz=4 descsz=0x14 type=3(NT_GNU_BUILD_ID) "GNU\0" + build-id e96ddd68…66c51232
 constexpr std::uintptr_t kBuildNoteVa = 0x14320098;
 constexpr std::uint8_t kBuildNote[36] = {
@@ -530,7 +530,7 @@ bool checkGameVersion() {
         return false;
     }
     gBase = base;
-    gVersionWhy = "1.26.20 ok";
+    gVersionWhy = "1.26.66 ok";
     return true;
 }
 std::uintptr_t at(std::uintptr_t va) { return gBase + va; }
@@ -1062,10 +1062,10 @@ bool install(std::string &status) {
         status = gInstallStatus;
         return true;
     }
-    // 版本保护：不是 1.26.20 就一个 hook 都不装（地址全是按这一版逆向的）
+    // 版本保护：不是 1.26.66 就一个 hook 都不装（地址全是按这一版逆向的）
     gVersionOk = checkGameVersion();
     if (!gVersionOk) {
-        gInstallStatus = std::string("灵魂出窍：只支持 1.26.20，当前游戏版本对不上（") + gVersionWhy + "），没有启用";
+        gInstallStatus = std::string("灵魂出窍：只支持 1.26.66，当前游戏版本对不上（") + gVersionWhy + "），没有启用";
         status = gInstallStatus;
         return true;
     }

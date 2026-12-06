@@ -393,7 +393,7 @@ def main():
     need(pos is not None, 'getPosition next to getRotation')
     r['pos'] = pos
     print('Actor: position at *(+%#x), rotation at *(+%#x)' % (r['pos'], r['rot']))
-    notes.append('check: position member is a guess from the getter next to getRotation (1.26.20: +0x228 / +0x238)')
+    notes.append('check: position member is a guess from the getter next to getRotation (1.26.66: +0x228 / +0x238)')
 
     # C++ entry
     print('\n// ---- kBuilds entry ----')

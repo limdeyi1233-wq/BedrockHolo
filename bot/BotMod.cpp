@@ -2,9 +2,9 @@
 //
 // 只在单人 / 自己开的局域网世界里能用（服务器在自己手机上，才挂得到服务器那边的函数）。
 // 地址按版本放在 kBuilds 里（按 build-id 选），对不上的版本一个 hook 都不装。
-// 新版本用 tools/port_bot.py 找地址；下面列的是 1.26.20 的。
+// 新版本用 tools/port_bot.py 找地址；下面列的是 1.26.66 的。
 //
-// 用到的接口（libminecraftpe.so 1.26.20 文件 VA）：
+// 用到的接口（libminecraftpe.so 1.26.66 文件 VA）：
 //   * ServerNetworkHandler::handle(NetworkIdentifier const&, CommandRequestPacket const&)  0xcbda854
 //       NetEventCallback 第 118 个虚函数；SNH 里 NetEventCallback 子对象在 +0x10，
 //       vtable 0x13b2de58 槽 118 是 sub x0,#0x10 的跳板 → 0xcbda854（this = SNH）。
@@ -72,7 +72,7 @@ struct Build {
 
 constexpr Build kBuilds[] = {
     {
-        "1.26.20",
+        "1.26.66",
         "e96ddd68541814923c35460f8b99f27a66c51232",
         0x14320098,
         {{"31ClientInputUpdateSystemInternal", 6, 0x9c50cd4}, {"20LoopbackPacketSender", 3, 0xcc89f38}, {"14ClientInstance", 24, 0x9b7b418}},
