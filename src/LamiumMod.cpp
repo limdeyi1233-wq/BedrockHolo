@@ -7,6 +7,7 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <map>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -43,6 +44,7 @@
 #include "game/GhostGL.h"
 #include "game/Helpers.h"
 #include "game/InputAssist.h"
+#include "game/ShulkerTip.h"
 #include "game/NightVision.h"
 #include "schematic/JavaStructure.h"
 #include "schematic/McStructure.h"
@@ -59,7 +61,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.28.0";
+constexpr const char *kVersion = "0.29.0";
 constexpr const char *kModuleId = "bedrockholo.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -619,6 +621,7 @@ private:
   int mFigSel = 0;
   std::uint64_t mFiguresGen = 1;
   std::atomic_bool mAutoAttack{false}; // auto attack: for this session only
+  std::atomic_bool mHoldAttack{false}, mHoldUse{false}; // held buttons: for this session only
   std::atomic_bool mAddFigure{false};
   std::atomic_bool mFigMoveHere{false};
   // The shapes' mesh (worker thread): what it was built from.
@@ -1014,6 +1017,20 @@ private:
          "按间隔自动点攻击（准星对着的生物或方块）。只在这次游戏里有效，重启后是关的。服务器可能把太快的点击当作作弊"},
         {"player", "战斗", "attackTicks", "间隔（游戏刻，20 刻 = 1 秒）", ConfigType::SliderInt,
          std::to_string(s.attackTicks), "1", "40", ""},
+        {"player", "战斗", "holdAttack", "持续攻击（一直按住左键）", ConfigType::Toggle, b(mHoldAttack.load()), "", "",
+         "像一直按着攻击键：对着方块就一直挖（挖很久的方块不用一直按着屏幕），对着生物就一直打。打开菜单或界面时会松开。只在这次游戏里有效"},
+        {"player", "战斗", "holdUse", "持续使用（一直按住右键）", ConfigType::Toggle, b(mHoldUse.load()), "", "",
+         "像一直按着使用键：一直吃东西、拉弓、举盾、放方块等。打开菜单或界面时会松开。只在这次游戏里有效"},
+        {"player", "工具", "toolSwitch", "自动切换工具", ConfigType::Toggle, b(s.toolSwitch), "", "",
+         "开始挖方块时，从快捷栏里挑挖得最快、而且能掉落东西的工具拿到手上（比如挖钻石矿不会挑金镐）。单人或本机开的世界、生存模式"},
+        {"player", "工具", "toolGuard", "濒损工具自动切换", ConfigType::Toggle, b(s.toolGuard), "", "",
+         "手上的工具耐久快用完时自动换掉，免得把它用坏：先换同样的新工具，其次空格子，再其次不掉耐久的东西；快捷栏都满了就放回背包。单人或本机开的世界"},
+        {"player", "工具", "toolGuardLeft", "剩多少耐久时换掉", ConfigType::SliderInt, std::to_string(s.toolGuardLeft), "1",
+         "50", ""},
+        {"player", "查看", "containerPreview", "容器预览", ConfigType::Toggle, b(s.containerPreview), "", "",
+         "准星对着箱子、木桶、熔炉、漏斗、潜影盒等容器时，在屏幕上直接显示里面装的东西（熔炉分别显示要烧的、燃料和烧好的）。不穿墙，要在够得着的距离内。单人或本机开的世界"},
+        {"player", "查看", "shulkerTip", "潜影盒显示全部内容", ConfigType::Toggle, b(s.shulkerTip), "", "",
+         "在背包里看潜影盒的说明时，列出里面所有东西（同种合并、按数量排）和总数，不再只显示前 5 种。联机也能用"},
         {"assist", "补货", "restock", "手上方块用完自动补", ConfigType::Toggle, b(s.restock), "", "",
          "手里这一组用完（或工具坏了）时，从背包拿同样的一组到手上；单人或本机开的世界、生存模式"},
         {"align", "调试", "debugText", "显示调试信息", ConfigType::Toggle, b(s.debugText), "", "", ""},
@@ -1340,6 +1357,20 @@ private:
       if (auto v = parseInt(value)) mSettings.edgeMargin = std::clamp(*v, 5, 60);
     } else if (key == "autoAttack") {
       mAutoAttack = parseBool(value);
+    } else if (key == "holdAttack") {
+      mHoldAttack = parseBool(value);
+    } else if (key == "holdUse") {
+      mHoldUse = parseBool(value);
+    } else if (key == "toolSwitch") {
+      mSettings.toolSwitch = parseBool(value);
+    } else if (key == "toolGuard") {
+      mSettings.toolGuard = parseBool(value);
+    } else if (key == "toolGuardLeft") {
+      if (auto v = parseInt(value)) mSettings.toolGuardLeft = std::clamp(*v, 1, 50);
+    } else if (key == "containerPreview") {
+      mSettings.containerPreview = parseBool(value);
+    } else if (key == "shulkerTip") {
+      mSettings.shulkerTip = parseBool(value);
     } else if (key == "attackTicks") {
       if (auto v = parseInt(value)) mSettings.attackTicks = std::clamp(*v, 1, 40);
     } else if (key == "redstoneRadius") {
@@ -1589,7 +1620,8 @@ private:
     auto nextGlInstall = steady_clock::now();
     auto nextNightInstall = steady_clock::now();
     auto nextInputInstall = steady_clock::now();
-    bool inputDone = false;
+    bool inputDone = false, shulkerDone = false;
+    auto nextShulkerInstall = steady_clock::now() + seconds(5);
     std::string inputNoted;
     auto nextHotReload = steady_clock::now() + seconds(2);
     auto nextWaypoints = steady_clock::now();
@@ -1630,13 +1662,27 @@ private:
           std::lock_guard lock(mMutex);
           want = mSettings.autoSprint || mSettings.edgeGuard;
         }
-        want = want || mAutoAttack;
+        want = want || mAutoAttack || mHoldAttack || mHoldUse;
         if (want) { // hooked only when used
           std::string status;
           inputDone = game::input::install(status);
           mSelf.getLogger().info("Input: {}", status);
         }
         nextInputInstall = steady_clock::now() + seconds(2);
+      }
+      if (hooked && !shulkerDone && steady_clock::now() >= nextShulkerInstall) {
+        bool want;
+        {
+          std::lock_guard lock(mMutex);
+          want = mSettings.shulkerTip;
+        }
+        if (want) {
+          std::string status;
+          shulkerDone = game::shulkertip::install(status);
+          mSelf.getLogger().info("Shulker tip: {}", status);
+          if (shulkerDone && status.find("已挂钩") == std::string::npos) notice(status);
+        }
+        nextShulkerInstall = steady_clock::now() + seconds(3);
       }
       if (inputDone) { // say once why it cannot work, if it cannot
         const auto st = game::input::status();
@@ -1722,11 +1768,17 @@ private:
         game::input::setEdgeGuard(s.edgeGuard, float(s.edgeMargin) / 100.0f);
         game::setEdgeScan(s.edgeGuard, float(s.edgeMargin) / 100.0f);
         game::input::setAttack(mAutoAttack, s.attackTicks);
+        game::input::setHold(mHoldAttack, mHoldUse);
+        game::server::setTools(s.toolSwitch, s.toolGuard, s.toolGuardLeft);
+        game::server::setContainerPreview(s.containerPreview);
+        game::shulkertip::set(s.shulkerTip, s.chineseNames);
+        if (auto note = game::server::takeToolNote()) notice(*note);
         if (auto r = game::server::takeRestocked())
           notice("自动补货：" + schematic::displayName(r->item, s.chineseNames) + " ×" + std::to_string(r->count) +
                  (r->from >= 9 ? "（从背包）" : "（从第 " + std::to_string(r->from + 1) + " 格）"));
         const auto nowMs = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
-        game::server::setActive(s.printer || s.autoSelect || s.materials || s.restock || mPasteShown ||
+        game::server::setActive(s.printer || s.autoSelect || s.materials || s.restock || s.toolSwitch || s.toolGuard ||
+                                s.containerPreview || mPasteShown ||
                                 nowMs < mPasteArmedUntil.load());
         if (mPasteRequest.exchange(false)) startPaste(s, *lf);
         const double t = duration<double>(steady_clock::now() - start).count();
@@ -1743,6 +1795,9 @@ private:
         game::input::setEdgeGuard(false, 0);
         game::setEdgeScan(false, 0);
         game::input::setAttack(false, 10);
+        game::input::setHold(false, false);
+        game::server::setTools(false, false, 3);
+        game::server::setContainerPreview(false);
         game::server::setRestock(false);
         game::setPowerScan(false, 0, 0);
         game::setSurfaceScan(false, 0);
@@ -1859,7 +1914,15 @@ private:
         y += 22;
         text(out, x, y, l, kGreen, 18);
       }
-      if (s.autoSprint || s.edgeGuard || mAutoAttack) {
+      if (s.toolSwitch || s.toolGuard) {
+        y += 22;
+        text(out, x, y, game::server::toolStatus(), kGreen, 18);
+      }
+      if (s.shulkerTip) {
+        y += 22;
+        text(out, x, y, "潜影盒内容：已改写 " + std::to_string(game::shulkertip::written()) + " 次", kGreen, 18);
+      }
+      if (s.autoSprint || s.edgeGuard || mAutoAttack || mHoldAttack || mHoldUse) {
         y += 22;
         const int edge = game::edgeState();
         text(out, x, y,
@@ -1989,6 +2052,7 @@ private:
     if (s.materials && (!mMatModuleOn || mMatSwitchOn) && lf.structure) drawMaterials(out, s, lf, bottom + 10, W, H);
     if (s.showTarget && cam.valid && lf.structure) drawTarget(out, s, lf, cam, W);
     if (s.errorAlert) drawAlerts(out, W, H);
+    if (s.containerPreview) drawContainer(out, s, W, H);
 
     if (cam.valid) drawWorld(out, s, lf, cam, W, H);
     game::setPowerScan(s.redstonePower && mModuleOn, s.redstoneRadius, std::max(6, s.redstoneRadius / 2));
@@ -2115,6 +2179,45 @@ private:
   }
 
   /** Lines in a dark box; x is its left edge, or its right edge when alignRight. Returns its bottom. */
+  /** Container preview: the block under the crosshair and what it holds, right of the crosshair. */
+  void drawContainer(std::vector<DrawCommand> &out, const Settings &s, float W, float H) {
+    const auto view = game::server::containerView();
+    if (!view.valid) return;
+    std::vector<HudLine> lines;
+    const auto name = [&](const std::string &id) { return schematic::displayName(id, s.chineseNames); };
+    int used = 0;
+    for (const auto &[id, n] : view.slots) used += !id.empty();
+    lines.push_back({(view.block.empty() ? std::string("容器") : name(view.block)) + "  " +
+                         std::to_string(used) + "/" + std::to_string(view.slots.size()) + " 格",
+                     kYellow});
+    const bool furnace = view.block.find("furnace") != std::string::npos || view.block.find("smoker") != std::string::npos;
+    if (furnace && view.slots.size() == 3) {
+      const char *labels[3] = {"要烧的", "燃料", "烧好的"};
+      for (int i = 0; i < 3; i++) {
+        const auto &[id, n] = view.slots[std::size_t(i)];
+        lines.push_back({std::string(labels[i]) + "：" + (id.empty() ? "空" : name(id) + " ×" + std::to_string(n)),
+                         id.empty() ? kGrey : kWhite});
+      }
+    } else if (view.slots.size() <= 5) { // brewing stand, hopper, …: slot by slot
+      for (std::size_t i = 0; i < view.slots.size(); i++) {
+        const auto &[id, n] = view.slots[i];
+        lines.push_back({"第 " + std::to_string(i + 1) + " 格：" + (id.empty() ? "空" : name(id) + " ×" + std::to_string(n)),
+                         id.empty() ? kGrey : kWhite});
+      }
+    } else {
+      std::map<std::string, int> merged;
+      for (const auto &[id, n] : view.slots)
+        if (!id.empty()) merged[id] += n;
+      std::vector<std::pair<std::string, int>> v(merged.begin(), merged.end());
+      std::sort(v.begin(), v.end(), [](const auto &a, const auto &b) { return a.second > b.second; });
+      const std::size_t shown = std::min<std::size_t>(v.size(), 14);
+      for (std::size_t i = 0; i < shown; i++) lines.push_back({name(v[i].first) + " ×" + std::to_string(v[i].second), kWhite});
+      if (v.size() > shown) lines.push_back({"还有 " + std::to_string(v.size() - shown) + " 种…", kGrey});
+      if (v.empty()) lines.push_back({"空的", kGrey});
+    }
+    drawLinesBox(out, lines, W * 0.5f + 40, H * 0.5f - 20, 20, false, W);
+  }
+
   float drawLinesBox(std::vector<DrawCommand> &out, const std::vector<HudLine> &lines, float x, float y, float size,
                      bool alignRight, float W) {
     if (lines.empty()) return y;

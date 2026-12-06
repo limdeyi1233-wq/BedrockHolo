@@ -43,4 +43,11 @@ std::vector<std::uintptr_t> PaletteIndex::handlesWhere(bool (*keep)(std::string_
   return out;
 }
 
+std::string PaletteIndex::nameOf(std::uintptr_t handle) const {
+  for (const auto &[name, entries] : mByName)
+    for (const auto &e : entries)
+      if (e.handle == handle) return name;
+  return {};
+}
+
 } // namespace lamium::schematic

@@ -71,4 +71,11 @@ int addContainedItems(const ReadableMap &map, std::uintptr_t compoundTag, std::u
   return read;
 }
 
+std::optional<int> intTag(const ReadableMap &map, std::uintptr_t compoundTag, std::string_view key) {
+  if (!compoundTag || typeNameOf(map, compoundTag) != "11CompoundTag") return std::nullopt;
+  const auto tag = find(map, compoundTag, key);
+  if (!tag || typeNameOf(map, tag) != "6IntTag") return std::nullopt;
+  return map.read<std::int32_t>(tag + 8);
+}
+
 } // namespace lamium::game

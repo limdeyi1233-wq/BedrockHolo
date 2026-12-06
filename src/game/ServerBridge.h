@@ -88,6 +88,33 @@ bool inLocalWorld();
 /** One or two short lines for the overlay. */
 std::vector<std::string> statusLines();
 
+/**
+ * Tools (survival): when the player starts breaking a block, the hotbar's fastest right tool for it goes into
+ * the hand; a tool with `guardLeft` durability or less leaves the hand (for a fresh one of it, an empty slot, or
+ * into the backpack) so it does not break.
+ */
+void setTools(bool autoSwitch, bool guard, int guardLeft);
+/** One line for the overlay: what the tools did last. */
+std::string toolStatus();
+/** The last tool change, once. */
+std::optional<std::string> takeToolNote();
+
+/** Container preview: what the block the crosshair points at holds (chest, furnace, barrel, hopper…). */
+struct ContainerView {
+  bool valid = false;
+  std::string block; // "minecraft:chest"
+  int x = 0, y = 0, z = 0;
+  std::vector<std::pair<std::string, int>> slots; // per slot: item ("" empty), count
+};
+void setContainerPreview(bool on);
+ContainerView containerView();
+
+struct HandInfo {
+  bool valid = false;
+  std::string item;
+  int left = -1, max = 0; // durability left (-1: none)
+};
+
 /** Text for the debug dump. */
 std::string report();
 

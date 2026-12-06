@@ -52,6 +52,11 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.nightVision = j.value("nightVision", s.nightVision);
   s.nightStrength = std::clamp(j.value("nightStrength", s.nightStrength), 0, 100);
   s.restock = j.value("restock", s.restock);
+  s.toolSwitch = j.value("toolSwitch", s.toolSwitch);
+  s.toolGuard = j.value("toolGuard", s.toolGuard);
+  s.toolGuardLeft = std::clamp(j.value("toolGuardLeft", s.toolGuardLeft), 1, 50);
+  s.containerPreview = j.value("containerPreview", s.containerPreview);
+  s.shulkerTip = j.value("shulkerTip", s.shulkerTip);
   s.infoHud = j.value("infoHud", s.infoHud);
   s.hudCorner = std::clamp(j.value("hudCorner", s.hudCorner), 0, 2);
   s.hudSize = std::clamp(j.value("hudSize", s.hudSize), 12, 36);
@@ -125,6 +130,11 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"nightVision", s.nightVision},
       {"nightStrength", s.nightStrength},
       {"restock", s.restock},
+      {"toolSwitch", s.toolSwitch},
+      {"toolGuard", s.toolGuard},
+      {"toolGuardLeft", s.toolGuardLeft},
+      {"containerPreview", s.containerPreview},
+      {"shulkerTip", s.shulkerTip},
       {"infoHud", s.infoHud},
       {"hudCorner", s.hudCorner},
       {"hudSize", s.hudSize},

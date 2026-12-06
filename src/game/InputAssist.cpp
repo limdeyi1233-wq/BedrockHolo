@@ -61,7 +61,7 @@ constexpr std::uint32_t fnv1a(const char *s) {
   return h;
 }
 constexpr std::uint32_t kSprint = fnv1a("button.sprint"), kSneak = fnv1a("button.sneak"),
-                        kAttack = fnv1a("button.destroy_or_attack");
+                        kAttack = fnv1a("button.destroy_or_attack"), kUse = fnv1a("button.build_or_interact");
 
 std::mutex gMutex; // gStatus, gInstallDone
 bool gInstallDone = false;
@@ -74,7 +74,7 @@ std::atomic<float> gMargin{0.15f};
 std::atomic<std::uint64_t> gGuarded{0};
 std::uintptr_t gCodeLo = 0, gCodeHi = 0;
 
-std::atomic_bool gWantSprint{false}, gWantSneak{false}, gWantAttack{false};
+std::atomic_bool gWantSprint{false}, gWantSneak{false}, gWantAttack{false}, gHoldAttack{false}, gHoldUse{false};
 std::atomic_int gAttackTicks{10};
 
 // Game thread only.
@@ -83,8 +83,8 @@ struct State {
   Clock::time_point selfSeen{};  // its last tick
   bool checked = false;          // its handler maps look right
   bool usable = false;
-  int counts[3]{};               // handlers found: sprint, sneak, attack
-  bool sprintDown = false, sneakDown = false, attackDown = false;
+  int counts[4]{};               // handlers found: sprint, sneak, attack, use
+  bool sprintDown = false, sneakDown = false, attackDown = false, holdAttackDown = false, holdUseDown = false;
   Clock::time_point sprintAt{}, nextAttack{};
   std::uint64_t lastCamFrame = 0;
   Clock::time_point camChanged{};
@@ -151,8 +151,8 @@ void check(void *self) {
   const auto downSize = *reinterpret_cast<const std::uint64_t *>(base + kDownMap + 0x10);
   const auto upSize = *reinterpret_cast<const std::uint64_t *>(base + kUpMap + 0x10);
   if (downSize < 10 || downSize > 5000 || upSize > 5000) return;
-  const std::uint32_t keys[3] = {kSprint, kSneak, kAttack};
-  for (int i = 0; i < 3; i++) {
+  const std::uint32_t keys[4] = {kSprint, kSneak, kAttack, kUse};
+  for (int i = 0; i < 4; i++) {
     for (const auto node : handlers(self, kDownMap, keys[i])) {
       if (!map.readable(untag(node), kNodeFunc + 8)) return;
       const auto func = *reinterpret_cast<const std::uintptr_t *>(node + kNodeFunc);
@@ -177,8 +177,9 @@ void afterTick(void *self, void *client) {
     std::lock_guard lock(gMutex);
     char buf[160];
     std::snprintf(buf, sizeof(buf),
-                  st.usable ? "自动按键：可用（疾跑 %d 潜行 %d 攻击 %d）%s" : "自动按键：按钮表不对（%d %d %d），不可用%s",
-                  st.counts[0], st.counts[1], st.counts[2], gMoveHooked ? "  防掉边：改移动" : "  防掉边：用潜行");
+                  st.usable ? "自动按键：可用（疾跑 %d 潜行 %d 攻击 %d 使用 %d）%s"
+                            : "自动按键：按钮表不对（%d %d %d %d），不可用%s",
+                  st.counts[0], st.counts[1], st.counts[2], st.counts[3], gMoveHooked ? "  防掉边：改移动" : "  防掉边：用潜行");
     gStatus = buf;
   }
   if (!st.usable) return;
@@ -205,6 +206,18 @@ void afterTick(void *self, void *client) {
   if (sneak != st.sneakDown) {
     press(self, client, kSneak, sneak, 0);
     st.sneakDown = sneak;
+  }
+
+  // Held buttons: pressed once and kept down (pressing again would start the block over), let go in menus.
+  const bool holdAttack = live && gHoldAttack.load() && !gWantAttack.load();
+  if (holdAttack != st.holdAttackDown) {
+    press(self, client, kAttack, holdAttack, 2);
+    st.holdAttackDown = holdAttack;
+  }
+  const bool holdUse = live && gHoldUse.load();
+  if (holdUse != st.holdUseDown) {
+    press(self, client, kUse, holdUse, 2);
+    st.holdUseDown = holdUse;
   }
 
   if (st.attackDown) { // a click is a press and, the next frame, a release
@@ -388,6 +401,11 @@ bool install(std::string &status) {
 }
 
 void setSprint(bool on) { gWantSprint = on; }
+void setHold(bool attack, bool use) {
+  gHoldAttack = attack;
+  gHoldUse = use;
+}
+
 void setEdgeGuard(bool on, float margin) {
   gWantSneak = on;
   gMargin = margin;

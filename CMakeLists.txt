@@ -71,6 +71,7 @@ add_library(bedrockholo SHARED
     src/game/BlockReader.cpp
     src/game/ServerBridge.cpp
     src/game/InputAssist.cpp
+    src/game/ShulkerTip.cpp
     src/game/GhostGL.cpp
     src/game/NightVision.cpp
     src/game/Textures.cpp)

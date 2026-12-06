@@ -6,6 +6,7 @@
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -17,6 +18,7 @@
 
 #include "game/BlockReader.h"
 #include "game/BlockTag.h"
+#include "game/CameraProbe.h"
 #include "game/GameModule.h"
 #include "game/ItemNbt.h"
 #include "game/Memory.h"
@@ -45,6 +47,12 @@ constexpr std::size_t kSlotReinitName = 4; // ItemStack::reinit(std::string_view
 // DeathDimension (vtable +0x3f0, +0x3f8, +0x400).
 constexpr std::size_t kSlotLastDeathPos = 126, kSlotLastDeathDim = 127, kSlotHasDiedBefore = 128;
 
+// Item: canDestroySpecial(Block const&), getMaxDamage(), getDestroySpeed(ItemStackBase const&, Block const&).
+constexpr std::size_t kSlotCanDestroySpecial = 34, kSlotMaxDamage = 37, kSlotDestroySpeed = 89;
+// BlockSource: getBlockEntity(BlockPos const&). Container: getItem(int), getContainerSize(), init() (not overridden).
+constexpr std::size_t kSlotGetBlockEntity = 4, kSlotContainerItem = 8, kSlotContainerSize = 21, kSlotContainerInit = 2;
+constexpr std::size_t kSlotStartDestroy = 2; // GameMode::startDestroyBlock(BlockPos const&, uchar face, bool&)
+
 constexpr int kFlagsPaste = 2; // network only: no neighbour updates, like a structure block
 constexpr int kFlagsPrint = 3; // neighbours and network, like a player placing
 constexpr int kInventorySlots = 36, kHotbarSlots = 9;
@@ -64,6 +72,13 @@ struct BlockPos {
   int x, y, z;
 };
 using TickFn = void (*)(void *);
+using DestroySpeedFn = float (*)(const void *item, const void *stack, const void *block);
+using CanDestroySpecialFn = bool (*)(const void *item, const void *block);
+using MaxDamageFn = std::int16_t (*)(const void *item);
+using GetBlockEntityFn = void *(*)(void *source, const void *pos);
+using ContainerItemFn = const void *(*)(const void *container, int slot);
+using ContainerSizeFn = int (*)(const void *container);
+using StartDestroyFn = bool (*)(void *gameMode, const void *pos, std::uint8_t face, bool *destroyed);
 using GetBlockFn = const void *(*)(void *source, const BlockPos *pos);
 using SetExtraBlockFn = bool (*)(void *source, const BlockPos *pos, const void *block, int flags);
 using SetBlockFn = bool (*)(void *source, const BlockPos *pos, const void *block, int flags, const void *syncMsg,
@@ -96,6 +111,9 @@ struct Code {
   std::uintptr_t survivalVt = 0; // SurvivalMode: the player's GameMode in survival; other modes use plain GameMode
   bool place = false, extra = false, select = false, sendInventory = false, stacks = false, reinit = false;
   bool death = false; // the last-death getters
+  bool items = false;  // the Item functions for tools checked out
+  std::uintptr_t containerInit = 0; // Container::init, slot 2 of every container's vtable
+  std::uintptr_t startDestroy = 0;  // GameMode::startDestroyBlock (hooked when found)
 };
 
 std::mutex gMutex; // everything in this block
@@ -141,6 +159,18 @@ std::uint64_t gPrinted = 0;
 std::shared_ptr<const InventoryCounts> gInventory; // what the player carries, for the materials list
 std::string gPrintMissing, gSelectNote;
 std::optional<Restocked> gRestocked;
+// Tools: switch to the best one when a block is started; move a nearly broken one out of the hand.
+bool gToolSwitch = false, gToolGuard = false;
+int gToolGuardLeft = 3;
+std::string gToolNote;            // the last switch, for the overlay
+std::uint64_t gToolNoteAt = 0;    // tick of it
+std::atomic<std::uint64_t> gDestroyCalls{0};
+void *gStartDestroyOriginal = nullptr;
+std::atomic<std::thread::id> gServerThread{};
+// Container preview
+bool gPreview = false;
+ContainerView gView;
+HandInfo gHand;
 // Water put into blocks (second layer) by the printer: set and read back, or refused / not taken.
 std::atomic<std::uint64_t> gWaterSet{0}, gWaterRefused{0};
 
@@ -227,6 +257,13 @@ struct Server {
   int handSlot = -1;
   std::string handItem;
   int handCount = 0;
+  // tools
+  std::uint64_t nextGuard = 0;
+  std::uint64_t mapFail = 0; // tick a user data read last failed (the map is read again)
+  // container preview: the block actor last seen and its container subobject
+  std::uintptr_t viewActor = 0, viewContainer = 0;
+  std::uintptr_t viewBlock = 0;
+  std::string viewName;
   // player info
   std::size_t dimensionOff = 0; // ServerPlayer field holding its Dimension (0 = not found yet)
   std::uint64_t nextInfo = 0;
@@ -503,6 +540,8 @@ bool setBlock(void *src, const PlaceOp &op, int flags) {
                                                    nullptr, context);
 }
 
+bool readStack(std::uintptr_t stack, InvSlot &slot);
+
 /** The 36 player slots (hotbar first), or empty when the layout does not check out. */
 std::vector<InvSlot> readInventory() {
   std::vector<InvSlot> out;
@@ -516,14 +555,22 @@ std::vector<InvSlot> readInventory() {
   out.resize(kInventorySlots);
   for (int i = 0; i < kInventorySlots; i++) {
     auto &slot = out[std::size_t(i)];
-    slot.stack = b + std::size_t(i) * S.stride;
-    if (rd(slot.stack) != gCode.stackVt) return {};
+    if (rd(b + std::size_t(i) * S.stride) != gCode.stackVt) return {};
+    readStack(b + std::size_t(i) * S.stride, slot);
+  }
+  return out;
+}
+
+/** The item name and count of an ItemStack (empty name: nothing in it). */
+bool readStack(std::uintptr_t stack, InvSlot &slot) {
+  slot.stack = stack;
+  {
     const auto *bytes = reinterpret_cast<const std::uint8_t *>(slot.stack);
-    if (!bytes[gCode.stackValidOff] || !bytes[gCode.stackValidOff - 1]) continue;
+    if (!bytes[gCode.stackValidOff] || !bytes[gCode.stackValidOff - 1]) return false;
     const auto counter = rd(slot.stack + gCode.stackItemOff);
-    if (!heapPtr(counter)) continue;
+    if (!heapPtr(counter)) return false;
     const auto item = rd(counter);
-    if (!heapPtr(item)) continue;
+    if (!heapPtr(item)) return false;
     auto it = S.itemNames.find(item);
     if (it == S.itemNames.end()) {
       std::string name, other;
@@ -544,7 +591,7 @@ std::vector<InvSlot> readInventory() {
     slot.item = it->second;
     slot.count = bytes[gCode.stackValidOff - 1];
   }
-  return out;
+  return !slot.item.empty();
 }
 
 void consume(InvSlot &slot, int n) {
@@ -865,6 +912,229 @@ void readPlayerInfo(void *self) {
   gPlayerInfo = info;
 }
 
+// ---- tools ----------------------------------------------------------------------------------------------------
+
+const void *itemOf(std::uintptr_t stack) {
+  const auto counter = rd(stack + gCode.stackItemOff);
+  if (!heapPtr(counter)) return nullptr;
+  const auto item = rd(counter);
+  return heapPtr(item) ? reinterpret_cast<const void *>(item) : nullptr;
+}
+
+/** Durability left of the stack's item: -1 when it has none (not a tool), else max damage minus its Damage. */
+int durabilityLeft(std::uintptr_t stack, int *maxOut = nullptr) {
+  const auto *item = itemOf(stack);
+  if (!item || !gCode.items) return -1;
+  const int max = virtualFn<MaxDamageFn>(item, kSlotMaxDamage)(item);
+  if (maxOut) *maxOut = max;
+  if (max <= 0) return -1;
+  int damage = 0;
+  if (gCode.stackValidOff == gCode.stackItemOff + 19) { // item, user data, ...: the layout found checks out
+    const auto user = rd(stack + gCode.stackItemOff + 8);
+    if (user) {
+      auto d = intTag(S.map, user, "Damage");
+      if (!d && S.ticks >= S.mapFail + 40) { // allocated after the map was read: read it again (not too often)
+        S.mapFail = S.ticks;
+        S.map.load();
+        d = intTag(S.map, user, "Damage");
+      }
+      damage = d.value_or(0);
+    }
+  }
+  return std::max(0, max - damage);
+}
+
+struct ToolEval {
+  float speed = 1;
+  bool special = false; // the right tool for the block's drops
+  int left = -1;        // durability left; -1 none
+};
+
+ToolEval evalTool(const InvSlot &slot, const void *block) {
+  ToolEval e;
+  if (slot.item.empty()) return e;
+  const auto *item = itemOf(slot.stack);
+  if (!item) return e;
+  e.speed = virtualFn<DestroySpeedFn>(item, kSlotDestroySpeed)(item, reinterpret_cast<const void *>(slot.stack), block);
+  e.special = virtualFn<CanDestroySpecialFn>(item, kSlotCanDestroySpecial)(item, block);
+  e.left = durabilityLeft(slot.stack);
+  return e;
+}
+
+void selectHotbar(int slot) {
+  const auto inv0 = rd(reinterpret_cast<std::uintptr_t>(S.player) + gCode.suppliesOff);
+  *reinterpret_cast<std::int32_t *>(inv0 + gCode.selectedOff) = slot;
+  virtualFn<SendSelectedFn>(S.player, kSlotSendSelected)(S.player);
+}
+
+bool protectedTool(int left, bool guard, int guardLeft) { return guard && left >= 0 && left <= guardLeft; }
+
+/** Server thread, as the player starts breaking the block at pos: the hotbar's fastest right tool into the hand. */
+void chooseTool(const BlockPos &pos) {
+  bool guard;
+  int guardLeft;
+  {
+    std::lock_guard lock(gMutex);
+    guard = gToolGuard;
+    guardLeft = gToolGuardLeft;
+  }
+  if (!S.found || !S.inventory || !gCode.items || !gCode.select || creative()) return;
+  void *src = currentSource();
+  if (!src) return;
+  const void *block = virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &pos);
+  const int sel = selectedSlot();
+  auto inv = readInventory();
+  if (!block || sel < 0 || inv.empty()) return;
+  ToolEval evals[kHotbarSlots];
+  bool anySpecial = false;
+  for (int i = 0; i < kHotbarSlots; i++) {
+    evals[i] = evalTool(inv[std::size_t(i)], block);
+    if (!protectedTool(evals[i].left, guard, guardLeft)) anySpecial = anySpecial || evals[i].special;
+  }
+  int best = -1;
+  for (int i = 0; i < kHotbarSlots; i++) {
+    const auto &e = evals[i];
+    if (protectedTool(e.left, guard, guardLeft) || (anySpecial && !e.special)) continue;
+    if (best < 0 || e.speed > evals[best].speed + 1e-3f || (i == sel && e.speed >= evals[best].speed - 1e-3f)) best = i;
+  }
+  if (best < 0 || best == sel) return;
+  const auto &h = evals[sel], &b = evals[best];
+  // Only for a real tool: plants and the like (a sword is a little faster on them) keep what is in the hand.
+  if (b.speed < 2.0f) return;
+  if (!(b.speed > h.speed * 1.01f || (b.special && !h.special)) && !protectedTool(h.left, guard, guardLeft)) return;
+  selectHotbar(best);
+  std::lock_guard lock(gMutex);
+  gToolNote = "换成第 " + std::to_string(best + 1) + " 格：" + inv[std::size_t(best)].item;
+  gToolNoteAt = S.ticks;
+}
+
+bool startDestroyDetour(void *gameMode, const void *pos, std::uint8_t face, bool *destroyed) {
+  gDestroyCalls.fetch_add(1, std::memory_order_relaxed);
+  if (gameMode && pos && std::this_thread::get_id() == gServerThread.load(std::memory_order_relaxed) &&
+      reinterpret_cast<void *>(rd(reinterpret_cast<std::uintptr_t>(gameMode) + 8)) == S.player) {
+    bool on;
+    {
+      std::lock_guard lock(gMutex);
+      on = gToolSwitch;
+    }
+    if (on) chooseTool(*static_cast<const BlockPos *>(pos));
+  }
+  return reinterpret_cast<StartDestroyFn>(gStartDestroyOriginal)(gameMode, pos, face, destroyed);
+}
+
+/** Server thread, each tick: a tool about to break leaves the hand (for a fresh one of it, or an empty slot). */
+void runToolGuard(int guardLeft, HandInfo &hand) {
+  const int sel = selectedSlot();
+  auto inv = readInventory();
+  if (sel < 0 || inv.empty()) return;
+  const auto &h = inv[std::size_t(sel)];
+  int max = 0;
+  const int left = h.item.empty() ? -1 : durabilityLeft(h.stack, &max);
+  hand = {true, h.item, left, max};
+  if (left < 0 || left > guardLeft || S.ticks < S.nextGuard) return;
+  S.nextGuard = S.ticks + 10;
+  int to = -1;
+  for (int i = 0; i < kHotbarSlots && to < 0; i++) // the same tool with durability left
+    if (i != sel && inv[std::size_t(i)].item == h.item && durabilityLeft(inv[std::size_t(i)].stack) > guardLeft) to = i;
+  for (int i = 0; i < kHotbarSlots && to < 0; i++) // an empty slot
+    if (inv[std::size_t(i)].item.empty()) to = i;
+  for (int i = 0; i < kHotbarSlots && to < 0; i++) // something that does not wear
+    if (i != sel && durabilityLeft(inv[std::size_t(i)].stack) < 0) to = i;
+  std::string note;
+  if (to >= 0) {
+    selectHotbar(to);
+    note = "工具快坏了（剩 " + std::to_string(left) + "），换到第 " + std::to_string(to + 1) + " 格";
+  } else if (gCode.sendInventory) {
+    std::array<std::uint8_t, 512> tmp{};
+    for (int i = kHotbarSlots; i < kInventorySlots && S.stride <= tmp.size(); i++)
+      if (inv[std::size_t(i)].item.empty()) { // into the backpack: the hand is left empty
+        auto *a = reinterpret_cast<std::uint8_t *>(inv[std::size_t(i)].stack);
+        auto *b = reinterpret_cast<std::uint8_t *>(h.stack);
+        std::memcpy(tmp.data(), a, S.stride);
+        std::memcpy(a, b, S.stride);
+        std::memcpy(b, tmp.data(), S.stride);
+        virtualFn<SendInventoryFn>(S.player, kSlotSendInventory)(S.player, true);
+        note = "工具快坏了（剩 " + std::to_string(left) + "），放回背包";
+        break;
+      }
+  }
+  if (note.empty()) note = "工具快坏了（剩 " + std::to_string(left) + "），但快捷栏和背包都满了";
+  std::lock_guard lock(gMutex);
+  gToolNote = note;
+  gToolNoteAt = S.ticks;
+}
+
+// ---- container preview ----------------------------------------------------------------------------------------
+
+/** The Container inside a block actor (a base class at some offset), or 0. */
+std::uintptr_t containerOf(std::uintptr_t actor) {
+  if (!heapPtr(actor) || !S.map.readable(actor, 8)) return 0;
+  const auto primary = rd(actor);
+  if (!S.map.readable(primary - 16, 16)) return 0;
+  const auto type = rd(primary - 8);
+  for (std::size_t o = 8; o < 0x400; o += 8) {
+    if (!S.map.readable(actor + o, 8)) return 0;
+    const auto v = rd(actor + o);
+    if (!v || (v & 7) || !S.map.readable(v - 16, 16 + 8 * (kSlotContainerSize + 1))) continue;
+    if (rd(v - 8) != type || std::int64_t(rd(v - 16)) != -std::int64_t(o)) continue; // a base of this object
+    if (slotOf(v, kSlotContainerInit) == gCode.containerInit) return actor + o;
+  }
+  return 0;
+}
+
+/** Server thread: what the crosshair points at, if it is a block with a container (within reach, not through walls). */
+void runPreview(void *src, const std::unordered_set<std::uintptr_t> *see, const schematic::PaletteIndex *pal,
+                ContainerView &view) {
+  const auto cam = latestCamera();
+  if (!cam.valid) return;
+  double p[3] = {cam.position[0], cam.position[1], cam.position[2]};
+  double d[3] = {cam.forward[0], cam.forward[1], cam.forward[2]};
+  const double len = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+  if (len < 1e-6) return;
+  BlockPos last{INT32_MIN, 0, 0};
+  const void *hitBlock = nullptr;
+  BlockPos hit{};
+  for (double t = 0; t <= 6.0 && !hitBlock; t += 0.05) {
+    const BlockPos c{int(std::floor(p[0] + d[0] / len * t)), int(std::floor(p[1] + d[1] / len * t)),
+                     int(std::floor(p[2] + d[2] / len * t))};
+    if (c.x == last.x && c.y == last.y && c.z == last.z) continue;
+    last = c;
+    const void *b = virtualFn<GetBlockFn>(src, kSlotGetBlock)(src, &c);
+    if (!b || (see && see->count(reinterpret_cast<std::uintptr_t>(b)))) continue;
+    hitBlock = b;
+    hit = c;
+  }
+  if (!hitBlock) return;
+  const auto actor = reinterpret_cast<std::uintptr_t>(virtualFn<GetBlockEntityFn>(src, kSlotGetBlockEntity)(src, &hit));
+  if (!actor) return;
+  if (actor != S.viewActor) {
+    S.viewActor = actor;
+    S.viewContainer = containerOf(actor);
+    if (!S.viewContainer) { // maybe in memory mapped since the map was read
+      S.map.load();
+      S.viewContainer = containerOf(actor);
+    }
+  }
+  if (!S.viewContainer) return;
+  if (reinterpret_cast<std::uintptr_t>(hitBlock) != S.viewBlock) {
+    S.viewBlock = reinterpret_cast<std::uintptr_t>(hitBlock);
+    S.viewName = pal ? pal->nameOf(S.viewBlock) : "";
+  }
+  const auto *container = reinterpret_cast<const void *>(S.viewContainer);
+  const int size = std::clamp(virtualFn<ContainerSizeFn>(container, kSlotContainerSize)(container), 0, 64);
+  view.valid = true;
+  view.block = S.viewName;
+  view.x = hit.x, view.y = hit.y, view.z = hit.z;
+  view.slots.assign(std::size_t(size), {});
+  for (int i = 0; i < size; i++) {
+    const auto stack = reinterpret_cast<std::uintptr_t>(virtualFn<ContainerItemFn>(container, kSlotContainerItem)(container, i));
+    if (!heapPtr(stack) && !(stack && S.map.readable(stack, 8))) continue;
+    if (rd(stack) != gCode.stackVt) continue;
+    InvSlot slot;
+    if (readStack(stack, slot)) view.slots[std::size_t(i)] = {slot.item, slot.count};
+  }
+}
+
 void serverTick(void *self) {
   const auto now = Clock::now();
   if (self != S.player) {
@@ -904,8 +1174,9 @@ void serverTick(void *self) {
   std::shared_ptr<const std::vector<PrintOp>> plan;
   std::shared_ptr<const std::unordered_set<std::uintptr_t>> replaceable, rails;
   std::uint64_t pasteGen;
-  bool stop, printerOn, autoSelect, restock;
-  int rate;
+  bool stop, printerOn, autoSelect, restock, toolGuard, preview;
+  int rate, guardLeft;
+  std::shared_ptr<const schematic::PaletteIndex> pal;
   std::string wanted;
   {
     std::lock_guard lock(gMutex);
@@ -920,6 +1191,17 @@ void serverTick(void *self) {
     wanted = gWanted;
     replaceable = gReplaceable;
     rails = gRails;
+    toolGuard = gToolGuard;
+    guardLeft = gToolGuardLeft;
+    preview = gPreview;
+    pal = gPalette;
+  }
+  HandInfo hand;
+  if (toolGuard && S.inventory && gCode.items && gCode.select && !creative()) runToolGuard(guardLeft, hand);
+  std::optional<ContainerView> view;
+  if (preview && gCode.containerInit && gCode.stacks && S.ticks % 4 == 0) {
+    view.emplace();
+    runPreview(src, replaceable.get(), pal.get(), *view);
   }
   runPaste(src, pasteOps, pasteGen, stop, rails.get());
   std::string missing, note;
@@ -957,9 +1239,13 @@ void serverTick(void *self) {
   if (printerOn && (S.ticks % 20 == 0 || !missing.empty())) gPrintMissing = missing;
   if (!note.empty()) gSelectNote = note + "：" + wanted;
   if (restocked) gRestocked = restocked;
+  if (view) gView = std::move(*view);
+  if (!preview) gView = {};
+  gHand = hand;
 }
 
 void tickDetour(void *self) {
+  gServerThread.store(std::this_thread::get_id(), std::memory_order_relaxed);
   void *orig;
   // The hook library stores the original right after patching: wait for it in that short window.
   while (!(orig = __atomic_load_n(&gOriginal, __ATOMIC_ACQUIRE))) std::this_thread::yield();
@@ -1060,17 +1346,44 @@ bool install(std::string &status) {
   c.death = mod->isCode(slotOf(c.playerVt, kSlotLastDeathPos)) && mod->isCode(slotOf(c.playerVt, kSlotLastDeathDim)) &&
             mod->isCode(slotOf(c.playerVt, kSlotHasDiedBefore));
 
+  // Item: getMaxDamage reads a short, canDestroySpecial is false and getDestroySpeed 1.0 for a plain item.
+  if (const auto itemVt = mod->findVtable("Item")) {
+    const auto maxFn = slotOf(itemVt, kSlotMaxDamage), specialFn = slotOf(itemVt, kSlotCanDestroySpecial),
+               speedFn = slotOf(itemVt, kSlotDestroySpeed);
+    c.items = mod->isCode(maxFn) && mod->isCode(specialFn) && mod->isCode(speedFn) &&
+              (word(maxFn) & 0xFFC003FFu) == kLdrh && word(maxFn + 4) == kRet && word(specialFn) == 0x2A1F03E0u &&
+              word(specialFn + 4) == kRet && word(speedFn) == 0x52800028u && word(speedFn + 4) == 0x1E220100u;
+  }
+  if (const auto contVt = mod->findVtable("Container"); contVt && mod->isCode(slotOf(contVt, kSlotContainerInit)))
+    c.containerInit = slotOf(contVt, kSlotContainerInit);
+  // SurvivalMode::startDestroyBlock: a trial-mode check, then a tail call to GameMode::startDestroyBlock, which
+  // starts with the player (ldr x0, [x0, #8]).
+  if (c.survivalVt) {
+    const auto fn = slotOf(c.survivalVt, kSlotStartDestroy);
+    for (std::size_t i = 0; i < 16 && mod->isCode(fn); i++) {
+      const auto w = word(fn + i * 4);
+      if ((w & 0xFC000000u) != 0x14000000u) continue;
+      const auto target = fn + i * 4 + std::uintptr_t(std::int64_t(std::int32_t(w << 6) >> 6) * 4);
+      if (mod->isCode(target) && hasWord(*mod, target, 24, 0xF9400400u)) c.startDestroy = target;
+      break;
+    }
+  }
+
   const auto tickFn = slotOf(c.playerVt, kSlotNormalTick);
   if (!mod->isCode(tickFn)) return giveUp("normalTick 地址无效");
   gCode = c;
   if (pl::memory::hook(reinterpret_cast<void *>(tickFn), reinterpret_cast<void *>(&tickDetour), &gOriginal) != 0)
     return giveUp("挂钩失败");
+  if (c.startDestroy && c.items &&
+      pl::memory::hook(reinterpret_cast<void *>(c.startDestroy), reinterpret_cast<void *>(&startDestroyDetour),
+                       &gStartDestroyOriginal) != 0)
+    gCode.startDestroy = 0;
   gInstallDone = true;
   char buf[512];
   std::snprintf(buf, sizeof(buf),
-                "server: tick=+%s death=%d place=%d select=%d sendInventory=%d stacks=%d reinit=%d survivalVt=%d supplies=0x%zx selected=0x%zx "
+                "server: items=%d container=%d startDestroy=%d tick=+%s death=%d place=%d select=%d sendInventory=%d stacks=%d reinit=%d survivalVt=%d supplies=0x%zx selected=0x%zx "
                 "container=0x%zx stackItem=0x%zx stackValid=0x%zx height=0x%zx/0x%zx\n",
-                hex(tickFn - base).c_str(), c.death, c.place, c.select, c.sendInventory, c.stacks, c.reinit, c.survivalVt != 0, c.suppliesOff,
+                c.items, c.containerInit != 0, gCode.startDestroy != 0, hex(tickFn - base).c_str(), c.death, c.place, c.select, c.sendInventory, c.stacks, c.reinit, c.survivalVt != 0, c.suppliesOff,
                 c.selectedOff, c.containerOff, c.stackItemOff, c.stackValidOff, c.minHeightOff, c.maxHeightOff);
   gInstallReport = buf;
   gInstallStatus = "自动放置：已挂钩";
@@ -1228,6 +1541,51 @@ std::vector<std::string> statusLines() {
   if (gAutoSelect && !gSelectNote.empty()) out.push_back("自动切换：" + gSelectNote);
   if (out.empty()) out.push_back("自动放置：就绪（方块表 " + std::to_string(gPalette->size()) + " 种）");
   return out;
+}
+
+void setTools(bool autoSwitch, bool guard, int guardLeft) {
+  std::lock_guard lock(gMutex);
+  gToolSwitch = autoSwitch;
+  gToolGuard = guard;
+  gToolGuardLeft = guardLeft;
+}
+
+void setContainerPreview(bool on) {
+  std::lock_guard lock(gMutex);
+  gPreview = on;
+}
+
+ContainerView containerView() {
+  std::lock_guard lock(gMutex);
+  const bool live = gLastTick != Clock::time_point{} && Clock::now() - gLastTick < std::chrono::seconds(1);
+  return live ? gView : ContainerView{};
+}
+
+std::string toolStatus() {
+  std::lock_guard lock(gMutex);
+  if (!gInstallDone || !gCode.playerVt) return "工具：" + gInstallStatus;
+  if (gLastTick == Clock::time_point{} || Clock::now() - gLastTick > std::chrono::seconds(2))
+    return "工具：只能在单人世界或本机开的世界里用";
+  std::string out = "工具：";
+  out += gCode.items ? "" : "物品函数不一致，不可用 ";
+  out += gToolSwitch ? (gCode.startDestroy ? "自动换工具（开始挖 " + std::to_string(gDestroyCalls.load()) + " 次）"
+                                           : "自动换工具：没找到挖方块的函数")
+                     : "";
+  if (gToolGuard) {
+    out += "  手上";
+    out += gHand.valid ? (gHand.item.empty() ? "空" : gHand.item) : "?";
+    if (gHand.valid && gHand.left >= 0) out += " 耐久 " + std::to_string(gHand.left) + "/" + std::to_string(gHand.max);
+  }
+  if (!gToolNote.empty()) out += "  " + gToolNote;
+  return out;
+}
+
+std::optional<std::string> takeToolNote() {
+  static std::uint64_t shown = 0;
+  std::lock_guard lock(gMutex);
+  if (gToolNote.empty() || gToolNoteAt == shown) return std::nullopt;
+  shown = gToolNoteAt;
+  return gToolNote;
 }
 
 std::string report() {

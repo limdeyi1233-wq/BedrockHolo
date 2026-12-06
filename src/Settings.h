@@ -55,6 +55,11 @@ struct Settings {
   bool edgeGuard = false;      // sneak at block edges so the player does not walk off
   int edgeMargin = 15;         // how far the body stays over the block, in 1/100 block
   int attackTicks = 10;        // auto attack: a click every this many ticks (the switch itself is never saved)
+  bool toolSwitch = false;     // best tool from the hotbar into the hand when a block is started (single player)
+  bool toolGuard = false;      // a nearly broken tool leaves the hand (single player)
+  int toolGuardLeft = 3;       // ... at this much durability left
+  bool containerPreview = false; // what the chest / furnace under the crosshair holds (single player)
+  bool shulkerTip = true;      // shulker box tooltips list everything inside
   bool restock = false;       // refill the hand from the inventory when its stack runs out (single player)
   bool showExtra = false;   // mark blocks where the structure wants air (often just terrain)
   // Automatic placing (single-player / worlds hosted on this device).
