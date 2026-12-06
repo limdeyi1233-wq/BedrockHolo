@@ -52,7 +52,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.15.1";
+constexpr const char *kVersion = "0.16.0";
 constexpr const char *kModuleId = "bedrockholo.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -75,8 +75,28 @@ constexpr std::uint32_t kExtra = 0xFFFF50FFu;   // block where the structure wan
 constexpr std::uint32_t kGreen = 0xFF60FF80u;
 constexpr std::size_t kMaxCommands = 4000; // the overlay accepts 4096 per module
 
+/** A file's modification time and size: a change means it was written again. */
+struct FileStamp {
+  std::filesystem::file_time_type time{};
+  std::uintmax_t size = 0;
+  bool operator==(const FileStamp &) const = default;
+};
+
+std::optional<FileStamp> stampOf(const std::filesystem::path &path) {
+  std::error_code ec;
+  FileStamp s;
+  s.time = std::filesystem::last_write_time(path, ec);
+  if (ec) return std::nullopt;
+  s.size = std::filesystem::file_size(path, ec);
+  if (ec) return std::nullopt;
+  return s;
+}
+
 struct LoadedFile {
   std::string name;
+  std::uint64_t generation = 0; // counts every load, so caches see a reloaded file as new
+  std::optional<FileStamp> stamp;
+  [[nodiscard]] std::string id() const { return name + "#" + std::to_string(generation); }
   std::shared_ptr<const schematic::McStructure> structure;
   std::string error;
   // Cells with at least one open side, for the preview: x, y, z.
@@ -178,6 +198,8 @@ private:
   Settings mSettings;
   std::vector<std::string> mFiles;
   std::shared_ptr<LoadedFile> mLoaded;
+  std::uint64_t mLoadGeneration = 0;            // worker thread only
+  std::optional<FileStamp> mPendingStamp;       // hot reload: the shown file's new stamp, seen once (worker only)
   std::atomic_bool mModuleOn{true};
   std::atomic_bool mRunning{false};
   std::atomic_bool mRescan{false};
@@ -363,7 +385,8 @@ private:
     }
   }
 
-  void scanFiles() {
+  /** The structure files under the schematics folder, relative and sorted. */
+  std::vector<std::string> listFiles() const {
     std::vector<std::string> files;
     std::error_code ec;
     const auto root = schematicsDir();
@@ -373,10 +396,66 @@ private:
         files.push_back(std::filesystem::relative(it->path(), root, ec).generic_string());
     }
     std::sort(files.begin(), files.end());
+    return files;
+  }
+
+  void scanFiles() {
+    auto files = listFiles();
     std::lock_guard lock(mMutex);
     mFiles = std::move(files);
     if (mSettings.placement.file.empty() && !mFiles.empty()) mSettings.placement.file = mFiles.front();
   }
+
+  /**
+   * Hot reload, every 2 seconds on the worker: a changed file list rebuilds the menu, and the shown file is
+   * loaded again once its time and size changed and then held still for one check (so a copy in progress is not
+   * read half-written).
+   */
+  void hotReload() {
+    auto files = listFiles();
+    std::vector<std::string> added;
+    bool listChanged = false;
+    {
+      std::lock_guard lock(mMutex);
+      if (files != mFiles) {
+        for (const auto &f : files)
+          if (!std::binary_search(mFiles.begin(), mFiles.end(), f)) added.push_back(f);
+        mFiles = std::move(files);
+        if (mSettings.placement.file.empty() && !mFiles.empty()) mSettings.placement.file = mFiles.front();
+        listChanged = true;
+      }
+    }
+    if (listChanged) {
+      mMenuDirty = true;
+      if (!added.empty())
+        notice("发现新结构文件：" + added.front() +
+               (added.size() > 1 ? " 等 " + std::to_string(added.size()) + " 个" : "") + "（已加进菜单的列表）");
+    }
+
+    std::shared_ptr<LoadedFile> lf;
+    {
+      std::lock_guard lock(mMutex);
+      lf = mLoaded;
+    }
+    if (!lf || lf->name.empty()) return;
+    const auto now = stampOf(schematicsDir() / lf->name);
+    if (!now || now == lf->stamp) {
+      mPendingStamp.reset();
+      return;
+    }
+    if (mPendingStamp != now) { // changed since the last check: maybe still being written
+      mPendingStamp = now;
+      return;
+    }
+    mPendingStamp.reset();
+    {
+      std::lock_guard lock(mMutex);
+      if (mLoaded == lf) mLoaded.reset(); // the draw loop loads it again
+    }
+    mSelf.getLogger().info("{} changed on disk: reloading", lf->name);
+    notice("「" + lf->name + "」有改动，已重新加载");
+  }
+
 
   bool registerMenu() {
     Settings s;
@@ -407,6 +486,8 @@ private:
         // Structure and where it goes.
         {"place", "结构文件", "file", "结构文件", ConfigType::Radio, std::to_string(fileIndex), fileOptions, "", ""},
         {"place", "结构文件", "rescan", "重新扫描文件夹", ConfigType::Button, "", "", "", "结构文件和导入的材质"},
+        {"place", "结构文件", "hotReload", "热加载", ConfigType::Toggle, b(s.hotReload), "", "",
+         "打开：放进新的结构文件会自动出现在列表里，正在用的文件被改过或换掉会自动重新读取（每 2 秒查一次）"},
         {"place", "位置", "moveHere", "把投影移到我脚下", ConfigType::Button, "", "", "", ""},
         {"place", "位置", "x", "位置 X", ConfigType::Text, std::to_string(p.origin.x), "", "", ""},
         {"place", "位置", "y", "位置 Y", ConfigType::Text, std::to_string(p.origin.y), "", "", ""},
@@ -660,6 +741,10 @@ private:
       mSettings.pasteAir = parseBool(value);
     } else if (key == "chineseNames") {
       mSettings.chineseNames = parseBool(value);
+    } else if (key == "hotReload") {
+      mSettings.hotReload = parseBool(value);
+      mNotice = mSettings.hotReload ? "热加载已开启：结构文件有变动会自动刷新" : "热加载已关闭：改了文件请点「重新扫描文件夹」";
+      mNoticeUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     } else if (key == "errorAlert") {
       mSettings.errorAlert = parseBool(value);
       mNotice = mSettings.errorAlert ? "报错模式已开启：放错方块会提醒" : "报错模式已关闭";
@@ -717,6 +802,8 @@ private:
     }
     auto lf = std::make_shared<LoadedFile>();
     lf->name = file;
+    lf->generation = ++mLoadGeneration;
+    if (!file.empty()) lf->stamp = stampOf(schematicsDir() / file);
     if (file.empty()) {
       lf->error = "还没有结构文件";
     } else {
@@ -893,6 +980,7 @@ private:
     auto nextInstall = steady_clock::now();
     auto nextServerInstall = steady_clock::now();
     auto nextGlInstall = steady_clock::now();
+    auto nextHotReload = steady_clock::now() + seconds(2);
     bool hooked = false, serverDone = false, glDone = false;
     int glWatch = 0; // 0 nothing drawn yet, 1 first frames (marker on), 2 fine
     std::uint64_t glWatchFrom = 0;
@@ -942,6 +1030,15 @@ private:
       if (mDump.exchange(false)) dump();
       if (int c = mSwitchChanged.exchange(-1); c >= 0) notice(c ? "投影：显示" : "投影：隐藏");
       if (hooked) autoDump();
+      if (steady_clock::now() >= nextHotReload) {
+        nextHotReload = steady_clock::now() + seconds(2);
+        bool hot;
+        {
+          std::lock_guard lock(mMutex);
+          hot = mSettings.hotReload;
+        }
+        if (hot) hotReload();
+      }
       if (mRescan.exchange(false)) {
         scanFiles();
         game::reloadTextures();
@@ -1646,7 +1743,7 @@ private:
   /** Expected palette with the placement's turned / mirrored states. */
   void ensureExpected(const Settings &s, const LoadedFile &lf) {
     const auto &t = s.placement.transform;
-    const std::string key = lf.name + "|" + std::to_string(t.rot) + std::to_string(t.mirrorX) + std::to_string(t.mirrorZ);
+    const std::string key = lf.id() + "|" + std::to_string(t.rot) + std::to_string(t.mirrorX) + std::to_string(t.mirrorZ);
     if (key == mExpectedKey) return;
     mExpectedKey = key;
     mExpected = lf.structure->palette;
@@ -2203,7 +2300,7 @@ private:
                      float H) {
     const auto &st = *lf.structure;
     const auto [y0, y1] = shownLayers(s, st);
-    const std::string key = lf.name + "|" + std::to_string(y0) + "|" + std::to_string(y1);
+    const std::string key = lf.id() + "|" + std::to_string(y0) + "|" + std::to_string(y1);
     if (key != mMatKey) {
       mMatKey = key;
       mMaterials = schematic::countMaterials(st, y0, y1);

@@ -4,11 +4,11 @@
 
 思路来自 [Lamium](https://github.com/amatouhake/Lamium) 的“设计图”功能。本仓库是独立实现，没有复制 Lamium 的代码。
 
-## 功能（0.15.1）
+## 功能（0.16.0）
 
 模组菜单里按 5 类分页（旧版启动器显示成按同样顺序分组的列表）：
 
-- **结构与位置**：选结构文件（基岩版 .mcstructure，Java 版 .litematic / .schem / .nbt）、重新扫描文件夹；一键移到脚下或手填坐标；旋转、镜像；锁定投影位置
+- **结构与位置**：选结构文件（基岩版 .mcstructure，Java 版 .litematic / .schem / .nbt）、重新扫描文件夹；热加载（新放进去的文件自动出现在列表里，正在用的文件改了自动重新读取）；一键移到脚下或手填坐标；旋转、镜像；锁定投影位置
 - **分层**：全部 / 只显示一层 / 这一层及以下，上一层、下一层按钮
 - **显示**
   - 缺的方块画成线框，或带材质的半透明方块（楼梯、台阶、门、铁轨、栅栏、植物等按真实形状）
@@ -27,7 +27,7 @@
 ## 安装
 
 1. 安装 LeviLauncher 安卓版，并用它装好基岩版（需要 Google Play 正版）。
-2. 下载安装包 **[bedrockholo-0.15.1.levipack](https://github.com/limdeyi1233-wq/BedrockHolo/raw/claude/dreamy-ritchie-jig1ds/download/bedrockholo-0.15.1.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
+2. 下载安装包 **[bedrockholo-0.16.0.levipack](https://github.com/limdeyi1233-wq/BedrockHolo/raw/claude/dreamy-ritchie-jig1ds/download/bedrockholo-0.16.0.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
    仅支持 Minecraft 基岩版 1.26.66，安卓 64 位手机。
 3. 启动游戏，打开模组菜单，找到“BedrockHolo”。
 
