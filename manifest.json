@@ -1,8 +1,8 @@
 {
   "type": "preload-native",
-  "name": "BedrockHolo",
+  "name": "TechKi",
   "author": "limdeyi1233-wq",
-  "version": "0.35.1",
-  "entry": "libbedrockholo.so",
+  "version": "0.36.0",
+  "entry": "libtechki.so",
   "minecraft_versions": []
 }

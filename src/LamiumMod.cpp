@@ -1,4 +1,4 @@
-// BedrockHolo (formerly LitematicBE and Lamium Projection) for LeviLauncher (Android).
+// TechKi (formerly BedrockHolo, LitematicBE and Lamium Projection) for LeviLauncher (Android).
 //
 // Lists and reads structure files (.mcstructure, and Java edition .litematic / .schem / .nbt), keeps the placement settings in the
 // Mod Menu, and draws the projection over the game using the camera read from
@@ -62,14 +62,14 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.35.1";
-constexpr const char *kModuleId = "bedrockholo.projection";
+constexpr const char *kVersion = "0.36.0";
+constexpr const char *kModuleId = "techki.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
-constexpr const char *kSwitchModule = "bedrockholo.projection.switch";
-constexpr const char *kSwitchId = "bedrockholo.projection.switch.toggle";
-constexpr const char *kMatSwitchModule = "bedrockholo.projection.matswitch";
-constexpr const char *kMatSwitchId = "bedrockholo.projection.matswitch.toggle";
+constexpr const char *kSwitchModule = "techki.projection.switch";
+constexpr const char *kSwitchId = "techki.projection.switch.toggle";
+constexpr const char *kMatSwitchModule = "techki.projection.matswitch";
+constexpr const char *kMatSwitchId = "techki.projection.matswitch.toggle";
 constexpr const char *kNoFiles = "（没有文件）";
 
 constexpr std::uint32_t kWhite = 0xFFFFFFFFu;
@@ -637,7 +637,7 @@ private:
   std::string mFigureSkipped;
   bool mFiguresWanted = false;
   std::string mMigrateNote; // what the search for the old mod folders found (set in load)
-  std::atomic_bool mOldModPresent{false};            // an old version (LitematicBE or Lamium Projection) is still installed
+  std::atomic_bool mOldModPresent{false};            // an old version (BedrockHolo, LitematicBE or Lamium Projection) is still installed
   std::atomic_bool mGlCrashed{false};                // 3D drawing was switched off after a crash
   std::unordered_map<std::string, std::vector<std::string>> mChoiceLabels; // menu choices: key -> labels; mMutex
   std::array<int, 6> mCounts{};                // by CellStatus
@@ -662,13 +662,16 @@ private:
   std::thread mWorker;
 
   /**
-   * The mod was called Lamium Projection, then LitematicBE, and LeviLauncher keeps each mod in its own folder.
-   * Returns 2 for a LitematicBE folder, 1 for a Lamium Projection one, 0 for anything else.
+   * The mod was called Lamium Projection, then LitematicBE, then BedrockHolo, and LeviLauncher keeps each mod in
+   * its own folder. Returns 3 for a BedrockHolo folder, 2 for a LitematicBE one, 1 for a Lamium Projection one, 0 for
+   * anything else.
    */
   static int oldModRank(const std::filesystem::path &dir) {
     std::error_code ec;
     std::ifstream in(dir / "manifest.json");
     const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (std::filesystem::exists(dir / "libbedrockholo.so", ec) || text.find("\"BedrockHolo\"") != std::string::npos)
+      return 3;
     if (std::filesystem::exists(dir / "liblitematicbe.so", ec) || text.find("\"LitematicBE\"") != std::string::npos)
       return 2;
     if (std::filesystem::exists(dir / "liblamium_projection.so", ec) ||
@@ -688,15 +691,20 @@ private:
   }
 
   /**
-   * Where the schematics, textures and settings live: <launcher media folder>/BedrockHolo, outside the mod's own
+   * Where the schematics, textures and settings live: <launcher media folder>/TechKi, outside the mod's own
    * folder, which LeviLauncher replaces whole when the mod is imported again. Falls back to the mod's data folder.
+   * The first start after the rename moves the old BedrockHolo folder there whole (or keeps using it if it cannot).
    */
   std::filesystem::path findHome() const {
     namespace fs = std::filesystem;
     std::error_code ec;
     for (auto p = mSelf.getModDir(); !p.empty() && p != p.parent_path(); p = p.parent_path())
       if (p.parent_path().filename() == "media") { // .../Android/media/org.levimc.launcher
-        const auto home = p / "BedrockHolo";
+        auto home = p / "TechKi";
+        if (const auto old = p / "BedrockHolo"; !fs::exists(home, ec) && fs::is_directory(old, ec)) {
+          fs::rename(old, home, ec);
+          if (ec) home = old;
+        }
         if (fs::create_directories(home / "schematics", ec); fs::is_directory(home / "schematics", ec)) return home;
         break;
       }
@@ -1120,7 +1128,7 @@ private:
       items.push_back({"shape", "样子", "shDelete", "删除这个形状", ConfigType::Button, "", "", "", ""});
     }
 
-    pl::modmenu::ModuleBuilder menu(kModuleId, "BedrockHolo");
+    pl::modmenu::ModuleBuilder menu(kModuleId, "TechKi");
     menu.modId(mSelf.getId())
         .description("把结构投影到世界里，照着搭建。支持基岩版 .mcstructure，以及 Java 版的 .litematic、.schem、.nbt（自动换成基岩版方块）。结构文件放在：" + schematicsDir().string() +
                      "；材质包（.zip/.mcpack 或 png 图片）放在：" + texturesDir().string())
@@ -1564,7 +1572,7 @@ private:
 
   /** The on-screen "投影" switch: lit = projection shown. Turning its module off hides the switch. */
   void registerSwitch() {
-    const bool module = pl::modmenu::ModuleBuilder(kSwitchModule, "BedrockHolo · 屏幕开关")
+    const bool module = pl::modmenu::ModuleBuilder(kSwitchModule, "TechKi · 屏幕开关")
                             .modId(mSelf.getId())
                             .description("屏幕上的「投影」开关：亮着显示投影，暗着隐藏。关掉这一项就不显示开关，投影一直显示。")
                             .defaultEnabled(true)
@@ -1573,7 +1581,7 @@ private:
                               if (!on) instance().mSwitchOn = false;
                             })
                             .registerModule();
-    const bool button = module && pl::modmenu::ButtonBuilder(kSwitchId, "BedrockHolo 开关")
+    const bool button = module && pl::modmenu::ButtonBuilder(kSwitchId, "TechKi 开关")
                                       .moduleId(kSwitchModule)
                                       .modId(mSelf.getId())
                                       .label("投影")
@@ -1594,7 +1602,7 @@ private:
 
   /** The on-screen "材料" switch: lit = materials list shown. Turning its module off leaves the menu setting alone. */
   void registerMaterialsSwitch() {
-    const bool module = pl::modmenu::ModuleBuilder(kMatSwitchModule, "BedrockHolo · 材料清单开关")
+    const bool module = pl::modmenu::ModuleBuilder(kMatSwitchModule, "TechKi · 材料清单开关")
                             .modId(mSelf.getId())
                             .description("屏幕上的「材料」开关：亮着显示材料清单，暗着隐藏。关掉这一项就不显示开关，由菜单里的设置决定。")
                             .defaultEnabled(true)
@@ -1603,7 +1611,7 @@ private:
                               if (!on) instance().mMatSwitchOn = false;
                             })
                             .registerModule();
-    const bool button = module && pl::modmenu::ButtonBuilder(kMatSwitchId, "BedrockHolo 材料清单开关")
+    const bool button = module && pl::modmenu::ButtonBuilder(kMatSwitchId, "TechKi 材料清单开关")
                                       .moduleId(kMatSwitchModule)
                                       .modId(mSelf.getId())
                                       .label("材料")
@@ -1655,7 +1663,7 @@ private:
     const std::string name = "camera-" + std::to_string(stamp) + ".txt";
     // The mod folder always works; Download is easier to find but may be refused by Android.
     const std::filesystem::path places[] = {mHome / "debug" / name,
-                                            std::filesystem::path("/storage/emulated/0/Download/BedrockHolo") / name};
+                                            std::filesystem::path("/storage/emulated/0/Download/TechKi") / name};
     std::string written, lastError;
     for (const auto &file : places) {
       std::string error;
@@ -1722,7 +1730,7 @@ private:
       if (soulDone && soulOtherCheck != steady_clock::time_point{} && steady_clock::now() >= soulOtherCheck) {
         soulOtherCheck = {};
         if (game::soulcam::checkOtherMod())
-          notice("灵魂出窍：单独的「灵魂出窍」模组还装着，请在 LeviLauncher 里删掉它（已经合并进来了）；这次先不用内置的");
+          notice("灵魂出窍：单独的「灵魂出窍」或旧的 BedrockHolo 还装着，请在 LeviLauncher 里删掉它；这次先不用内置的");
       }
       // 灵魂出窍：一般在加载时已经挂好（这里只取一次结果）；加载时关着、后来才打开的在这里挂
       if (!soulDone) {
@@ -1975,7 +1983,7 @@ private:
     bg.color = kPanelBg;
     bg.x3 = 10;
     out.push_back(bg);
-    text(out, x, y, std::string("BedrockHolo ") + kVersion, kCyan, 28);
+    text(out, x, y, std::string("TechKi ") + kVersion, kCyan, 28);
     y += 32;
     if (lf.structure) {
       const auto &st = *lf.structure;
@@ -2111,7 +2119,7 @@ private:
     }
     if (mOldModPresent) {
       y += 22;
-      text(out, x, y, "旧版（LitematicBE / Lamium 投影）还装着，两个一起运行会冲突：先确认结构文件已经复制过来，再在 LeviLauncher 里删掉它", kYellow,
+      text(out, x, y, "旧版（BedrockHolo / LitematicBE / Lamium 投影）还装着，两个一起运行会冲突：先确认结构文件已经复制过来，再在 LeviLauncher 里删掉它", kYellow,
            18);
     }
     if (mGlCrashed && !s.gl3d) {

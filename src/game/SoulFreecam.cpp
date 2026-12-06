@@ -1028,7 +1028,9 @@ bool otherModMapped() {
     if (!maps) return false;
     char line[512];
     bool other = false;
-    while (!other && std::fgets(line, sizeof line, maps)) other = std::strstr(line, "libsoul_freecam.so") != nullptr;
+    // 单独的灵魂出窍，或者改名前的 BedrockHolo（0.35 起也带着灵魂出窍）
+    while (!other && std::fgets(line, sizeof line, maps))
+        other = std::strstr(line, "libsoul_freecam.so") != nullptr || std::strstr(line, "libbedrockholo.so") != nullptr;
     std::fclose(maps);
     return other;
 }
@@ -1056,7 +1058,7 @@ bool install(std::string &status) {
     // 单独的灵魂出窍模组还装着：两个一起挂同一批函数会打架，这次不启用内置的
     if (otherModMapped()) {
         gOtherMod.store(true);
-        gInstallStatus = "灵魂出窍：单独的「灵魂出窍」模组还装着，请在 LeviLauncher 里删掉它（已经合并进来了）；这次先不启用内置的";
+        gInstallStatus = "灵魂出窍：单独的「灵魂出窍」或旧的 BedrockHolo 还装着，请在 LeviLauncher 里删掉它；这次先不启用内置的";
         status = gInstallStatus;
         return true;
     }

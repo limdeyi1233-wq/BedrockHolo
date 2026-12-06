@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds libbedrockholo.so for arm64-v8a and packs dist/bedrockholo.levipack.
+# Builds libtechki.so for arm64-v8a and packs dist/techki.levipack.
 # Usage: tools/build.sh [path-to-android-ndk]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -16,12 +16,12 @@ cmake -S . -B build-android -G Ninja \
   -DANDROID_PLATFORM=android-28 \
   -DANDROID_STL=c++_shared \
   -DCMAKE_BUILD_TYPE=Release
-cmake --build build-android --target bedrockholo
+cmake --build build-android --target techki
 
 rm -rf dist/pack && mkdir -p dist/pack
 cp manifest.json dist/pack/
-cp build-android/libbedrockholo.so dist/pack/
-"$NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip --strip-unneeded dist/pack/libbedrockholo.so
-rm -f dist/bedrockholo.levipack
-(cd dist/pack && python3 -c "import zipfile,sys; z=zipfile.ZipFile('../bedrockholo.levipack','w',zipfile.ZIP_DEFLATED); [z.write(f) for f in sys.argv[1:]]; z.close()" manifest.json libbedrockholo.so)
-echo "Built dist/bedrockholo.levipack"
+cp build-android/libtechki.so dist/pack/
+"$NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip --strip-unneeded dist/pack/libtechki.so
+rm -f dist/techki.levipack
+(cd dist/pack && python3 -c "import zipfile,sys; z=zipfile.ZipFile('../techki.levipack','w',zipfile.ZIP_DEFLATED); [z.write(f) for f in sys.argv[1:]]; z.close()" manifest.json libtechki.so)
+echo "Built dist/techki.levipack"

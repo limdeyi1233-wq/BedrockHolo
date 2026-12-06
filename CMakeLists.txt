@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(bedrockholo LANGUAGES CXX)
+project(techki LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -61,7 +61,7 @@ add_subdirectory("${PRELOADER_ANDROID_ROOT}" "${CMAKE_BINARY_DIR}/_preloader")
 
 find_library(LOG_LIB log)
 
-add_library(bedrockholo SHARED
+add_library(techki SHARED
     src/LamiumMod.cpp
     src/Settings.cpp
     src/Waypoints.cpp
@@ -76,7 +76,7 @@ add_library(bedrockholo SHARED
     src/game/NightVision.cpp
     src/game/SoulFreecam.cpp
     src/game/Textures.cpp)
-target_include_directories(bedrockholo PRIVATE src "${PRELOADER_ANDROID_ROOT}/include")
-target_link_libraries(bedrockholo PRIVATE lamium_core preloader nlohmann_json::nlohmann_json fmt::fmt ${LOG_LIB} EGL GLESv3)
-target_compile_options(bedrockholo PRIVATE -Wall -Wextra -fvisibility=hidden -fvisibility-inlines-hidden)
-target_link_options(bedrockholo PRIVATE -Wl,--gc-sections -Wl,-z,max-page-size=16384)
+target_include_directories(techki PRIVATE src "${PRELOADER_ANDROID_ROOT}/include")
+target_link_libraries(techki PRIVATE lamium_core preloader nlohmann_json::nlohmann_json fmt::fmt ${LOG_LIB} EGL GLESv3)
+target_compile_options(techki PRIVATE -Wall -Wextra -fvisibility=hidden -fvisibility-inlines-hidden)
+target_link_options(techki PRIVATE -Wl,--gc-sections -Wl,-z,max-page-size=16384)

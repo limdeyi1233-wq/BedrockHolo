@@ -1,10 +1,10 @@
-# BedrockHolo（安卓版）
+# TechKi（安卓版）
 
-给 Minecraft 基岩版安卓用的结构投影模组（以前叫“LitematicBE”“Lamium 投影”），通过 [LeviLauncher 安卓版](https://github.com/LiteLDev/LeviLauncher-Android) 加载（原生 `.so` 模组，不是 Add-on，不用开实验玩法）。
+给 Minecraft 基岩版安卓用的结构投影模组（以前叫“BedrockHolo”“LitematicBE”“Lamium 投影”），通过 [LeviLauncher 安卓版](https://github.com/LiteLDev/LeviLauncher-Android) 加载（原生 `.so` 模组，不是 Add-on，不用开实验玩法）。
 
 思路来自 [Lamium](https://github.com/amatouhake/Lamium) 的“设计图”功能。本仓库是独立实现，没有复制 Lamium 的代码。
 
-## 功能（0.35.1）
+## 功能（0.36.0）
 
 模组菜单按下面 11 页分类，顺序和菜单一致（旧版启动器显示成按同样顺序分组的列表）。
 「单人」= 只能在单人世界或本机开的世界里用；「联机」= 在别人的服务器上也能用。
@@ -32,7 +32,7 @@
 - **路标**
   - 在脚下加路标，可以改名、改颜色、移动、删除；世界里显示名字和距离，不在画面里时屏幕边上有箭头指着
   - 死亡点（单人）：死后自动在死亡位置加一个红色叉号的路标，走到附近自动删掉（可关）
-  - 按世界分开保存在 `BedrockHolo/waypoints/`；下界、末地的路标只在对应维度显示
+  - 按世界分开保存在 `TechKi/waypoints/`；下界、末地的路标只在对应维度显示
 - **信息 HUD**（联机）：坐标（知道维度时带维度）、下界/主世界换算、区块和子区块、朝向和角度、速度、准星对着的方块（名字、坐标、距离）、脚下的方块光和天空光、帧率、现实时间，每一行都能单独开关，可以放在左上、右上或左边中间
 
 ### 视觉
@@ -82,15 +82,17 @@
 ## 安装
 
 1. 安装 LeviLauncher 安卓版，并用它装好基岩版（需要 Google Play 正版）。
-2. 下载安装包 **[bedrockholo-0.35.1.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/bedrockholo-0.35.1.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
+2. 下载安装包 **[techki-0.36.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.36.0.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
    仅支持 Minecraft 基岩版 1.26.66，安卓 64 位手机。
-3. 启动游戏，打开模组菜单，找到“BedrockHolo”。
+3. 启动游戏，打开模组菜单，找到“TechKi”。
+
+从 BedrockHolo 升级（只是改了名字）：**先在 LeviLauncher 里删掉 BedrockHolo，再导入 TechKi**（两个一起运行会冲突）。结构文件、材质、设置、路标和形状放在 `Android/media/org.levimc.launcher/BedrockHolo/`，不在模组文件夹里，删模组不会删掉它们；TechKi 第一次启动时会把这个文件夹整个改名成 `TechKi`，东西都还在。
 
 从旧版（LitematicBE 或“Lamium 投影”）升级：先别删旧版，导入新版后启动游戏，新版没有结构文件时会自动把旧文件夹里的结构文件、材质和设置复制过来（左上角会显示找到了什么）。确认结构文件都在之后，再在 LeviLauncher 里删掉旧版（两个一起运行会冲突，没删的话屏幕上会提醒）。删模组会连它文件夹里的结构文件一起删掉，最好另外备份一份。
 
 ## 放结构文件
 
-把结构文件放到 `Android/media/org.levimc.launcher/BedrockHolo/schematics/`（可以建子文件夹）。具体路径在模组菜单的说明里，没有文件时屏幕上也会显示。放好后在菜单里点“重新扫描文件夹”。
+把结构文件放到 `Android/media/org.levimc.launcher/TechKi/schematics/`（可以建子文件夹）。具体路径在模组菜单的说明里，没有文件时屏幕上也会显示。放好后在菜单里点“重新扫描文件夹”。
 
 这个文件夹在模组文件夹外面：在 LeviLauncher 里重新导入或更新模组时，模组文件夹会被整个换掉，放在外面的结构文件、材质和设置不受影响（0.15.0 及以前放在模组文件夹的 `data/` 里，更新时会被清掉）。
 
@@ -115,7 +117,7 @@ Java 版的文件会自动换成基岩版的方块和朝向（含水方块、海
 tools/build.sh /path/to/android-ndk
 ```
 
-产物在 `dist/bedrockholo.levipack`。
+产物在 `dist/techki.levipack`。
 
 跑电脑上的单元测试（不需要 NDK）：
 
