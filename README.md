@@ -82,7 +82,7 @@
 ## 安装
 
 1. 安装 LeviLauncher 安卓版，并用它装好基岩版（需要 Google Play 正版）。
-2. 下载安装包 **[bedrockholo-0.35.1.levipack](https://github.com/limdeyi1233-wq/BedrockHolo/raw/claude/dreamy-ritchie-jig1ds/download/bedrockholo-0.35.1.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
+2. 下载安装包 **[bedrockholo-0.35.1.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/bedrockholo-0.35.1.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
    仅支持 Minecraft 基岩版 1.26.66，安卓 64 位手机。
 3. 启动游戏，打开模组菜单，找到“BedrockHolo”。
 
