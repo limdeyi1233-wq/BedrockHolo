@@ -42,6 +42,32 @@ std::string blockReaderStatus();
 /** Text for the debug dump. */
 std::string blockReaderReport();
 
+/** A place a mob could stand: an empty cell with a full block under it, and the light in it. */
+struct LightCell {
+  int x = 0, y = 0, z = 0;
+  std::uint8_t blockLight = 0, skyLight = 0;
+};
+
+struct LightSnapshot {
+  int minX = 0, minY = 0, minZ = 0, sx = 0, sy = 0, sz = 0;
+  std::vector<std::uint8_t> kinds; // per cell, index (y * sz + z) * sx + x: 0 empty, 1 full and opaque, 2 other
+  std::vector<LightCell> cells;
+  [[nodiscard]] int kindAt(int x, int y, int z) const {
+    x -= minX, y -= minY, z -= minZ;
+    if (x < 0 || y < 0 || z < 0 || x >= sx || y >= sy || z >= sz) return -1;
+    return kinds[(std::size_t(y) * std::size_t(sz) + std::size_t(z)) * std::size_t(sx) + std::size_t(x)];
+  }
+};
+
+/** What the light display wants read around the player (radius across, height up and down); off stops it. */
+void setLightScan(bool on, int radius, int height);
+
+/** Latest light reading; null while off or before the first one. */
+std::shared_ptr<const LightSnapshot> lightSnapshot();
+
+/** "" while fine, else why the light levels cannot be read (this game version). */
+std::string lightProblem();
+
 /** Render thread, from the frame hook: finds the block source once, then reads a batch of queries. */
 void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, const ReadableMap &map,
                       std::uintptr_t moduleLo, std::uintptr_t moduleHi, const float *cameraPos);

@@ -55,7 +55,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.19.0";
+constexpr const char *kVersion = "0.20.0";
 constexpr const char *kModuleId = "bedrockholo.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -826,6 +826,14 @@ private:
          "像夜视药水一样只把世界照亮，按钮和界面不变；不给药水效果，联机也能用"},
         {"assist", "夜视", "nightStrength", "夜视强度", ConfigType::SliderInt, std::to_string(s.nightStrength), "0",
          "100", ""},
+        {"assist", "区块边界", "chunkBorders", "显示区块边界", ConfigType::Toggle, b(s.chunkBorders), "", "",
+         "黄线：脚下这个区块的边和每 2 格的网格；红线：旁边区块的角；青线：每 16 格高的分界"},
+        {"assist", "亮度显示", "lightOverlay", "显示能刷怪的地方", ConfigType::Toggle, b(s.lightOverlay), "", "",
+         "红叉：方块光是 0、头顶也暗，随时会刷怪；黄叉：方块光是 0，晚上会刷怪。用的是游戏自己的光照，联机也能用"},
+        {"assist", "亮度显示", "lightNumbers", "显示光照数字", ConfigType::Toggle, b(s.lightNumbers), "", "",
+         "附近每个能站的位置标出方块光等级"},
+        {"assist", "亮度显示", "lightRadius", "范围（格）", ConfigType::SliderInt, std::to_string(s.lightRadius), "4", "24",
+         ""},
         {"assist", "补货", "restock", "手上方块用完自动补", ConfigType::Toggle, b(s.restock), "", "",
          "手里这一组用完（或工具坏了）时，从背包拿同样的一组到手上；单人或本机开的世界、生存模式"},
         {"align", "调试", "debugText", "显示调试信息", ConfigType::Toggle, b(s.debugText), "", "", ""},
@@ -849,7 +857,7 @@ private:
         .category("view", "显示", "缺的方块怎么画，屏幕上显示什么")
         .category("build", "建造", "自动拿方块、打印机、一键粘贴")
         .category("wp", "路标", "当前世界：" + worldTitle + "。路标按世界分开保存")
-        .category("assist", "辅助", "夜视、自动补货")
+        .category("assist", "辅助", "夜视、区块边界、亮度显示、自动补货")
         .category("align", "对齐与调试", "投影和游戏画面对不齐时用")
         .defaultCategory("place");
     std::unordered_map<std::string, std::vector<std::string>> choices;
@@ -1045,6 +1053,14 @@ private:
       mSettings.nightVision = parseBool(value);
     } else if (key == "nightStrength") {
       if (auto v = parseInt(value)) mSettings.nightStrength = std::clamp(*v, 0, 100);
+    } else if (key == "chunkBorders") {
+      mSettings.chunkBorders = parseBool(value);
+    } else if (key == "lightOverlay") {
+      mSettings.lightOverlay = parseBool(value);
+    } else if (key == "lightNumbers") {
+      mSettings.lightNumbers = parseBool(value);
+    } else if (key == "lightRadius") {
+      if (auto v = parseInt(value)) mSettings.lightRadius = std::clamp(*v, 4, 24);
     } else if (key == "restock") {
       mSettings.restock = parseBool(value);
       mNotice = mSettings.restock ? "自动补货已开启（单人或本机世界，生存模式）" : "自动补货已关闭";
@@ -1411,6 +1427,7 @@ private:
         }
         game::nightvision::set(false, 0);
         game::server::setRestock(false);
+        game::setLightScan(false, 0, 0);
       }
       std::this_thread::sleep_for(milliseconds(33));
     }
@@ -1620,9 +1637,116 @@ private:
     if (s.errorAlert) drawAlerts(out, W, H);
 
     if (cam.valid) drawWorld(out, s, lf, cam, W, H);
+    game::setLightScan(s.lightOverlay && mModuleOn, s.lightRadius, std::max(6, s.lightRadius / 2));
+    if (cam.valid && (s.chunkBorders || s.lightOverlay)) drawHelpers(out, s, cam, W, H);
     if (cam.valid && s.waypoints) drawWaypoints(out, s, cam, W, H);
     if (s.preview && lf.structure) drawPreview(out, s, lf, t, W, H);
     return out;
+  }
+
+  render::Projector projectorFor(const Settings &s, const game::CameraState &cam, float W, float H) const {
+    render::Camera c;
+    c.eye = {cam.position[0], cam.position[1], cam.position[2]};
+    c.useForward = true;
+    const double flip = s.flipForward ? -1.0 : 1.0;
+    c.forward = {cam.forward[0] * flip, cam.forward[1] * flip, cam.forward[2] * flip};
+    if (cam.fov > 0 && s.fovSource != 1) {
+      c.fovYDeg = cam.fov > 3.2f ? cam.fov : float(cam.fov * 180.0 / 3.14159265358979);
+      c.fovHorizontal = false;
+    } else {
+      c.fovYDeg = s.fovY;
+      c.fovHorizontal = s.fovHorizontal;
+    }
+    c.width = W;
+    c.height = H;
+    return render::Projector(c);
+  }
+
+  /** Chunk borders and the light display. */
+  void drawHelpers(std::vector<DrawCommand> &out, const Settings &s, const game::CameraState &cam, float W, float H) {
+    const auto proj = projectorFor(s, cam, W, H);
+    const auto seg = [&](render::Vec3 a, render::Vec3 b, std::uint32_t color, float width) {
+      if (auto l = proj.segment(a, b)) line(out, *l, color, width);
+    };
+    const double ex = cam.position[0], ey = cam.position[1], ez = cam.position[2];
+    const int feet = int(std::floor(ey - 1.62 + 0.01));
+
+    if (s.chunkBorders) {
+      const int cx = int(std::floor(ex / 16.0)) * 16, cz = int(std::floor(ez / 16.0)) * 16;
+      const double y0 = std::max(-64, feet - 24), y1 = std::min(320, feet + 26);
+      constexpr std::uint32_t kChunk = 0xFFFFE040, kGrid = 0x90FFE040, kNear = 0xFFFF4040, kSub = 0xFF40E0FF;
+      // This chunk's walls: corners, a grid every 2 blocks.
+      for (int i = 0; i <= 16; i += 2) {
+        const std::uint32_t c = (i == 0 || i == 16) ? kChunk : kGrid;
+        const float w = (i == 0 || i == 16) ? 2.5f : 1.2f;
+        seg({double(cx + i), y0, double(cz)}, {double(cx + i), y1, double(cz)}, c, w);
+        seg({double(cx + i), y0, double(cz + 16)}, {double(cx + i), y1, double(cz + 16)}, c, w);
+        if (i != 0 && i != 16) {
+          seg({double(cx), y0, double(cz + i)}, {double(cx), y1, double(cz + i)}, c, w);
+          seg({double(cx + 16), y0, double(cz + i)}, {double(cx + 16), y1, double(cz + i)}, c, w);
+        }
+      }
+      for (int y = int(y0) + ((int(y0) % 2) + 2) % 2; y <= int(y1); y += 2) {
+        const bool sub = ((y % 16) + 16) % 16 == 0;
+        const std::uint32_t c = sub ? kSub : kGrid;
+        const float w = sub ? 2.0f : 1.0f;
+        const double Y = y;
+        seg({double(cx), Y, double(cz)}, {double(cx + 16), Y, double(cz)}, c, w);
+        seg({double(cx + 16), Y, double(cz)}, {double(cx + 16), Y, double(cz + 16)}, c, w);
+        seg({double(cx + 16), Y, double(cz + 16)}, {double(cx), Y, double(cz + 16)}, c, w);
+        seg({double(cx), Y, double(cz + 16)}, {double(cx), Y, double(cz)}, c, w);
+      }
+      // The neighbours' corners.
+      for (int i = -1; i <= 2; i++)
+        for (int k = -1; k <= 2; k++) {
+          if ((i == 0 || i == 1) && (k == 0 || k == 1)) continue;
+          const double x = cx + 16 * i, z = cz + 16 * k;
+          seg({x, y0, z}, {x, y1, z}, kNear, 2.0f);
+        }
+    }
+
+    if (s.lightOverlay) {
+      const auto snap = game::lightSnapshot();
+      if (const auto why = game::lightProblem(); !why.empty()) {
+        text(out, W / 2 - textWidth("亮度显示：" + why, 20) / 2, H - 200, "亮度显示：" + why, kYellow, 20);
+        return;
+      }
+      if (!snap) return;
+      constexpr std::uint32_t kRedX = 0xFFFF3030, kYellowX = 0xFFFFD030, kNum = 0xFFFFFFFF, kNumLit = 0xFF80FF80;
+      std::size_t drawn = 0;
+      for (const auto &c : snap->cells) {
+        if (drawn > 1400) break;
+        const bool spawn = c.blockLight == 0;
+        const render::Vec3 mid{c.x + 0.5, c.y + 0.02, c.z + 0.5};
+        const double dx = mid.x - ex, dy = mid.y - ey, dz = mid.z - ez, dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+        const bool showNumber = s.lightNumbers && dist < 9;
+        if (!spawn && !showNumber) continue;
+        if (proj.depth(mid) < 0.2) continue;
+        // Hidden behind a full block on the way from the eye.
+        bool hidden = false;
+        if (dist > 1.0) {
+          const auto cells = render::rayCells({ex, ey, ez}, {dx / dist, dy / dist, dz / dist}, dist - 0.05, 96);
+          for (std::size_t i = 0; i + 1 < cells.size() && !hidden; i++)
+            hidden = snap->kindAt(cells[i].x, cells[i].y, cells[i].z) == 1;
+        }
+        if (hidden) continue;
+        if (spawn) {
+          const std::uint32_t col = c.skyLight > 7 ? kYellowX : kRedX;
+          const double y = c.y + 0.02, a = 0.12, b = 0.88;
+          seg({c.x + a, y, c.z + a}, {c.x + b, y, c.z + b}, col, 2.5f);
+          seg({c.x + a, y, c.z + b}, {c.x + b, y, c.z + a}, col, 2.5f);
+          drawn += 2;
+        }
+        if (showNumber) {
+          if (auto p = proj.point(mid)) {
+            const float size = float(std::clamp(34.0 / std::max(dist, 1.0), 12.0, 28.0));
+            const std::string n = std::to_string(c.blockLight);
+            text(out, (*p)[0] - textWidth(n, size) / 2, (*p)[1] + size / 3, n, spawn ? kNum : kNumLit, size);
+            drawn++;
+          }
+        }
+      }
+    }
   }
 
   /** Projection in the world: placement frame, the outer faces' block outlines near the camera, alignment box. */

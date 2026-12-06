@@ -52,6 +52,10 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.nightVision = j.value("nightVision", s.nightVision);
   s.nightStrength = std::clamp(j.value("nightStrength", s.nightStrength), 0, 100);
   s.restock = j.value("restock", s.restock);
+  s.chunkBorders = j.value("chunkBorders", s.chunkBorders);
+  s.lightOverlay = j.value("lightOverlay", s.lightOverlay);
+  s.lightRadius = std::clamp(j.value("lightRadius", s.lightRadius), 4, 24);
+  s.lightNumbers = j.value("lightNumbers", s.lightNumbers);
   s.locked = j.value("locked", s.locked);
   s.ghostStyle = std::clamp(j.value("ghostStyle", s.ghostStyle), 0, 1);
   s.ghostDetail = std::clamp(j.value("ghostDetail", s.ghostDetail), 0, 16);
@@ -104,6 +108,10 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"nightVision", s.nightVision},
       {"nightStrength", s.nightStrength},
       {"restock", s.restock},
+      {"chunkBorders", s.chunkBorders},
+      {"lightOverlay", s.lightOverlay},
+      {"lightRadius", s.lightRadius},
+      {"lightNumbers", s.lightNumbers},
       {"locked", s.locked},
       {"ghostStyle", s.ghostStyle},
       {"ghostDetail", s.ghostDetail},

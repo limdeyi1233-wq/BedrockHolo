@@ -1,5 +1,6 @@
 #include "game/BlockReader.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cinttypes>
 #include <cmath>
@@ -83,7 +84,198 @@ const void *getBlock(int x, int y, int z, bool extra = false) {
   return fn(reinterpret_cast<const void *>(gSource), &pos);
 }
 
+// ---- light levels ----
+
+constexpr int kLightCallsPerFrame = 2500;
+
+std::atomic_bool gLightOn{false};
+std::atomic_int gLightRadius{12}, gLightHeight{8};
+std::shared_ptr<const LightSnapshot> gLightSnap; // under gMutex
+std::string gLightProblem;                       // under gMutex
+
+// BlockSource::_getRawBrightness(pos, skyDarken, accountForNight): the brightest of the block light and the sky
+// light minus skyDarken. Found inside getBrightness (a virtual function), which calls it.
+using RawBrightnessFn = std::uint8_t (*)(const void *self, const BlockPos *pos, std::uint8_t skyDarken, bool night);
+RawBrightnessFn gRawBrightness = nullptr;
+bool gRawSearched = false;
+
+struct LightState {
+  std::unordered_map<const BlockInfo *, std::uint8_t> kinds;
+  int minX = 0, minY = 0, minZ = 0, sx = 0, sy = 0, sz = 0;
+  std::vector<std::uint8_t> grid;
+  std::size_t cursor = 0; // over the grid, then over the candidates
+  std::vector<LightCell> candidates;
+  std::size_t lightCursor = 0;
+  bool active = false;
+} gLight;
+
+constexpr std::uint32_t kMovW3_1 = 0x52800023;   // mov w3, #1
+constexpr std::uint32_t kAndX2X0_FF = 0x92401C02; // and x2, x0, #0xff
+
+RawBrightnessFn findRawBrightness(std::uintptr_t lo, std::uintptr_t hi, std::string &why) {
+  const auto vptr = *reinterpret_cast<const std::uintptr_t *>(gSource);
+  // getBrightness is slot 25 on 1.26; look around it should another version move it.
+  std::vector<int> order{25};
+  for (int i = 2; i < 70; i++)
+    if (i != 25) order.push_back(i);
+  for (int slot : order) {
+    const auto fn = *reinterpret_cast<const std::uintptr_t *>(vptr + std::size_t(slot) * 8);
+    if (!inModule(fn, lo, hi) || (fn & 3)) continue;
+    const auto *w = reinterpret_cast<const std::uint32_t *>(fn);
+    for (int i = 1; i < 24; i++) {
+      if (w[i] != kMovW3_1) continue;
+      bool masked = false;
+      for (int j = std::max(0, i - 3); j < i; j++) masked |= w[j] == kAndX2X0_FF;
+      if (!masked) continue;
+      for (int j = i + 1; j <= i + 3; j++) {
+        if ((w[j] & 0xFC000000u) != 0x94000000u) continue; // bl
+        std::int64_t imm = std::int64_t(w[j] & 0x03FFFFFFu);
+        if (imm & 0x02000000) imm -= 0x04000000;
+        const auto target = std::uintptr_t(std::int64_t(fn) + std::int64_t(j) * 4 + imm * 4);
+        if (!inModule(target, lo, hi)) continue;
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "raw_brightness=+0x%" PRIxPTR " (getBrightness slot %d)\n", target - lo, slot);
+        gReport += buf;
+        return reinterpret_cast<RawBrightnessFn>(target);
+      }
+    }
+  }
+  why = "这个游戏版本里没找到读光照的函数";
+  return nullptr;
+}
+
+/** 0 empty (mobs fit), 1 a full opaque block (mobs stand on it, it blocks the view), 2 anything else. */
+std::uint8_t lightKind(const BlockInfo *b) {
+  if (!b) return 2;
+  auto &kinds = gLight.kinds;
+  if (auto it = kinds.find(b); it != kinds.end()) return it->second;
+  std::string_view n = b->name;
+  if (n.starts_with("minecraft:")) n.remove_prefix(10);
+  const auto has = [&](std::string_view part) { return n.find(part) != std::string_view::npos; };
+  std::uint8_t k = 1;
+  if (n == "air" || n == "short_grass" || n == "tall_grass" || n == "fern" || n == "large_fern" ||
+      n == "deadbush" || n == "dead_bush" || n == "snow_layer" || n == "vine" || has("flower") ||
+      n == "poppy" || n == "dandelion" || n == "red_flower" || n == "yellow_flower" || has("sapling") ||
+      has("light_block") || n == "structure_void" || n == "redstone_wire" || has("button") || has("rail") ||
+      has("pressure_plate") || n == "lever" || n == "tripwire" || n == "seagrass" || (has("mushroom") && !has("block")))
+    k = 0;
+  else if (has("glass") || has("leaves") || has("slab") || has("stairs") || has("fence") || has("_wall") ||
+           n.ends_with("wall") || has("pane") || has("carpet") || has("torch") || has("lantern") || has("sign") ||
+           has("door") || (has("bed") && n != "bedrock") || has("chest") || n == "water" || n == "flowing_water" || n == "lava" ||
+           n == "flowing_lava" || has("ice") || n == "farmland" || n == "grass_path" || n == "dirt_path" ||
+           n == "ladder" || n == "scaffolding" || has("cake") || has("pot") || has("campfire") || n == "hopper" ||
+           n == "barrier" || has("bars") || has("candle") || has("chain") || n == "cactus" || n == "bamboo" ||
+           has("head") || has("skull") || has("banner") || n == "slime" || n == "honey_block" ||
+           has("piston") || has("anvil") || has("table") || n == "lectern" || n == "beacon" || has("shulker") ||
+           n == "bell" || has("cauldron") || n == "composter" || n == "grindstone" || has("dripleaf") ||
+           has("amethyst_bud") || n == "amethyst_cluster" || has("coral") || has("kelp") || has("plate"))
+    k = 2;
+  kinds.emplace(b, k);
+  return k;
+}
+
+void lightFrame(const ReadableMap &map, const float *cameraPos, std::uintptr_t lo, std::uintptr_t hi) {
+  auto &st = gLight;
+  if (!gLightOn.load(std::memory_order_relaxed)) {
+    if (st.active) {
+      st = LightState{};
+      std::lock_guard lock(gMutex);
+      gLightSnap.reset();
+    }
+    return;
+  }
+  st.active = true;
+  if (!gRawSearched) {
+    gRawSearched = true;
+    std::string why;
+    gRawBrightness = findRawBrightness(lo, hi, why);
+    std::lock_guard lock(gMutex);
+    gLightProblem = why;
+  }
+  if (st.grid.empty()) { // a new pass around the player
+    const int r = std::clamp(gLightRadius.load(), 2, 32), h = std::clamp(gLightHeight.load(), 2, 24);
+    const int px = int(std::floor(cameraPos[0])), pz = int(std::floor(cameraPos[2]));
+    const int feet = int(std::floor(cameraPos[1] - 1.62f + 0.01f));
+    st.minX = px - r;
+    st.minZ = pz - r;
+    st.minY = std::max(feet - h, -64);
+    st.sx = st.sz = 2 * r + 1;
+    st.sy = std::min(feet + h, 319) - st.minY + 1;
+    if (st.sy < 2) st.sy = 2;
+    st.grid.assign(std::size_t(st.sx) * std::size_t(st.sy) * std::size_t(st.sz), 2);
+    st.cursor = 0;
+    st.candidates.clear();
+    st.lightCursor = 0;
+  }
+  int calls = 0;
+  const std::size_t total = st.grid.size();
+  while (calls < kLightCallsPerFrame && st.cursor < total) {
+    const std::size_t i = st.cursor++;
+    const int x = int(i % std::size_t(st.sx)), z = int(i / std::size_t(st.sx) % std::size_t(st.sz)),
+              y = int(i / (std::size_t(st.sx) * std::size_t(st.sz)));
+    calls++;
+    st.grid[i] = lightKind(infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(st.minX + x, st.minY + y, st.minZ + z))));
+  }
+  if (st.cursor < total) return;
+  if (st.candidates.empty() && st.lightCursor == 0) {
+    const auto at = [&](int x, int y, int z) {
+      return st.grid[(std::size_t(y) * std::size_t(st.sz) + std::size_t(z)) * std::size_t(st.sx) + std::size_t(x)];
+    };
+    for (int y = 1; y < st.sy; y++)
+      for (int z = 0; z < st.sz; z++)
+        for (int x = 0; x < st.sx; x++)
+          if (at(x, y, z) == 0 && at(x, y - 1, z) == 1 && (y + 1 >= st.sy || at(x, y + 1, z) == 0))
+            st.candidates.push_back({st.minX + x, st.minY + y, st.minZ + z, 0, 0});
+  }
+  while (gRawBrightness && calls < kLightCallsPerFrame && st.lightCursor < st.candidates.size()) {
+    auto &c = st.candidates[st.lightCursor++];
+    const BlockPos pos{c.x, c.y, c.z};
+    const std::uint8_t block = gRawBrightness(reinterpret_cast<const void *>(gSource), &pos, 15, true);
+    const std::uint8_t both = gRawBrightness(reinterpret_cast<const void *>(gSource), &pos, 0, true);
+    calls += 2;
+    if (block > 15 || both > 15) { // not what it should be: stop using it
+      gRawBrightness = nullptr;
+      std::lock_guard lock(gMutex);
+      gLightProblem = "读出来的光照等级不对（游戏版本不支持？）";
+      break;
+    }
+    c.blockLight = block;
+    c.skyLight = both > block ? both : 0;
+  }
+  if (gRawBrightness && st.lightCursor < st.candidates.size()) return;
+  auto snap = std::make_shared<LightSnapshot>();
+  snap->minX = st.minX;
+  snap->minY = st.minY;
+  snap->minZ = st.minZ;
+  snap->sx = st.sx;
+  snap->sy = st.sy;
+  snap->sz = st.sz;
+  snap->kinds = std::move(st.grid);
+  if (gRawBrightness) snap->cells = std::move(st.candidates);
+  st.grid.clear();
+  st.candidates.clear();
+  st.lightCursor = 0;
+  std::lock_guard lock(gMutex);
+  gLightSnap = std::move(snap);
+}
+
 } // namespace
+
+void setLightScan(bool on, int radius, int height) {
+  gLightRadius = radius;
+  gLightHeight = height;
+  gLightOn = on;
+}
+
+std::shared_ptr<const LightSnapshot> lightSnapshot() {
+  std::lock_guard lock(gMutex);
+  return gLightSnap;
+}
+
+std::string lightProblem() {
+  std::lock_guard lock(gMutex);
+  return gLightProblem;
+}
 
 void setBlockQueries(std::vector<schematic::Vec3i> positions, std::vector<schematic::Vec3i> extra) {
   std::lock_guard lock(gMutex);
@@ -121,9 +313,13 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
     gPending.reset();
     gPendingExtra.reset();
     gCursor = 0;
+    gLight = LightState{};
+    gRawSearched = false;
+    gRawBrightness = nullptr;
     std::lock_guard lock(gMutex);
     gSnapshot.reset();
     gExtraSnapshot.reset();
+    gLightSnap.reset();
   }
   if (!gSource) {
     if (++gFramesSinceSearch < 60) return;
@@ -139,6 +335,7 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
   std::memcpy(&now, renderer + gSourceOffset, 8);
   if (now != gSource) {
     gSource = 0;
+    gLight = LightState{}; // another dimension
     return;
   }
 
@@ -161,6 +358,8 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
       gPendingExtra.reset();
     }
   }
+  lightFrame(map, cameraPos, moduleLo, moduleHi);
+
   if (!gPending) gPending = std::make_shared<BlockSnapshot>();
   if (!gPendingExtra) gPendingExtra = std::make_shared<BlockSnapshot>();
   std::size_t done = 0, failed = 0;
