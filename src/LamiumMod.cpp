@@ -61,7 +61,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.33.3";
+constexpr const char *kVersion = "0.33.4";
 constexpr const char *kModuleId = "bedrockholo.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1687,6 +1687,7 @@ private:
         {
           std::lock_guard lock(mMutex);
           want = want || mSettings.noBreakCooldown; // this client's GameMode is reached from the input hook
+          want = want || mSettings.elytraFlight;    // the jump button, read from the move input
         }
         if (want) { // hooked only when used
           std::string status;
@@ -1799,7 +1800,13 @@ private:
         game::server::setContainerPreview(s.containerPreview);
         game::server::setNoBreakCooldown(s.noBreakCooldown);
         game::server::setAutoElytra(s.autoElytra, s.autoElytraDurability);
-        game::server::setElytraFlight(s.elytraFlight, game::flightWant());
+        {
+          // Not while jump is held: the server, seeing jump down in the air with an elytra on, starts gliding
+          // where this client does not, and the game then stops to set the player back. On release instead.
+          int want = game::flightWant();
+          if (want == 1 && game::input::jumpHeld() == 1) want = -1;
+          game::server::setElytraFlight(s.elytraFlight, want);
+        }
         game::shulkertip::set(s.shulkerTip, s.chineseNames);
         if (auto note = game::server::takeToolNote()) notice(*note);
         if (auto r = game::server::takeRestocked())
@@ -1963,8 +1970,11 @@ private:
       if (s.elytraFlight) {
         y += 22;
         const auto where = game::flightState();
-        text(out, x, y, "起跳换鞘翅：" + (where.empty() ? std::string("读不到脚下方块") : where) + "，" +
-                           game::server::flightStatus(), kGreen, 18);
+        const int jump = game::input::jumpHeld();
+        text(out, x, y,
+             "起跳换鞘翅：" + (where.empty() ? std::string("读不到脚下方块") : where) +
+                 (jump < 0 ? "，读不到跳跃键" : jump ? "，按着跳跃" : "") + "，" + game::server::flightStatus(),
+             kGreen, 18);
       }
       if (s.shulkerTip) {
         y += 22;
