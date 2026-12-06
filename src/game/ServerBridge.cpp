@@ -61,6 +61,10 @@ constexpr std::size_t kSlotSetArmor = 72, kSlotHandEquipment = 159, kSlotAllEqui
 // Mob::sendArmor(std::bitset<5>): tells everyone (this player's client too) the armor in those slots changed.
 constexpr std::size_t kSlotSendArmor = 158;
 using SendArmorFn = void (*)(void *mob, std::uint64_t slots);
+// ItemStack(ItemStack const&) and ~ItemStack(): found as the calls setArmor makes in pairs (it copies the old and
+// the new item for its event, and destroys both copies at the end).
+using StackCopyFn = void (*)(void *dst, const void *src);
+using StackDtorFn = void (*)(void *stack);
 // Their first instructions, for when the SurvivalMode vtable does not lead to them (another mod replaced the slot).
 constexpr std::uint32_t kStartDestroyCode[] = {0xD10183FF, 0xA9017BFD, 0xF90013F9, 0xA9035FF8, 0xA90457F6, 0xA9054FF4,
                                                0x910043FD, 0xD53BD059, 0xAA0003F4, 0xAA0303F5, 0xF9401728, 0x2A0203F6,
@@ -143,6 +147,7 @@ struct Code {
   std::uintptr_t continueDestroy = 0; // GameMode::continueDestroyBlock (hooked when its cooldown check is found)
   bool equipment = false; // the equipment list functions checked out
   bool sendArmor = false;
+  std::uintptr_t stackCopy = 0, stackDtor = 0; // 0: put armor on by swapping bytes (the game misses the change)
 };
 
 std::mutex gMutex; // everything in this block
@@ -1194,9 +1199,22 @@ std::uintptr_t chestStack(std::string &chestItem, std::string &seen) {
 
 /** The inventory stack goes on the chest; what was there takes its place. */
 void wearOnChest(std::uintptr_t chest, InvSlot &slot) {
-  std::array<std::uint8_t, 512> tmp{};
+  alignas(16) std::array<std::uint8_t, 512> tmp{};
   if (S.stride > tmp.size()) return;
-  if (chest) { // trade places
+  if (chest && gCode.stackCopy && gCode.stackDtor) {
+    // Through the game, so it knows (gliding is checked against what it was told): a copy of the new item goes
+    // on with setArmor, after the bytes trade places (the old item lands in the inventory slot, and setArmor
+    // then frees the new item's original, now on the chest, as it overwrites it).
+    reinterpret_cast<StackCopyFn>(gCode.stackCopy)(tmp.data(), reinterpret_cast<const void *>(slot.stack));
+    alignas(16) std::array<std::uint8_t, 512> swap{};
+    auto *a = reinterpret_cast<std::uint8_t *>(slot.stack);
+    auto *b = reinterpret_cast<std::uint8_t *>(chest);
+    std::memcpy(swap.data(), a, S.stride);
+    std::memcpy(a, b, S.stride);
+    std::memcpy(b, swap.data(), S.stride);
+    virtualFn<SetArmorFn>(S.player, kSlotSetArmor)(S.player, 1, tmp.data());
+    reinterpret_cast<StackDtorFn>(gCode.stackDtor)(tmp.data());
+  } else if (chest) { // trade places
     auto *a = reinterpret_cast<std::uint8_t *>(slot.stack);
     auto *b = reinterpret_cast<std::uint8_t *>(chest);
     std::memcpy(tmp.data(), a, S.stride);
@@ -1207,7 +1225,8 @@ void wearOnChest(std::uintptr_t chest, InvSlot &slot) {
     consume(slot, slot.count);
   }
   virtualFn<SendInventoryFn>(S.player, kSlotSendInventory)(S.player, true); // inventory and armor
-  if (gCode.sendArmor) virtualFn<SendArmorFn>(S.player, kSlotSendArmor)(S.player, 1u << 1); // as setArmor does
+  if (gCode.sendArmor && !(gCode.stackCopy && gCode.stackDtor))
+    virtualFn<SendArmorFn>(S.player, kSlotSendArmor)(S.player, 1u << 1); // as setArmor does
 }
 
 /** How good a chestplate is (higher better), -1 for anything else. */
@@ -1631,6 +1650,22 @@ bool install(std::string &status) {
     if (void *lib = dlopen("libminecraftpe.so", RTLD_NOLOAD | RTLD_NOW))
       gGameDelete = reinterpret_cast<GameDeleteFn>(dlsym(lib, "_ZdlPv"));
     c.equipment = c.equipment && gGameDelete;
+    { // the first two pairs of calls to one function in setArmor: the copy constructor, then the destructor
+      const auto fn = slotOf(c.playerVt, kSlotSetArmor);
+      std::vector<std::uintptr_t> calls;
+      for (std::size_t i = 0; i < 200 && mod->isCode(fn + i * 4) && calls.size() < 24; i++)
+        if (auto t = blTarget(fn + i * 4, word(fn + i * 4)); t && mod->isCode(*t)) calls.push_back(*t);
+      std::vector<std::uintptr_t> pairs;
+      for (std::size_t i = 0; i + 1 < calls.size() && pairs.size() < 2; i++)
+        if (calls[i] == calls[i + 1]) {
+          pairs.push_back(calls[i]);
+          i++;
+        }
+      if (pairs.size() == 2 && pairs[0] != pairs[1]) {
+        c.stackCopy = pairs[0];
+        c.stackDtor = pairs[1];
+      }
+    }
     const auto send = slotOf(c.playerVt, kSlotSendArmor);
     c.sendArmor = mod->isCode(send) && hasWord(*mod, send, 12, 0xF240103Fu); // tst x1, #0x1f
   }
@@ -1693,9 +1728,9 @@ bool install(std::string &status) {
   gInstallDone = true;
   char buf[512];
   std::snprintf(buf, sizeof(buf),
-                "server: equipment=%d cooldown=%d items=%d container=%d startDestroy=%d tick=+%s death=%d place=%d select=%d sendInventory=%d stacks=%d reinit=%d survivalVt=%d supplies=0x%zx selected=0x%zx "
+                "server: equipment=%d copy=%d cooldown=%d items=%d container=%d startDestroy=%d tick=+%s death=%d place=%d select=%d sendInventory=%d stacks=%d reinit=%d survivalVt=%d supplies=0x%zx selected=0x%zx "
                 "container=0x%zx stackItem=0x%zx stackValid=0x%zx height=0x%zx/0x%zx\n",
-                c.equipment, gCode.cooldown, c.items, c.containerInit != 0, gCode.startDestroy != 0, hex(tickFn - base).c_str(), c.death, c.place, c.select, c.sendInventory, c.stacks, c.reinit, c.survivalVt != 0, c.suppliesOff,
+                c.equipment, c.stackCopy != 0, gCode.cooldown, c.items, c.containerInit != 0, gCode.startDestroy != 0, hex(tickFn - base).c_str(), c.death, c.place, c.select, c.sendInventory, c.stacks, c.reinit, c.survivalVt != 0, c.suppliesOff,
                 c.selectedOff, c.containerOff, c.stackItemOff, c.stackValidOff, c.minHeightOff, c.maxHeightOff);
   gInstallReport = buf;
   gInstallStatus = "自动放置：已挂钩";
