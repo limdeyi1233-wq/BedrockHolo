@@ -54,6 +54,7 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.restock = j.value("restock", s.restock);
   s.toolSwitch = j.value("toolSwitch", s.toolSwitch);
   s.toolGuard = j.value("toolGuard", s.toolGuard);
+  s.noBreakCooldown = j.value("noBreakCooldown", s.noBreakCooldown);
   s.toolGuardLeft = std::clamp(j.value("toolGuardLeft", s.toolGuardLeft), 1, 50);
   s.containerPreview = j.value("containerPreview", s.containerPreview);
   s.shulkerTip = j.value("shulkerTip", s.shulkerTip);
@@ -133,6 +134,7 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"restock", s.restock},
       {"toolSwitch", s.toolSwitch},
       {"toolGuard", s.toolGuard},
+      {"noBreakCooldown", s.noBreakCooldown},
       {"toolGuardLeft", s.toolGuardLeft},
       {"containerPreview", s.containerPreview},
       {"shulkerTip", s.shulkerTip},

@@ -114,6 +114,7 @@ struct Code {
   bool items = false;  // the Item functions for tools checked out
   std::uintptr_t containerInit = 0; // Container::init, slot 2 of every container's vtable
   std::uintptr_t startDestroy = 0;  // GameMode::startDestroyBlock (hooked when found)
+  bool cooldown = false; // GameMode keeps the break cooldown where expected (mNoDestroyUntil +0x90, delay +0xa0)
 };
 
 std::mutex gMutex; // everything in this block
@@ -167,6 +168,11 @@ std::uint64_t gToolNoteAt = 0;    // tick of it
 std::atomic<std::uint64_t> gDestroyCalls{0};
 void *gStartDestroyOriginal = nullptr;
 std::atomic<std::thread::id> gServerThread{};
+// Break cooldown: GameMode::mNoDestroyUntil (steady clock, ns) is set to now + the delay (ms) after each block.
+constexpr std::size_t kNoDestroyUntilOff = 0x90, kDestroyDelayOff = 0xa0;
+std::atomic_bool gNoCooldown{false};
+std::atomic<std::int64_t> gDefaultDelay{0};
+std::atomic<std::uint64_t> gCooldownCleared{0};
 // Container preview
 bool gPreview = false;
 ContainerView gView;
@@ -1010,6 +1016,19 @@ void chooseTool(const BlockPos &pos) {
 
 bool startDestroyDetour(void *gameMode, const void *pos, std::uint8_t face, bool *destroyed) {
   gDestroyCalls.fetch_add(1, std::memory_order_relaxed);
+  if (gameMode && gCode.cooldown) { // every GameMode (this client's too): no wait between blocks
+    auto *delay = reinterpret_cast<std::int64_t *>(static_cast<std::uint8_t *>(gameMode) + kDestroyDelayOff);
+    if (gNoCooldown.load(std::memory_order_relaxed)) {
+      if (*delay > 0 && *delay < 10000) gDefaultDelay = *delay;
+      if (*delay >= 0 && *delay < 10000) {
+        if (*delay) gCooldownCleared.fetch_add(1, std::memory_order_relaxed);
+        *delay = 0;
+        *reinterpret_cast<std::int64_t *>(static_cast<std::uint8_t *>(gameMode) + kNoDestroyUntilOff) = 0;
+      }
+    } else if (*delay == 0 && gDefaultDelay.load() > 0) {
+      *delay = gDefaultDelay.load(); // switched off again: the game's own wait
+    }
+  }
   if (gameMode && pos && std::this_thread::get_id() == gServerThread.load(std::memory_order_relaxed) &&
       reinterpret_cast<void *>(rd(reinterpret_cast<std::uintptr_t>(gameMode) + 8)) == S.player) {
     bool on;
@@ -1364,7 +1383,11 @@ bool install(std::string &status) {
       const auto w = word(fn + i * 4);
       if ((w & 0xFC000000u) != 0x14000000u) continue;
       const auto target = fn + i * 4 + std::uintptr_t(std::int64_t(std::int32_t(w << 6) >> 6) * 4);
-      if (mod->isCode(target) && hasWord(*mod, target, 24, 0xF9400400u)) c.startDestroy = target;
+      if (mod->isCode(target) && hasWord(*mod, target, 24, 0xF9400400u)) {
+        c.startDestroy = target;
+        // ldr x8, [x20, #0xa0] / str x8, [x20, #0x90]: mNoDestroyUntil = now + delay, after an instant break.
+        c.cooldown = hasWord(*mod, target, 200, 0xF9405288u) && hasWord(*mod, target, 200, 0xF9004A88u);
+      }
       break;
     }
   }
@@ -1374,16 +1397,16 @@ bool install(std::string &status) {
   gCode = c;
   if (pl::memory::hook(reinterpret_cast<void *>(tickFn), reinterpret_cast<void *>(&tickDetour), &gOriginal) != 0)
     return giveUp("挂钩失败");
-  if (c.startDestroy && c.items &&
+  if (c.startDestroy &&
       pl::memory::hook(reinterpret_cast<void *>(c.startDestroy), reinterpret_cast<void *>(&startDestroyDetour),
                        &gStartDestroyOriginal) != 0)
-    gCode.startDestroy = 0;
+    gCode.startDestroy = 0, gCode.cooldown = false;
   gInstallDone = true;
   char buf[512];
   std::snprintf(buf, sizeof(buf),
-                "server: items=%d container=%d startDestroy=%d tick=+%s death=%d place=%d select=%d sendInventory=%d stacks=%d reinit=%d survivalVt=%d supplies=0x%zx selected=0x%zx "
+                "server: cooldown=%d items=%d container=%d startDestroy=%d tick=+%s death=%d place=%d select=%d sendInventory=%d stacks=%d reinit=%d survivalVt=%d supplies=0x%zx selected=0x%zx "
                 "container=0x%zx stackItem=0x%zx stackValid=0x%zx height=0x%zx/0x%zx\n",
-                c.items, c.containerInit != 0, gCode.startDestroy != 0, hex(tickFn - base).c_str(), c.death, c.place, c.select, c.sendInventory, c.stacks, c.reinit, c.survivalVt != 0, c.suppliesOff,
+                gCode.cooldown, c.items, c.containerInit != 0, gCode.startDestroy != 0, hex(tickFn - base).c_str(), c.death, c.place, c.select, c.sendInventory, c.stacks, c.reinit, c.survivalVt != 0, c.suppliesOff,
                 c.selectedOff, c.containerOff, c.stackItemOff, c.stackValidOff, c.minHeightOff, c.maxHeightOff);
   gInstallReport = buf;
   gInstallStatus = "自动放置：已挂钩";
@@ -1548,6 +1571,16 @@ void setTools(bool autoSwitch, bool guard, int guardLeft) {
   gToolSwitch = autoSwitch;
   gToolGuard = guard;
   gToolGuardLeft = guardLeft;
+}
+
+void setNoBreakCooldown(bool on) { gNoCooldown = on; }
+
+std::string cooldownStatus() {
+  std::lock_guard lock(gMutex);
+  if (!gInstallDone || !gCode.playerVt) return "挖掘冷却：" + gInstallStatus;
+  if (!gCode.startDestroy || !gCode.cooldown) return "挖掘冷却：没找到挖方块的函数，不可用";
+  return "挖掘冷却：已去掉（原来 " + std::to_string(gDefaultDelay.load()) + " 毫秒，清掉 " +
+         std::to_string(gCooldownCleared.load()) + " 次）";
 }
 
 void setContainerPreview(bool on) {

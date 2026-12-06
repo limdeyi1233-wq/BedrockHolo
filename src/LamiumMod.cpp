@@ -61,7 +61,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.30.0";
+constexpr const char *kVersion = "0.31.0";
 constexpr const char *kModuleId = "bedrockholo.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1025,6 +1025,8 @@ private:
          "1", "40", ""},
         {"player", "工具", "toolSwitch", "自动切换工具", ConfigType::Toggle, b(s.toolSwitch), "", "",
          "开始挖方块时，从快捷栏里挑挖得最快、而且能掉落东西的工具拿到手上（比如挖钻石矿不会挑金镐）。单人或本机开的世界、生存模式"},
+        {"player", "工具", "noBreakCooldown", "去掉挖掘冷却", ConfigType::Toggle, b(s.noBreakCooldown), "", "",
+         "挖掉一个方块后不用再等一下才能挖下一个，按住一路挖过去更快（配合「持续攻击」）。单人或本机开的世界完全有效；别人的服务器上可能仍然会等"},
         {"player", "工具", "toolGuard", "濒损工具自动切换", ConfigType::Toggle, b(s.toolGuard), "", "",
          "手上的工具耐久快用完时自动换掉，免得把它用坏：先换同样的新工具，其次空格子，再其次不掉耐久的东西；快捷栏都满了就放回背包。单人或本机开的世界"},
         {"player", "工具", "toolGuardLeft", "剩多少耐久时换掉", ConfigType::SliderInt, std::to_string(s.toolGuardLeft), "1",
@@ -1367,6 +1369,8 @@ private:
       if (auto v = parseInt(value)) mSettings.useTicks = std::clamp(*v, 1, 40);
     } else if (key == "toolSwitch") {
       mSettings.toolSwitch = parseBool(value);
+    } else if (key == "noBreakCooldown") {
+      mSettings.noBreakCooldown = parseBool(value);
     } else if (key == "toolGuard") {
       mSettings.toolGuard = parseBool(value);
     } else if (key == "toolGuardLeft") {
@@ -1776,6 +1780,7 @@ private:
         game::input::setUse(mAutoUse, s.useTicks);
         game::server::setTools(s.toolSwitch, s.toolGuard, s.toolGuardLeft);
         game::server::setContainerPreview(s.containerPreview);
+        game::server::setNoBreakCooldown(s.noBreakCooldown);
         game::shulkertip::set(s.shulkerTip, s.chineseNames);
         if (auto note = game::server::takeToolNote()) notice(*note);
         if (auto r = game::server::takeRestocked())
@@ -1804,6 +1809,7 @@ private:
         game::input::setUse(false, 4);
         game::server::setTools(false, false, 3);
         game::server::setContainerPreview(false);
+        game::server::setNoBreakCooldown(false);
         game::server::setRestock(false);
         game::setPowerScan(false, 0, 0);
         game::setSurfaceScan(false, 0);
@@ -1923,6 +1929,10 @@ private:
       if (s.toolSwitch || s.toolGuard) {
         y += 22;
         text(out, x, y, game::server::toolStatus(), kGreen, 18);
+      }
+      if (s.noBreakCooldown) {
+        y += 22;
+        text(out, x, y, game::server::cooldownStatus(), kGreen, 18);
       }
       if (s.shulkerTip) {
         y += 22;

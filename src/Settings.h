@@ -57,6 +57,7 @@ struct Settings {
   int useTicks = 4;            // auto use: a right click every this many ticks (the switch itself is never saved)
   int attackTicks = 10;        // auto attack: a click every this many ticks (the switch itself is never saved)
   bool toolSwitch = false;     // best tool from the hotbar into the hand when a block is started (single player)
+  bool noBreakCooldown = false; // no wait between broken blocks
   bool toolGuard = false;      // a nearly broken tool leaves the hand (single player)
   int toolGuardLeft = 3;       // ... at this much durability left
   bool containerPreview = false; // what the chest / furnace under the crosshair holds (single player)

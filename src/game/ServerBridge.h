@@ -94,6 +94,12 @@ std::vector<std::string> statusLines();
  * into the backpack) so it does not break.
  */
 void setTools(bool autoSwitch, bool guard, int guardLeft);
+/**
+ * No break cooldown: the wait the game puts after each broken block (GameMode's destroy delay) is set to zero,
+ * for this client's GameMode and, in single player, the server's. On other servers the server may still wait.
+ */
+void setNoBreakCooldown(bool on);
+std::string cooldownStatus();
 /** One line for the overlay: what the tools did last. */
 std::string toolStatus();
 /** The last tool change, once. */
