@@ -1,0 +1,28 @@
+// Java edition structure files, converted to Bedrock blocks: Litematica (.litematic), Sponge / WorldEdit
+// (.schem, and .schematic files in that format) and the structure block's .nbt.
+#pragma once
+
+#include <cstdint>
+#include <filesystem>
+#include <span>
+#include <string>
+#include <vector>
+
+#include "schematic/McStructure.h"
+
+namespace lamium::schematic {
+
+/** True for the file extensions loadStructure reads (lower case, with the dot). */
+bool isStructureFile(const std::filesystem::path &path);
+
+/** Undoes gzip when the data has a gzip header; otherwise returns it unchanged. Throws LoadError. */
+std::vector<std::uint8_t> gunzipIfNeeded(std::vector<std::uint8_t> data);
+
+McStructure parseLitematic(std::span<const std::uint8_t> nbt);
+McStructure parseSpongeSchematic(std::span<const std::uint8_t> nbt);
+McStructure parseJavaNbtStructure(std::span<const std::uint8_t> nbt);
+
+/** Reads any supported structure file, by its extension. Throws LoadError. */
+McStructure loadStructure(const std::filesystem::path &path);
+
+} // namespace lamium::schematic

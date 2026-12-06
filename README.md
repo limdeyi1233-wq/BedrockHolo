@@ -4,11 +4,11 @@
 
 思路来自 [Lamium](https://github.com/amatouhake/Lamium) 的“设计图”功能。本仓库是独立实现，没有复制 Lamium 的代码。
 
-## 功能（0.14.0）
+## 功能（0.15.0）
 
 模组菜单里按 5 类分页（旧版启动器显示成按同样顺序分组的列表）：
 
-- **结构与位置**：选结构文件、重新扫描文件夹；一键移到脚下或手填坐标；旋转、镜像；锁定投影位置
+- **结构与位置**：选结构文件（基岩版 .mcstructure，Java 版 .litematic / .schem / .nbt）、重新扫描文件夹；一键移到脚下或手填坐标；旋转、镜像；锁定投影位置
 - **分层**：全部 / 只显示一层 / 这一层及以下，上一层、下一层按钮
 - **显示**
   - 缺的方块画成线框，或带材质的半透明方块（楼梯、台阶、门、铁轨、栅栏、植物等按真实形状）
@@ -27,7 +27,7 @@
 ## 安装
 
 1. 安装 LeviLauncher 安卓版，并用它装好基岩版（需要 Google Play 正版）。
-2. 下载安装包 **[bedrockholo-0.14.0.levipack](https://github.com/limdeyi1233-wq/BedrockHolo/raw/claude/dreamy-ritchie-jig1ds/download/bedrockholo-0.14.0.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
+2. 下载安装包 **[bedrockholo-0.15.0.levipack](https://github.com/limdeyi1233-wq/BedrockHolo/raw/claude/dreamy-ritchie-jig1ds/download/bedrockholo-0.15.0.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
    仅支持 Minecraft 基岩版 1.26.66，安卓 64 位手机。
 3. 启动游戏，打开模组菜单，找到“BedrockHolo”。
 
@@ -35,9 +35,20 @@
 
 ## 放结构文件
 
-把 `.mcstructure` 文件放到模组文件夹下的 `data/schematics/`（可以建子文件夹）。具体路径在模组菜单的说明里，没有文件时屏幕上也会显示。放好后在菜单里点“重新扫描文件夹”。
+把结构文件放到模组文件夹下的 `data/schematics/`（可以建子文件夹）。具体路径在模组菜单的说明里，没有文件时屏幕上也会显示。放好后在菜单里点“重新扫描文件夹”。
 
-`.mcstructure` 可以用游戏里的结构方块导出，也可以从网上下载。
+支持的格式：
+
+| 格式 | 来源 |
+| --- | --- |
+| `.mcstructure` | 基岩版结构方块导出 |
+| `.litematic` | Java 版 Litematica（投影模组） |
+| `.schem`（以及新格式的 `.schematic`） | Java 版 WorldEdit、Axiom 等 |
+| `.nbt` | Java 版结构方块保存的结构 |
+
+Java 版的文件会自动换成基岩版的方块和朝向（含水方块、海带、海草会带上水）。基岩版没有的方块（比如其他模组的方块）会跳过，并在左上角列出来。1.12 及以前的旧版 `.schematic`（数字 ID）不支持。
+
+方块对照表来自 [minecraft-data](https://github.com/PrismarineJS/minecraft-data)（MIT 许可，见 `third_party/minecraft-data/NOTICE.md`）。
 
 ## 自己编译
 
@@ -61,6 +72,8 @@ cmake -S . -B build-host -G Ninja && cmake --build build-host && ./build-host/la
 | --- | --- |
 | `src/nbt/` | 小端 NBT 读取（`.mcstructure` 的格式） |
 | `src/schematic/McStructure.*` | 结构文件：尺寸、方块调色板、每格的方块 |
+| `src/schematic/JavaStructure.*` | Java 版结构文件（.litematic / .schem / .nbt）读取 |
+| `src/schematic/JavaBlocks.*` | Java 版方块状态 → 基岩版方块（表由 `tools/gen_java_blocks.py` 生成） |
 | `src/schematic/Placement.*` | 放置、旋转、镜像、分层，以及方块朝向状态的旋转 |
 | `src/schematic/Verify.*` | 对比结构和世界：缺少、放错、方向不对、多余；液体和含水方块 |
 | `src/schematic/Materials.*` | 材料清单、方块对应的物品、潜影盒 / 组换算 |

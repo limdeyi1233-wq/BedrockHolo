@@ -1,5 +1,6 @@
 #include "nbt/Nbt.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace lamium::nbt {
@@ -30,14 +31,21 @@ constexpr int kMaxDepth = 512;
 
 class Reader {
 public:
-  explicit Reader(std::span<const std::uint8_t> data) : mData(data) {}
+  Reader(std::span<const std::uint8_t> data, Endian endian) : mData(data), mBig(endian == Endian::Big) {}
 
   template <typename T> T read() {
     need(sizeof(T));
     T v;
     std::memcpy(&v, mData.data() + mPos, sizeof(T)); // Android/x86 hosts are little-endian.
+    if (mBig) swap(&v, 1);
     mPos += sizeof(T);
     return v;
+  }
+
+  /** Reverses the bytes of each of n values when the file is big-endian (Java edition). */
+  template <typename T> static void swap(T *v, std::size_t n) {
+    auto *b = reinterpret_cast<std::uint8_t *>(v);
+    for (std::size_t i = 0; i < n; i++) std::reverse(b + i * sizeof(T), b + (i + 1) * sizeof(T));
   }
 
   std::string readString() {
@@ -100,6 +108,7 @@ public:
         need(static_cast<std::size_t>(n) * 4);
         list.ints.resize(static_cast<std::size_t>(n));
         std::memcpy(list.ints.data(), mData.data() + mPos, list.ints.size() * 4);
+        if (mBig) swap(list.ints.data(), list.ints.size());
         mPos += list.ints.size() * 4;
       } else {
         list.items.reserve(static_cast<std::size_t>(n));
@@ -124,6 +133,7 @@ public:
       need(static_cast<std::size_t>(n) * 4);
       std::vector<std::int32_t> v(static_cast<std::size_t>(n));
       std::memcpy(v.data(), mData.data() + mPos, v.size() * 4);
+      if (mBig) swap(v.data(), v.size());
       mPos += v.size() * 4;
       tag->value = std::move(v);
       break;
@@ -133,6 +143,7 @@ public:
       need(static_cast<std::size_t>(n) * 8);
       std::vector<std::int64_t> v(static_cast<std::size_t>(n));
       std::memcpy(v.data(), mData.data() + mPos, v.size() * 8);
+      if (mBig) swap(v.data(), v.size());
       mPos += v.size() * 8;
       tag->value = std::move(v);
       break;
@@ -145,6 +156,7 @@ public:
 
 private:
   std::span<const std::uint8_t> mData;
+  bool mBig = false;
   std::size_t mPos = 0;
 
   [[nodiscard]] std::size_t remaining() const { return mData.size() - mPos; }
@@ -155,8 +167,8 @@ private:
 
 } // namespace
 
-NamedRoot parse(std::span<const std::uint8_t> data) {
-  Reader r(data);
+NamedRoot parse(std::span<const std::uint8_t> data, Endian endian) {
+  Reader r(data, endian);
   auto type = static_cast<TagType>(r.read<std::uint8_t>());
   if (type != TagType::Compound) throw ParseError("root is not a compound");
   NamedRoot root;

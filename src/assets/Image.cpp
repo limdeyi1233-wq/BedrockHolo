@@ -44,8 +44,9 @@ std::optional<Image> decodeImage(std::span<const std::uint8_t> data) {
   return img;
 }
 
-std::optional<std::vector<std::uint8_t>> inflateRaw(std::span<const std::uint8_t> data, std::uint64_t expectedSize) {
-  if (expectedSize > (64u << 20) || data.size() > (64u << 20)) return std::nullopt;
+std::optional<std::vector<std::uint8_t>> inflateRaw(std::span<const std::uint8_t> data, std::uint64_t expectedSize,
+                                                    std::uint64_t maxSize) {
+  if (expectedSize > maxSize || data.size() > maxSize || expectedSize >= 0x7fffffff) return std::nullopt;
   std::vector<std::uint8_t> out(std::size_t(expectedSize) + 1);
   const int n = stbi_zlib_decode_noheader_buffer(reinterpret_cast<char *>(out.data()), int(out.size()),
                                                  reinterpret_cast<const char *>(data.data()), int(data.size()));

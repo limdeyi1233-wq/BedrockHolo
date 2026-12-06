@@ -41,6 +41,9 @@ public:
   std::vector<std::int32_t> blocks;      // primary layer, kVoid = keep whatever is there
   std::vector<std::int32_t> waterLayer;  // second layer (waterlogging), may be empty
   std::int32_t formatVersion = 0;
+  std::string javaFormat;               // "Litematica" etc. when converted from a Java edition file, else empty
+  std::vector<std::string> javaUnknown; // Java blocks with no Bedrock equivalent: left out (kept as void)
+  int javaInexact = 0;                  // Java states whose properties did not all match: closest state taken
 
   [[nodiscard]] std::size_t index(int x, int y, int z) const {
     return (std::size_t(x) * size.y + y) * size.z + z;

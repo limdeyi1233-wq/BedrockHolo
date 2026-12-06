@@ -1,6 +1,6 @@
 // BedrockHolo (formerly LitematicBE and Lamium Projection) for LeviLauncher (Android).
 //
-// Lists and reads .mcstructure files, keeps the placement settings in the
+// Lists and reads structure files (.mcstructure, and Java edition .litematic / .schem / .nbt), keeps the placement settings in the
 // Mod Menu, and draws the projection over the game using the camera read from
 // LevelRendererPlayer (game/CameraProbe). Checking placed blocks comes later.
 
@@ -37,6 +37,7 @@
 #include "render/Projection.h"
 #include "render/Shapes.h"
 #include "game/GhostGL.h"
+#include "schematic/JavaStructure.h"
 #include "schematic/McStructure.h"
 #include "schematic/Materials.h"
 #include "schematic/Names.h"
@@ -51,7 +52,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.14.0";
+constexpr const char *kVersion = "0.15.0";
 constexpr const char *kModuleId = "bedrockholo.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -264,13 +265,13 @@ private:
     return 0;
   }
 
-  /** How many .mcstructure files are under dir (stops counting at limit). */
+  /** How many structure files are under dir (stops counting at limit). */
   static int countSchematics(const std::filesystem::path &dir, int limit = 100000) {
     std::error_code ec;
     int n = 0;
     for (auto it = std::filesystem::recursive_directory_iterator(dir, ec); !ec && it != decltype(it){} && n < limit;
          it.increment(ec))
-      if (it->is_regular_file(ec) && it->path().extension() == ".mcstructure") n++;
+      if (it->is_regular_file(ec) && schematic::isStructureFile(it->path())) n++;
     return n;
   }
 
@@ -343,10 +344,8 @@ private:
     const auto root = schematicsDir();
     for (auto it = std::filesystem::recursive_directory_iterator(root, ec);
          !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-      if (!it->is_regular_file(ec)) continue;
-      auto ext = it->path().extension().string();
-      std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
-      if (ext == ".mcstructure") files.push_back(std::filesystem::relative(it->path(), root, ec).generic_string());
+      if (it->is_regular_file(ec) && schematic::isStructureFile(it->path()))
+        files.push_back(std::filesystem::relative(it->path(), root, ec).generic_string());
     }
     std::sort(files.begin(), files.end());
     std::lock_guard lock(mMutex);
@@ -453,7 +452,7 @@ private:
 
     pl::modmenu::ModuleBuilder menu(kModuleId, "BedrockHolo");
     menu.modId(mSelf.getId())
-        .description("把 .mcstructure 结构投影到世界里，照着搭建。结构文件放在：" + schematicsDir().string() +
+        .description("把结构投影到世界里，照着搭建。支持基岩版 .mcstructure，以及 Java 版的 .litematic、.schem、.nbt（自动换成基岩版方块）。结构文件放在：" + schematicsDir().string() +
                      "；材质包（.zip/.mcpack 或 png 图片）放在：" + (mSelf.getDataDir() / "textures").string())
         .defaultEnabled(true)
         .onToggle([](std::string_view, bool on) { instance().mModuleOn = on; })
@@ -698,7 +697,7 @@ private:
     } else {
       try {
         auto t0 = std::chrono::steady_clock::now();
-        auto s = std::make_shared<schematic::McStructure>(schematic::loadMcStructure(schematicsDir() / file));
+        auto s = std::make_shared<schematic::McStructure>(schematic::loadStructure(schematicsDir() / file));
         computeShell(*s, *lf);
         lf->structure = std::move(s);
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
@@ -1009,11 +1008,23 @@ private:
            lf.name + "  " + std::to_string(fp.x) + "×" + std::to_string(fp.y) + "×" + std::to_string(fp.z) + "  " +
                std::to_string(st.blockCount()) + " 个方块",
            kWhite, 24);
+      if (!st.javaFormat.empty()) {
+        std::string line = "Java 版文件（" + st.javaFormat + "），已换成基岩版方块";
+        if (!st.javaUnknown.empty()) {
+          line += "；" + std::to_string(st.javaUnknown.size()) + " 种基岩版没有，已跳过：";
+          for (std::size_t i = 0; i < st.javaUnknown.size() && i < 3; i++)
+            line += (i ? "、" : "") + schematic::displayName(st.javaUnknown[i]);
+          if (st.javaUnknown.size() > 3) line += " 等";
+        }
+        if (st.javaInexact > 0) line += "；" + std::to_string(st.javaInexact) + " 种方向/状态没完全对上，取了最接近的";
+        y += 24;
+        text(out, x, y, line, st.javaUnknown.empty() && st.javaInexact == 0 ? kGrey : kYellow, 18);
+      }
     } else {
       text(out, x, y, lf.error.empty() ? "读取中…" : "结构：" + lf.error, kRed, 24);
       if (lf.name.empty()) {
         y += 26;
-        text(out, x, y, "把 .mcstructure 放到：" + schematicsDir().string(), kGrey, 18);
+        text(out, x, y, "把 .mcstructure / .litematic / .schem / .nbt 放到：" + schematicsDir().string(), kGrey, 18);
         if (!mMigrateNote.empty()) {
           y += 22;
           text(out, x, y, mMigrateNote, kYellow, 18);

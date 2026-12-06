@@ -9,6 +9,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 add_library(lamium_core STATIC
     src/nbt/Nbt.cpp
     src/schematic/McStructure.cpp
+    src/schematic/JavaStructure.cpp
+    src/schematic/JavaBlocks.cpp
+    src/schematic/JavaBlocksData.cpp
     src/schematic/Placement.cpp
     src/schematic/Materials.cpp
     src/schematic/Names.cpp

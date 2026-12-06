@@ -1,5 +1,5 @@
-// Minimal little-endian NBT reader (Bedrock format, uncompressed), enough for
-// .mcstructure files.
+// Minimal NBT reader (uncompressed): little-endian for Bedrock .mcstructure files, big-endian for the Java
+// edition's structure files.
 #pragma once
 
 #include <cstdint>
@@ -70,7 +70,9 @@ struct NamedRoot {
   TagPtr tag;
 };
 
+enum class Endian { Little, Big };
+
 /** Parses one named root tag. Throws ParseError on malformed input. */
-NamedRoot parse(std::span<const std::uint8_t> data);
+NamedRoot parse(std::span<const std::uint8_t> data, Endian endian = Endian::Little);
 
 } // namespace lamium::nbt

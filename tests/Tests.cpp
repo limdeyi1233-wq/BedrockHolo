@@ -20,6 +20,8 @@
 #include "render/Projection.h"
 #include "render/Shapes.h"
 #include "schematic/Materials.h"
+#include "schematic/JavaBlocks.h"
+#include "schematic/JavaStructure.h"
 #include "schematic/McStructure.h"
 #include "schematic/Names.h"
 #include "schematic/PaletteIndex.h"
@@ -692,6 +694,66 @@ static void testSampleFile(const char *dir) {
   CHECK(total == s.blockCount());
 }
 
+static void testJavaBlocks() {
+  using schematic::javaToBedrock;
+  using schematic::parseJavaState;
+  auto j = parseJavaState("minecraft:oak_stairs[facing=east,half=top,shape=straight,waterlogged=true]");
+  CHECK(j.name == "minecraft:oak_stairs" && j.props.size() == 4 && j.props.at("half") == "top");
+  auto c = javaToBedrock(j);
+  CHECK(c && c->exact && c->waterlogged && c->block.name == "minecraft:oak_stairs");
+  CHECK(c && std::get<std::int32_t>(c->block.states.at("upside_down_bit")) == 1);
+  CHECK(c && std::get<std::int32_t>(c->block.states.at("weirdo_direction")) == 0);
+  // Powered repeaters are another block in Bedrock; delays count from 0.
+  c = javaToBedrock(parseJavaState("repeater[delay=2,facing=north,locked=false,powered=true]"));
+  CHECK(c && c->block.name == "minecraft:powered_repeater");
+  CHECK(c && std::get<std::int32_t>(c->block.states.at("repeater_delay")) == 1);
+  CHECK(c && std::get<std::string>(c->block.states.at("minecraft:cardinal_direction")) == "north");
+  // Missing properties: the closest state, marked as not exact.
+  c = javaToBedrock(parseJavaState("minecraft:oak_stairs[facing=west]"));
+  CHECK(c && !c->exact && c->block.name == "minecraft:oak_stairs");
+  // Old names, always-wet plants, water itself, unknown blocks.
+  c = javaToBedrock(parseJavaState("minecraft:grass"));
+  CHECK(c && c->block.name == "minecraft:short_grass");
+  c = javaToBedrock(parseJavaState("minecraft:kelp[age=3]"));
+  CHECK(c && c->waterlogged);
+  c = javaToBedrock(parseJavaState("minecraft:water[level=0]"));
+  CHECK(c && c->block.name == "minecraft:water" && !c->waterlogged);
+  c = javaToBedrock(parseJavaState("minecraft:cave_air"));
+  CHECK(c && c->block.isAir());
+  CHECK(!javaToBedrock(parseJavaState("somemod:machine")));
+}
+
+static void testJavaFiles(const char *dir) {
+  for (const char *name : {"java_test.litematic", "java_test.schem", "java_test.nbt"}) {
+    std::printf("  %s\n", name);
+    const auto s = schematic::loadStructure(std::string(dir) + "/" + name);
+    CHECK(!s.javaFormat.empty());
+    CHECK(s.size.x == 5 && s.size.y == 2 && s.size.z == 3);
+    auto nameAt = [&](int x, int y, int z) {
+      const auto i = s.at(x, y, z);
+      return i < 0 ? std::string("void") : s.palette[std::size_t(i)].name;
+    };
+    for (int x = 0; x < 5; x++)
+      for (int z = 0; z < 3; z++) CHECK(nameAt(x, 0, z) == "minecraft:stone");
+    CHECK(nameAt(1, 1, 0) == "minecraft:oak_stairs");
+    CHECK(std::get<std::int32_t>(s.palette[std::size_t(s.at(1, 1, 0))].states.at("weirdo_direction")) == 0);
+    CHECK(nameAt(2, 1, 1) == "minecraft:oak_slab");
+    CHECK(s.extraAt(2, 1, 1) >= 0 && s.palette[std::size_t(s.extraAt(2, 1, 1))].name == "minecraft:water");
+    CHECK(s.extraAt(1, 1, 0) < 0);
+    CHECK(nameAt(1, 1, 1) == "minecraft:dirt");
+    CHECK(nameAt(3, 1, 2) == "void"); // no Bedrock block: left out and reported
+    CHECK(s.javaUnknown.size() == 1 && s.javaUnknown[0] == "somemod:machine");
+    CHECK(nameAt(4, 1, 2) == "minecraft:glass");
+    // Air cells: written as air by Litematica and WorldEdit; left out (kept as they are) by the structure block.
+    CHECK(nameAt(0, 1, 0) == (std::string(name).ends_with(".nbt") ? "void" : "minecraft:air"));
+    CHECK(s.blockCount() == 15 + 4);
+  }
+  CHECK(schematic::isStructureFile("a/b.LITEMATIC") && schematic::isStructureFile("x.schem") &&
+        schematic::isStructureFile("x.nbt") && !schematic::isStructureFile("x.txt"));
+  std::vector<std::uint8_t> plain{10, 0, 0, 0};
+  CHECK(schematic::gunzipIfNeeded(plain) == plain);
+}
+
 void testPaletteIndex() {
   using schematic::BlockSpec;
   using schematic::StateMap;
@@ -882,8 +944,10 @@ int main(int argc, char **argv) {
   if (argc > 1) {
     testSampleFile(argv[1]);
     testZip(argv[1]);
+    testJavaFiles(argv[1]);
   }
   testCameraScan();
+  testJavaBlocks();
   testMaterials();
   testPaletteIndex();
   testHeldItem();

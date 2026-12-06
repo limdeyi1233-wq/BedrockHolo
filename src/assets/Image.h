@@ -16,8 +16,9 @@ struct Image {
 /** Decodes a PNG or TGA file into RGBA; nullopt on failure. */
 std::optional<Image> decodeImage(std::span<const std::uint8_t> data);
 
-/** Inflates raw deflate data (zip method 8). */
-std::optional<std::vector<std::uint8_t>> inflateRaw(std::span<const std::uint8_t> data, std::uint64_t expectedSize);
+/** Inflates raw deflate data (zip method 8); refuses more than maxSize bytes in or out. */
+std::optional<std::vector<std::uint8_t>> inflateRaw(std::span<const std::uint8_t> data, std::uint64_t expectedSize,
+                                                    std::uint64_t maxSize = 64u << 20);
 
 /** The top square of a texture (animated textures are vertical strips), scaled up without smoothing. */
 Image iconFrom(const Image &texture, int size);
