@@ -367,6 +367,65 @@ void edgeFrame(const ReadableMap &map, const float *pos) {
   gGrid = g;
 }
 
+struct AirTrack {
+  bool air = false;
+  double startY = 0, lastY = 0;
+  std::int64_t lastMs = 0, since = 0;
+  double maxVy = 0;
+};
+AirTrack gAir;
+std::atomic_int gFlightWant{-1};
+std::atomic_int gFlightState{-1}; // -1 not read, 0 ground, 1 air, 2 in water / climbing
+std::atomic<std::int64_t> gFlightAt{0};
+
+/** Liquids and climbables: in them the player is off the ground without flying. */
+bool slowsFall(const BlockInfo *b) {
+  if (!b) return false;
+  const std::string_view n = b->name;
+  for (const auto part : {"water", "lava", "ladder", "vine", "scaffolding", "bubble_column", "powder_snow", "web"})
+    if (n.find(part) != std::string_view::npos) return true;
+  return false;
+}
+
+void airFrame(const ReadableMap &map, const float *pos) {
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count();
+  const double x = pos[0], y = pos[1], z = pos[2], feet = y - 1.62;
+  const auto at = [&](double px, int py, double pz) {
+    return infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(int(std::floor(px)), py, int(std::floor(pz)))));
+  };
+  const int ly = int(std::floor(feet - 0.05)); // the layer the feet stand on
+  constexpr double kHalf = 0.3;
+  bool ground = false;
+  for (const double dx : {-kHalf, kHalf})
+    for (const double dz : {-kHalf, kHalf})
+      if (const auto *i = at(x + dx, ly, z + dz); i && blockKind(i) != 0) ground = true;
+  const bool special = slowsFall(at(x, int(std::floor(feet + 0.1)), z)) || slowsFall(at(x, int(std::floor(y - 0.5)), z)) ||
+                       slowsFall(at(x, ly, z));
+  const double dt = double(ms - gAir.lastMs) / 1000.0;
+  const double vy = dt > 0.001 && dt < 0.5 ? (y - gAir.lastY) / dt : 0.0;
+  gAir.lastY = y;
+  gAir.lastMs = ms;
+  if (ground || special) {
+    if (gAir.air) gAir.since = ms;
+    gAir.air = false;
+  } else if (!gAir.air) {
+    gAir.air = true;
+    gAir.since = ms;
+    gAir.startY = y;
+    gAir.maxVy = 0;
+  }
+  if (gAir.air) gAir.maxVy = std::max(gAir.maxVy, vy);
+  int want = -1;
+  if (special) want = -1;
+  else if (gAir.air && ((gAir.maxVy >= 3.0 && ms - gAir.since >= 80) || gAir.startY - y >= 2.0)) want = 1;
+  else if (!gAir.air && ms - gAir.since >= 250) want = 0;
+  gFlightWant = want;
+  gFlightState = special ? 2 : gAir.air ? 1 : 0;
+  gFlightAt = ms;
+}
+
 /** The power of a redstone dust (its redstone_signal state); -1 for anything else. */
 std::pair<int, float> powerOf(const BlockInfo *b) {
   if (!b) return {-1, 0};
@@ -570,6 +629,27 @@ SupportGrid supportGrid() {
   return gGrid;
 }
 
+namespace {
+bool flightFresh() {
+  const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                      std::chrono::steady_clock::now().time_since_epoch())
+                      .count();
+  return ms - gFlightAt.load() < 300;
+}
+} // namespace
+
+int flightWant() { return flightFresh() ? gFlightWant.load() : -1; }
+
+std::string flightState() {
+  if (!flightFresh()) return "";
+  switch (gFlightState.load()) {
+  case 0: return "地面";
+  case 1: return "空中";
+  case 2: return "水里或梯子";
+  default: return "";
+  }
+}
+
 void setHudReads(bool on) {
   gHudOn = on;
   if (!on) {
@@ -711,6 +791,7 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
   surfaceFrame(map, cameraPos);
   hudFrame(map, cameraPos, cameraForward, moduleLo, moduleHi);
   edgeFrame(map, cameraPos);
+  airFrame(map, cameraPos);
 
   if (!gPending) gPending = std::make_shared<BlockSnapshot>();
   if (!gPendingExtra) gPendingExtra = std::make_shared<BlockSnapshot>();

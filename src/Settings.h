@@ -61,6 +61,7 @@ struct Settings {
   bool toolGuard = false;      // a nearly broken tool leaves the hand (single player)
   int toolGuardLeft = 3;       // ... at this much durability left
   bool autoElytra = false;     // a fresh elytra on when the worn one is about to break
+  bool elytraFlight = false;   // elytra on for a jump or fall, chestplate back on the ground
   int autoElytraDurability = 10; // ... at this much left (0: put one on whenever the chest isn't an elytra)
   bool containerPreview = false; // what the chest / furnace under the crosshair holds (single player)
   bool shulkerTip = true;      // shulker box tooltips list everything inside
