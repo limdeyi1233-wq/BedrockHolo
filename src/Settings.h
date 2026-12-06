@@ -65,6 +65,16 @@ struct Settings {
   bool containerPreview = false; // what the chest / furnace under the crosshair holds (single player)
   bool shulkerTip = true;      // shulker box tooltips list everything inside
   bool restock = false;       // refill the hand from the inventory when its stack runs out (single player)
+  // 灵魂出窍（/fc）
+  bool soul = true;            // take /fc (off: /fc goes to the server as usual)
+  float soulSpeed = 8;         // blocks per second (also /fc speed N)
+  int soulMaxDistance = 64;    // how far from the body
+  bool soulRestoreLook = true; // look where you looked before, once back
+  bool soulFlyBack = true;     // fly back to the body (off: jump back at once)
+  bool soulSeeBody = true;     // see the body in first person while out
+  bool soulHideHand = true;    // no hand while out
+  bool soulHideHud = false;    // no HUD at all while out
+  bool soulLeaveOnHit = true;  // back to the body when it is hit
   bool showExtra = false;   // mark blocks where the structure wants air (often just terrain)
   // Automatic placing (single-player / worlds hosted on this device).
   bool autoSelect = false;  // C: hold the item for the missing block under the crosshair

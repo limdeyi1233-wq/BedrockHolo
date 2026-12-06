@@ -46,6 +46,7 @@
 #include "game/InputAssist.h"
 #include "game/ShulkerTip.h"
 #include "game/NightVision.h"
+#include "game/SoulFreecam.h"
 #include "schematic/JavaStructure.h"
 #include "schematic/McStructure.h"
 #include "schematic/Materials.h"
@@ -61,7 +62,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.34.1";
+constexpr const char *kVersion = "0.35.0";
 constexpr const char *kModuleId = "bedrockholo.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1043,6 +1044,21 @@ private:
          "准星对着箱子、木桶、熔炉、漏斗、潜影盒等容器时，在屏幕上直接显示里面装的东西（熔炉分别显示要烧的、燃料和烧好的）。不穿墙，要在够得着的距离内。单人或本机开的世界"},
         {"assist", "查看容器", "shulkerTip", "潜影盒显示全部内容", ConfigType::Toggle, b(s.shulkerTip), "", "",
          "在背包里看潜影盒的说明时，列出里面所有东西（同种合并、按数量排）和总数，不再只显示前 5 种。联机也能用"},
+        {"soul", "灵魂出窍", "soul", "灵魂出窍（/fc）", ConfigType::Toggle, b(s.soul), "", "",
+         "在聊天里输 /fc：视角离开身体自由飞，身体留在原地；再输 /fc 飞回身体。摇杆移动、跳上升、潜行下降、滑屏转视角，往前推时按疾跑 ×2。/fc speed 数字 改速度。出窍时身体不会挖、放、打。只支持 1.26.20，版本不对时不启用。关掉时 /fc 照常发给服务器"},
+        {"soul", "灵魂出窍", "soulSpeed", "飞行速度（格/秒）", ConfigType::SliderFloat, std::to_string(s.soulSpeed), "1",
+         "100", ""},
+        {"soul", "灵魂出窍", "soulMaxDistance", "最远距离（格）", ConfigType::SliderInt, std::to_string(s.soulMaxDistance),
+         "8", "256", "离身体超过这么远就拉回来"},
+        {"soul", "回到身体", "soulFlyBack", "飞回去", ConfigType::Toggle, b(s.soulFlyBack), "", "",
+         "关掉就瞬间回到身体"},
+        {"soul", "回到身体", "soulRestoreLook", "恢复出窍前的朝向", ConfigType::Toggle, b(s.soulRestoreLook), "", "", ""},
+        {"soul", "回到身体", "soulLeaveOnHit", "身体被打时自动回来", ConfigType::Toggle, b(s.soulLeaveOnHit), "", "",
+         "身体死了、换了维度时总是会自动回来"},
+        {"soul", "飞行时", "soulSeeBody", "第一人称也能看到自己的身体", ConfigType::Toggle, b(s.soulSeeBody), "", "", ""},
+        {"soul", "飞行时", "soulHideHand", "隐藏手", ConfigType::Toggle, b(s.soulHideHand), "", "", ""},
+        {"soul", "飞行时", "soulHideHud", "隐藏整个界面", ConfigType::Toggle, b(s.soulHideHud), "", "",
+         "手机上可能连聊天按钮也藏起来，要回来时得先关掉这个"},
         {"align", "调试", "debugText", "显示调试信息", ConfigType::Toggle, b(s.debugText), "", "", ""},
         {"align", "调试", "dump", "导出调试数据", ConfigType::Button, "", "", "", "发给开发者"},
         {"align", "调试", "dumpToggle", "按钮没反应时：拨一下这个开关也会导出", ConfigType::Toggle, "false", "", "", ""},
@@ -1120,11 +1136,12 @@ private:
         .category("hud", "信息 HUD", "坐标、朝向、速度、准星方块、亮度、帧率等，联机也能用")
         .category("assist", "视觉", "夜视、区块边界、红石能量、容器和潜影盒内容")
         .category("player", "玩家", "移动、自动点击、挖掘、物品：替你按键、换工具、补货、换鞘翅")
+        .category("soul", "灵魂出窍", "/fc 让视角离开身体自由飞（自由视角），身体留在原地")
         .category("align", "设置与调试", "方块名称语言、投影和画面对不齐时的调整、调试信息")
         .defaultCategory("place");
     { // the tabs' order, each tab's sections together (older launchers list the items in this order)
       static constexpr std::string_view kTabs[] = {"place", "layer", "view", "build", "shape",
-                                                   "wp",    "hud",   "assist", "player", "align"};
+                                                   "wp",    "hud",   "assist", "player", "soul",  "align"};
       const auto tab = [](std::string_view c) {
         for (std::size_t i = 0; i < std::size(kTabs); i++)
           if (c == kTabs[i]) return i;
@@ -1453,6 +1470,24 @@ private:
       mSettings.fovHorizontal = parseBool(value);
     } else if (key == "flipForward") {
       mSettings.flipForward = parseBool(value);
+    } else if (key == "soul") {
+      mSettings.soul = parseBool(value);
+    } else if (key == "soulSpeed") {
+      mSettings.soulSpeed = std::clamp(float(std::atof(std::string(value).c_str())), 1.0f, 100.0f);
+    } else if (key == "soulMaxDistance") {
+      if (auto v = parseInt(value)) mSettings.soulMaxDistance = std::clamp(*v, 8, 256);
+    } else if (key == "soulFlyBack") {
+      mSettings.soulFlyBack = parseBool(value);
+    } else if (key == "soulRestoreLook") {
+      mSettings.soulRestoreLook = parseBool(value);
+    } else if (key == "soulLeaveOnHit") {
+      mSettings.soulLeaveOnHit = parseBool(value);
+    } else if (key == "soulSeeBody") {
+      mSettings.soulSeeBody = parseBool(value);
+    } else if (key == "soulHideHand") {
+      mSettings.soulHideHand = parseBool(value);
+    } else if (key == "soulHideHud") {
+      mSettings.soulHideHud = parseBool(value);
     } else if (key == "debugText") {
       mSettings.debugText = parseBool(value);
     } else if (key == "fovSource") {
@@ -1655,7 +1690,7 @@ private:
     auto nextGlInstall = steady_clock::now();
     auto nextNightInstall = steady_clock::now();
     auto nextInputInstall = steady_clock::now();
-    bool inputDone = false, shulkerDone = false;
+    bool inputDone = false, shulkerDone = false, soulDone = false;
     auto nextShulkerInstall = steady_clock::now() + seconds(5);
     std::string inputNoted;
     auto nextHotReload = steady_clock::now() + seconds(2);
@@ -1677,6 +1712,20 @@ private:
         nextServerInstall = steady_clock::now() + seconds(3);
       }
       if (serverDone) game::server::workerUpdate();
+      // 灵魂出窍：在服务端挂好以后再装（它改 SurvivalMode 的 vtable 槽，服务端是顺着这些槽找挖方块函数的）
+      if (!soulDone && (serverDone || steady_clock::now() - start > seconds(30))) {
+        bool want;
+        {
+          std::lock_guard lock(mMutex);
+          want = mSettings.soul;
+        }
+        if (want) {
+          std::string status;
+          soulDone = game::soulcam::install(status);
+          mSelf.getLogger().info("Soul: {}", status);
+          if (status.find("没有启用") != std::string::npos || status.find("删掉") != std::string::npos) notice(status);
+        }
+      }
       if (hooked && !nightDone && steady_clock::now() >= nextNightInstall) {
         bool want;
         {
@@ -1809,6 +1858,15 @@ private:
         game::server::setContainerPreview(s.containerPreview);
         game::server::setNoBreakCooldown(s.noBreakCooldown);
         game::server::setAutoElytra(s.autoElytra, s.autoElytraDurability);
+        if (const auto v = game::soulcam::takeSpeedChange()) { // /fc speed N: kept, and shown in the menu
+          s.soulSpeed = *v;
+          std::lock_guard lock(mMutex);
+          mSettings.soulSpeed = *v;
+          saveSettings(settingsFile(), mSettings);
+          mMenuDirty = true;
+        }
+        game::soulcam::set({s.soul, s.soulSpeed, float(s.soulMaxDistance), s.soulRestoreLook, s.soulFlyBack,
+                            s.soulSeeBody, s.soulHideHand, s.soulHideHud, s.soulLeaveOnHit});
         game::shulkertip::set(s.shulkerTip, s.chineseNames);
         if (auto note = game::server::takeToolNote()) notice(*note);
         if (auto r = game::server::takeRestocked())
@@ -1840,6 +1898,7 @@ private:
         game::server::setContainerPreview(false);
         game::server::setNoBreakCooldown(false);
         game::server::setAutoElytra(false, 10);
+        game::soulcam::set({.enabled = false});
         game::server::setRestock(false);
         game::setPowerScan(false, 0, 0);
         game::setSurfaceScan(false, 0);
@@ -1951,6 +2010,10 @@ private:
     verify(s, lf, cam);
     planAutoPlace(s, lf, cam);
     updateGhostScene(s, lf, s.gl3d && cam.valid, W, H);
+    if (const auto soulLine = game::soulcam::statusLine(); !soulLine.empty()) {
+      y += 26;
+      text(out, x, y, soulLine, kCyan, 22);
+    }
     if (s.printer || s.autoSelect || mPasteShown || s.debugText) {
       for (const auto &l : game::server::statusLines()) {
         y += 22;
@@ -1967,6 +2030,10 @@ private:
       if (s.autoElytra) {
         y += 22;
         text(out, x, y, game::server::elytraStatus(), kGreen, 18);
+      }
+      if (s.soul && s.debugText) {
+        y += 22;
+        text(out, x, y, game::soulcam::debugLine(), kGreen, 18);
       }
       if (s.shulkerTip) {
         y += 22;

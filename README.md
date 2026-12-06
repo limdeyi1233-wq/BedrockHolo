@@ -4,9 +4,9 @@
 
 思路来自 [Lamium](https://github.com/amatouhake/Lamium) 的“设计图”功能。本仓库是独立实现，没有复制 Lamium 的代码。
 
-## 功能（0.34.1）
+## 功能（0.35.0）
 
-模组菜单按下面 10 页分类，顺序和菜单一致（旧版启动器显示成按同样顺序分组的列表）。
+模组菜单按下面 11 页分类，顺序和菜单一致（旧版启动器显示成按同样顺序分组的列表）。
 「单人」= 只能在单人世界或本机开的世界里用；「联机」= 在别人的服务器上也能用。
 
 ### 投影（照着结构搭建）
@@ -61,6 +61,18 @@
   - 自动补货：手里这一组方块用完（或者工具坏了），自动从背包拿同样的一组到手上
   - 鞘翅自动切换：穿着的鞘翅剩余耐久 ≤ 设定值（0~1000，默认 10）时，换上背包里耐久最多的另一件鞘翅；设成 0 时只要胸甲位置不是鞘翅就换上。开关会记住，进入世界时就是上次的状态
 
+### 灵魂出窍（自由视角）
+
+原来单独的「灵魂出窍」模组（0.8.1）已经合并进来，菜单里是单独一页。**装了这一版以后请在 LeviLauncher 里删掉单独的「灵魂出窍」**，两个一起装时内置的不会启用，左上角会提醒。
+
+- 在聊天里输 `/fc`：视角离开身体自由飞，身体留在原地；再输 `/fc` 平滑飞回身体（飞回途中再输一次可以接着飞）。`/fc` 不会发给服务器
+- 像旁观者一样操作：摇杆移动、跳上升、潜行下降、滑屏转视角；往前推时按疾跑速度 ×2
+- `/fc speed 数字`（1~100）改速度，会记到菜单里；最远离身体多少格可调
+- 回来时恢复出窍前的朝向；可以选瞬间回去
+- 飞行时第一人称也能看见自己的身体，可以隐藏手 / 整个界面
+- 出窍时身体不会挖、放、打、用东西；身体被打（可关）、死亡、换维度时自动回到身体
+- 只支持 1.26.20（核对游戏库的 build-id），版本对不上时一个钩子都不装。用到的游戏接口和推导见 `docs/灵魂出窍.md`
+
 ### 设置与调试
 
 - **通用**：方块和物品名称用中文（材料清单、准星方块、补货提示等）
@@ -70,7 +82,7 @@
 ## 安装
 
 1. 安装 LeviLauncher 安卓版，并用它装好基岩版（需要 Google Play 正版）。
-2. 下载安装包 **[bedrockholo-0.34.1.levipack](https://github.com/limdeyi1233-wq/BedrockHolo/raw/claude/dreamy-ritchie-jig1ds/download/bedrockholo-0.34.1.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
+2. 下载安装包 **[bedrockholo-0.35.0.levipack](https://github.com/limdeyi1233-wq/BedrockHolo/raw/claude/dreamy-ritchie-jig1ds/download/bedrockholo-0.35.0.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
    仅支持 Minecraft 基岩版 1.26.66，安卓 64 位手机。
 3. 启动游戏，打开模组菜单，找到“BedrockHolo”。
 
@@ -130,6 +142,7 @@ cmake -S . -B build-host -G Ninja && cmake --build build-host && ./build-host/la
 | `src/game/ServerBridge.*` | 服务端：放方块、背包、打印机、粘贴、自动拿方块 |
 | `src/game/GhostGL.*` | 用 OpenGL ES 把材质方块画进游戏画面 |
 | `src/game/ItemNbt.*` | 读取潜影盒里的物品 |
+| `src/game/SoulFreecam.*`、`src/game/SoulLogic.h` | 灵魂出窍（/fc 自由视角） |
 | `src/game/Textures.*`、`src/assets/` | 原版和导入材质包的方块贴图（zip / mcpack / png） |
 | `src/LamiumMod.cpp` | 模组入口：模组菜单、文件列表、屏幕绘制 |
 | `tests/Tests.cpp` | 电脑上跑的单元测试 |

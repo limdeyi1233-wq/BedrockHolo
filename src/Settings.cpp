@@ -59,6 +59,15 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.autoElytra = j.value("autoElytraDefault", s.autoElytra);
   s.autoElytraDurability = std::clamp(j.value("autoElytraDurability", s.autoElytraDurability), 0, 1000);
   s.containerPreview = j.value("containerPreview", s.containerPreview);
+  s.soul = j.value("soul", s.soul);
+  s.soulSpeed = std::clamp(j.value("soulSpeed", s.soulSpeed), 1.0f, 100.0f);
+  s.soulMaxDistance = std::clamp(j.value("soulMaxDistance", s.soulMaxDistance), 8, 256);
+  s.soulRestoreLook = j.value("soulRestoreLook", s.soulRestoreLook);
+  s.soulFlyBack = j.value("soulFlyBack", s.soulFlyBack);
+  s.soulSeeBody = j.value("soulSeeBody", s.soulSeeBody);
+  s.soulHideHand = j.value("soulHideHand", s.soulHideHand);
+  s.soulHideHud = j.value("soulHideHud", s.soulHideHud);
+  s.soulLeaveOnHit = j.value("soulLeaveOnHit", s.soulLeaveOnHit);
   s.shulkerTip = j.value("shulkerTip", s.shulkerTip);
   s.infoHud = j.value("infoHud", s.infoHud);
   s.hudCorner = std::clamp(j.value("hudCorner", s.hudCorner), 0, 2);
@@ -141,6 +150,15 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"autoElytraDefault", s.autoElytra},
       {"autoElytraDurability", s.autoElytraDurability},
       {"containerPreview", s.containerPreview},
+      {"soul", s.soul},
+      {"soulSpeed", s.soulSpeed},
+      {"soulMaxDistance", s.soulMaxDistance},
+      {"soulRestoreLook", s.soulRestoreLook},
+      {"soulFlyBack", s.soulFlyBack},
+      {"soulSeeBody", s.soulSeeBody},
+      {"soulHideHand", s.soulHideHand},
+      {"soulHideHud", s.soulHideHud},
+      {"soulLeaveOnHit", s.soulLeaveOnHit},
       {"shulkerTip", s.shulkerTip},
       {"infoHud", s.infoHud},
       {"hudCorner", s.hudCorner},

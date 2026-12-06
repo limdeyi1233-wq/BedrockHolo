@@ -74,6 +74,7 @@ add_library(bedrockholo SHARED
     src/game/ShulkerTip.cpp
     src/game/GhostGL.cpp
     src/game/NightVision.cpp
+    src/game/SoulFreecam.cpp
     src/game/Textures.cpp)
 target_include_directories(bedrockholo PRIVATE src "${PRELOADER_ANDROID_ROOT}/include")
 target_link_libraries(bedrockholo PRIVATE lamium_core preloader nlohmann_json::nlohmann_json fmt::fmt ${LOG_LIB} EGL GLESv3)

@@ -1,0 +1,34 @@
+// 灵魂出窍（自由视角），并入自 SoulFreecam 0.8.1：/fc 让视角离开身体自由飞，身体留在原地。
+// 只用逆向确认过的 1.26.20 接口（build-id 核对不上就一个 hook 都不装），推导见 docs/灵魂出窍.md。
+#pragma once
+
+#include <optional>
+#include <string>
+
+namespace lamium::game::soulcam {
+
+struct Options {
+  bool enabled = true;      // 拦 /fc；关掉时 /fc 照常发给服务器，在外面的灵魂飞回来
+  float speed = 8;          // 格/秒
+  float maxDistance = 64;   // 离身体最远多少格
+  bool restoreLook = true;  // 回来时恢复出窍前的朝向
+  bool flyBack = true;      // 回来时飞回去（否则瞬间回去）
+  bool seeBody = true;      // 第一人称也看得见自己的身体
+  bool hideHand = true;     // 飞行时隐藏手
+  bool hideHud = false;     // 飞行时隐藏整个界面
+  bool leaveOnHit = true;   // 身体被打时自动回来
+};
+
+/** 装 hook；做完（或确定装不了）返回 true。status 是给日志看的。 */
+bool install(std::string &status);
+void set(const Options &o);
+/** 灵魂在外面（含飞回途中）。 */
+bool out();
+/** 给左上角面板的一行：在外面时的状态，或最近 3 秒的提示；没有时为空。 */
+std::string statusLine();
+/** 调试信息：各个 hook 装上没有、计数。 */
+std::string debugLine();
+/** /fc speed N 改过的速度（取一次就清掉）。 */
+std::optional<float> takeSpeedChange();
+
+} // namespace lamium::game::soulcam
