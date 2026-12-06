@@ -249,11 +249,6 @@ bool continueDestroyDetour(void *gameMode, const void *pos, std::uint8_t face, c
 bool gAutoElytra = false;
 int gElytraLeft = 10;
 GameDeleteFn gGameDelete = nullptr;
-bool gFlight = false;            // elytra on for a jump or fall, chestplate back on the ground
-int gFlightWant = -1;            // from the client's blocks: 1 elytra, 0 chestplate, -1 leave
-int gFlightSlot = -1;            // the inventory slot the chestplate went to
-std::uint64_t gFlightNext = 0;   // no swap before this tick
-std::string gFlightSeen;
 std::string gElytraSeen;         // what the last check saw (for the overlay)
 std::uint64_t gElytraChecks = 0; // checks done
 // Container preview
@@ -1229,61 +1224,15 @@ void wearOnChest(std::uintptr_t chest, InvSlot &slot) {
     virtualFn<SendArmorFn>(S.player, kSlotSendArmor)(S.player, 1u << 1); // as setArmor does
 }
 
-/** How good a chestplate is (higher better), -1 for anything else. */
-int chestplateRank(const std::string &n) {
-  if (!endsWith(n, "_chestplate")) return -1;
-  static constexpr std::string_view kOrder[] = {"leather", "golden", "chainmail", "copper", "iron", "diamond", "netherite"};
-  for (int i = 0; i < int(std::size(kOrder)); i++)
-    if (n.find(kOrder[i]) != std::string::npos) return i + 1;
-  return 0;
-}
-
-/** Server thread, each tick while on: the elytra on after a jump or a fall, the chestplate back on the ground. */
-void runFlight(int want) {
-  if (want < 0 || S.ticks < gFlightNext) return;
-  std::string chestItem, seen;
-  const auto chest = chestStack(chestItem, seen);
-  const bool wearing = chestItem == "minecraft:elytra";
-  if ((want == 1) == wearing) return;
-  auto inv = readInventory();
-  if (inv.empty()) return;
-  int pick = -1;
-  std::string note;
-  if (want == 1) { // the freshest elytra that still flies
-    int bestLeft = 1;
-    for (int i = 0; i < kInventorySlots; i++)
-      if (inv[std::size_t(i)].item == "minecraft:elytra")
-        if (const int l = durabilityLeft(inv[std::size_t(i)].stack); l > bestLeft) pick = i, bestLeft = l;
-    note = pick >= 0 ? "起跳：换上鞘翅（剩 " + std::to_string(bestLeft) + "）" : "起跳：背包里没有能飞的鞘翅";
-  } else { // the chestplate taken off, else the best one
-    if (gFlightSlot >= 0 && gFlightSlot < kInventorySlots && chestplateRank(inv[std::size_t(gFlightSlot)].item) >= 0)
-      pick = gFlightSlot;
-    else
-      for (int i = 0, best = -1; i < kInventorySlots; i++)
-        if (const int r = chestplateRank(inv[std::size_t(i)].item); r > best) pick = i, best = r;
-    note = pick >= 0 ? "落地：换回胸甲" : "落地：背包里没有胸甲";
-  }
-  gFlightNext = S.ticks + 2;
-  if (pick >= 0) {
-    if (!chest && want == 0) return; // can't happen: an elytra is worn
-    wearOnChest(chest, inv[std::size_t(pick)]);
-    gFlightSlot = want == 1 && !chestItem.empty() ? pick : -1;
-  } else {
-    gFlightNext = S.ticks + 40; // don't look again every tick
-  }
-  std::lock_guard lock(gMutex);
-  gFlightSeen = note;
-}
-
 /** Server thread, every half second: a fresh elytra on when the worn one is worn out (or, at 0, when none is on). */
-void runAutoElytra(int threshold, bool flight) {
+void runAutoElytra(int threshold) {
   std::string chestItem, seen;
   const auto chest = chestStack(chestItem, seen);
   const bool wearing = chestItem == "minecraft:elytra";
   int maxDamage = 0;
   const int left = wearing ? durabilityLeft(chest, &maxDamage) : -1;
   const int keep = std::max(threshold, 1); // an elytra at 1 durability no longer flies
-  const bool need = wearing ? left >= 0 && left <= keep : threshold == 0 && !flight;
+  const bool need = wearing ? left >= 0 && left <= keep : threshold == 0;
   auto inv = readInventory();
   int best = -1, bestLeft = keep, spare = 0;
   for (int i = 0; i < kInventorySlots && !inv.empty(); i++)
@@ -1303,7 +1252,6 @@ void runAutoElytra(int threshold, bool flight) {
   }
   if (!need || best < 0) return;
   wearOnChest(chest, inv[std::size_t(best)]);
-  if (!wearing && !chestItem.empty() && gFlightSlot < 0) gFlightSlot = best;
   const std::string note = wearing ? "鞘翅快坏了（剩 " + std::to_string(left) + "），换上新的（剩 " + std::to_string(bestLeft) + "）"
                  : "穿上鞘翅（剩 " + std::to_string(bestLeft) + "）";
   std::lock_guard lock(gMutex);
@@ -1421,8 +1369,8 @@ void serverTick(void *self) {
   std::shared_ptr<const std::vector<PrintOp>> plan;
   std::shared_ptr<const std::unordered_set<std::uintptr_t>> replaceable, rails;
   std::uint64_t pasteGen;
-  bool stop, printerOn, autoSelect, restock, toolGuard, preview, autoElytra, flight;
-  int rate, guardLeft, elytraLeft, flightWant;
+  bool stop, printerOn, autoSelect, restock, toolGuard, preview, autoElytra;
+  int rate, guardLeft, elytraLeft;
   std::shared_ptr<const schematic::PaletteIndex> pal;
   std::string wanted;
   {
@@ -1443,8 +1391,6 @@ void serverTick(void *self) {
     preview = gPreview;
     autoElytra = gAutoElytra;
     elytraLeft = gElytraLeft;
-    flight = gFlight;
-    flightWant = gFlightWant;
     pal = gPalette;
   }
   if ((gNoCooldown.load(std::memory_order_relaxed) || gDefaultDelay.load() > 0) && S.gameModeOff) {
@@ -1455,7 +1401,6 @@ void serverTick(void *self) {
     }
   }
   const bool elytraReady = S.inventory && gCode.items && gCode.sendInventory && gCode.equipment;
-  if (flight && elytraReady && !creative()) runFlight(flightWant);
   if (autoElytra && S.ticks % 10 == 5) {
     if (!elytraReady) {
       std::lock_guard lock(gMutex);
@@ -1465,7 +1410,7 @@ void serverTick(void *self) {
       std::lock_guard lock(gMutex);
       gElytraSeen = "创造模式不换";
     } else {
-      runAutoElytra(elytraLeft, flight);
+      runAutoElytra(elytraLeft);
     }
   }
   HandInfo hand;
@@ -1903,21 +1848,6 @@ void setAutoElytra(bool on, int durability) {
   std::lock_guard lock(gMutex);
   gAutoElytra = on;
   gElytraLeft = durability;
-}
-
-void setElytraFlight(bool on, int want) {
-  std::lock_guard lock(gMutex);
-  gFlight = on;
-  gFlightWant = on ? want : -1;
-}
-
-std::string flightStatus() {
-  std::lock_guard lock(gMutex);
-  if (!gInstallDone || !gCode.playerVt) return gInstallStatus;
-  if (!gCode.equipment || !gCode.items) return "读装备的函数和预期不一致，不可用";
-  if (gLastTick == Clock::time_point{} || Clock::now() - gLastTick > std::chrono::seconds(2))
-    return "只能在单人世界或本机开的世界里用";
-  return gFlightSeen.empty() ? std::string("还没换过") : "上次：" + gFlightSeen;
 }
 
 std::string elytraStatus() {

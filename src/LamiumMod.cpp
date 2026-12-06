@@ -61,7 +61,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.33.4";
+constexpr const char *kVersion = "0.34.0";
 constexpr const char *kModuleId = "bedrockholo.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1031,8 +1031,6 @@ private:
          "手上的工具耐久快用完时自动换掉，免得把它用坏：先换同样的新工具，其次空格子，再其次不掉耐久的东西；快捷栏都满了就放回背包。单人或本机开的世界"},
         {"player", "工具", "toolGuardLeft", "剩多少耐久时换掉", ConfigType::SliderInt, std::to_string(s.toolGuardLeft), "1",
          "50", ""},
-        {"player", "鞘翅", "elytraFlight", "起跳换鞘翅、落地换胸甲", ConfigType::Toggle, b(s.elytraFlight), "", "",
-         "平时穿胸甲；跳起来（或者从 2 格以上掉下去）时自动换上背包里的鞘翅，再按一次跳跃就能滑翔；落地站稳后换回原来的胸甲。在水里、岩浆里、梯子和藤蔓上不换。单人或本机开的世界、生存模式"},
         {"player", "鞘翅", "autoElytra", "鞘翅自动切换", ConfigType::Toggle, b(s.autoElytra), "", "",
          "穿着的鞘翅耐久快用完时，自动换上背包里耐久最多的另一件鞘翅（旧的放回原来新鞘翅的格子）。单人或本机开的世界、生存模式。开关会记住，进入世界时就是上次的状态"},
         {"player", "鞘翅", "autoElytraDurability", "剩多少耐久时换新", ConfigType::SliderInt,
@@ -1382,8 +1380,6 @@ private:
       mSettings.toolGuard = parseBool(value);
     } else if (key == "toolGuardLeft") {
       if (auto v = parseInt(value)) mSettings.toolGuardLeft = std::clamp(*v, 1, 50);
-    } else if (key == "elytraFlight") {
-      mSettings.elytraFlight = parseBool(value);
     } else if (key == "autoElytra") {
       mSettings.autoElytra = parseBool(value);
     } else if (key == "autoElytraDurability") {
@@ -1687,7 +1683,6 @@ private:
         {
           std::lock_guard lock(mMutex);
           want = want || mSettings.noBreakCooldown; // this client's GameMode is reached from the input hook
-          want = want || mSettings.elytraFlight;    // the jump button, read from the move input
         }
         if (want) { // hooked only when used
           std::string status;
@@ -1800,13 +1795,6 @@ private:
         game::server::setContainerPreview(s.containerPreview);
         game::server::setNoBreakCooldown(s.noBreakCooldown);
         game::server::setAutoElytra(s.autoElytra, s.autoElytraDurability);
-        {
-          // Not while jump is held: the server, seeing jump down in the air with an elytra on, starts gliding
-          // where this client does not, and the game then stops to set the player back. On release instead.
-          int want = game::flightWant();
-          if (want == 1 && game::input::jumpHeld() == 1) want = -1;
-          game::server::setElytraFlight(s.elytraFlight, want);
-        }
         game::shulkertip::set(s.shulkerTip, s.chineseNames);
         if (auto note = game::server::takeToolNote()) notice(*note);
         if (auto r = game::server::takeRestocked())
@@ -1814,7 +1802,7 @@ private:
                  (r->from >= 9 ? "（从背包）" : "（从第 " + std::to_string(r->from + 1) + " 格）"));
         const auto nowMs = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
         game::server::setActive(s.printer || s.autoSelect || s.materials || s.restock || s.toolSwitch || s.toolGuard ||
-                                s.noBreakCooldown || s.autoElytra || s.elytraFlight ||
+                                s.noBreakCooldown || s.autoElytra ||
                                 s.containerPreview || mPasteShown ||
                                 nowMs < mPasteArmedUntil.load());
         if (mPasteRequest.exchange(false)) startPaste(s, *lf);
@@ -1838,7 +1826,6 @@ private:
         game::server::setContainerPreview(false);
         game::server::setNoBreakCooldown(false);
         game::server::setAutoElytra(false, 10);
-        game::server::setElytraFlight(false, -1);
         game::server::setRestock(false);
         game::setPowerScan(false, 0, 0);
         game::setSurfaceScan(false, 0);
@@ -1966,15 +1953,6 @@ private:
       if (s.autoElytra) {
         y += 22;
         text(out, x, y, game::server::elytraStatus(), kGreen, 18);
-      }
-      if (s.elytraFlight) {
-        y += 22;
-        const auto where = game::flightState();
-        const int jump = game::input::jumpHeld();
-        text(out, x, y,
-             "起跳换鞘翅：" + (where.empty() ? std::string("读不到脚下方块") : where) +
-                 (jump < 0 ? "，读不到跳跃键" : jump ? "，按着跳跃" : "") + "，" + game::server::flightStatus(),
-             kGreen, 18);
       }
       if (s.shulkerTip) {
         y += 22;

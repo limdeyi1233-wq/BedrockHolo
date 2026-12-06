@@ -48,7 +48,6 @@ constexpr std::uint32_t kMoveCode[] = {0x6DBB23E9, 0xA9017BFD, 0xF90013F7, 0xA90
                                        0x54000061, 0x1E202028, 0x54000340, 0x1E200802};
 // MoveInputState: the button flags first (bits 9-16 the eight move directions), then the analog move vector.
 constexpr std::uint32_t kDirectionBits = 0x1FE00;
-constexpr std::uint32_t kJumpDownBit = 0x80; // MoveInputState flag 7, JumpDown (8 is SprintDown, 9-16 directions)
 struct Vec2 {
   float x, y;
 };
@@ -303,17 +302,8 @@ struct Motion { // the player's speed, from the camera between ticks (client thr
   Clock::time_point at{};
 } gMotion;
 
-std::atomic_bool gJumpDown{false};
-std::atomic<Clock::rep> gJumpSeenAt{0};
-
 Vec2 moveDetour(const void *state, bool flying, const void *flags, bool inWater, const void *sneaking) {
   const Vec2 out = reinterpret_cast<MoveFn>(gMoveOriginal)(state, flying, flags, inWater, sneaking);
-  if (state && std::this_thread::get_id() == gClientThread.load(std::memory_order_relaxed)) {
-    std::uint32_t bits;
-    std::memcpy(&bits, state, 4);
-    gJumpDown.store((bits & kJumpDownBit) != 0, std::memory_order_relaxed);
-    gJumpSeenAt.store(Clock::now().time_since_epoch().count(), std::memory_order_relaxed);
-  }
   if (!gWantSneak.load(std::memory_order_relaxed) || flying || inWater || !state ||
       std::this_thread::get_id() != gClientThread.load(std::memory_order_relaxed))
     return out;
@@ -485,12 +475,6 @@ std::uint64_t edgeGuarded() { return gGuarded.load(); }
 void setAttack(bool on, int intervalTicks) {
   gWantAttack = on;
   gAttackTicks = intervalTicks;
-}
-
-int jumpHeld() {
-  const auto at = Clock::time_point(Clock::duration(gJumpSeenAt.load(std::memory_order_relaxed)));
-  if (at.time_since_epoch().count() == 0 || Clock::now() - at > std::chrono::milliseconds(500)) return -1;
-  return gJumpDown.load(std::memory_order_relaxed) ? 1 : 0;
 }
 
 std::string status() {

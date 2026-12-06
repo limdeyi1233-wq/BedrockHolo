@@ -28,12 +28,6 @@ void setHoldAttack(bool on);
 /** Auto use: a right click (use / place / interact) every interval (20 ticks = 1 second). */
 void setUse(bool on, int intervalTicks);
 
-/**
- * The jump button as the move input saw it last (MoveInputState JumpDown): 1 held, 0 not, -1 unknown (not hooked,
- * or not seen in the last half second).
- */
-int jumpHeld();
-
 /** One line for the overlay. */
 std::string status();
 

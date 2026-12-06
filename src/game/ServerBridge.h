@@ -110,9 +110,6 @@ void applyBreakCooldown(void *gameMode);
  */
 void setAutoElytra(bool on, int durability);
 std::string elytraStatus();
-/** Elytra on for a jump or a fall (want 1), the chestplate back on the ground (want 0); -1 leaves it. */
-void setElytraFlight(bool on, int want);
-std::string flightStatus();
 /** One line for the overlay: what the tools did last. */
 std::string toolStatus();
 /** The last tool change, once. */

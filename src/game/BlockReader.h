@@ -121,13 +121,6 @@ struct SupportGrid {
 };
 SupportGrid supportGrid();
 
-/**
- * Elytra swap by flight, from the blocks around the camera each frame: 1 wants the elytra on (jumped, or fell
- * 2 blocks), 0 wants it off (on the ground a quarter second), -1 leave it (just now, or in water, on a ladder...).
- */
-int flightWant();
-/** For the overlay: "地面" / "空中" / "水里或梯子" / "" (not read). */
-std::string flightState();
 
 /** For the info HUD, read every frame: the block under the crosshair and the light at the feet. */
 struct HudReads {
