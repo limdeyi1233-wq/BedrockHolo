@@ -39,6 +39,7 @@
 #include "render/Projection.h"
 #include "render/Shapes.h"
 #include "game/GhostGL.h"
+#include "game/Helpers.h"
 #include "game/NightVision.h"
 #include "schematic/JavaStructure.h"
 #include "schematic/McStructure.h"
@@ -55,7 +56,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.21.0";
+constexpr const char *kVersion = "0.22.0";
 constexpr const char *kModuleId = "bedrockholo.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -474,6 +475,13 @@ private:
   std::vector<std::optional<render::Shape>> mShapes; // ghost block shapes by palette index, placed
   std::string mShapesKey;                            // mExpectedKey they were made for
   std::shared_ptr<const game::ghostgl::Mesh> mScene; // 3D: what the GL renderer draws
+  std::shared_ptr<const game::ghostgl::HelperMesh> mHelpers; // chunk borders and light numbers, drawn by GL
+  struct HelperKey {
+    const void *light = nullptr, *surface = nullptr;
+    int facing = -1;
+    bool numbers = false, sky = false, lines = false;
+    bool operator==(const HelperKey &) const = default;
+  } mHelperKey;
   std::uint64_t mSceneKey = 0;                       // the cells it was built from
   std::shared_ptr<const game::ghostgl::Atlas> mAtlas;
   std::string mAtlasKey;
@@ -842,11 +850,13 @@ private:
         {"assist", "夜视", "nightStrength", "夜视强度", ConfigType::SliderInt, std::to_string(s.nightStrength), "0",
          "100", ""},
         {"assist", "区块边界", "chunkBorders", "显示区块边界", ConfigType::Toggle, b(s.chunkBorders), "", "",
-         "黄线：脚下这个区块的边和每 2 格的网格；红线：旁边区块的角；青线：每 16 格高的分界"},
-        {"assist", "亮度显示", "lightOverlay", "显示能刷怪的地方", ConfigType::Toggle, b(s.lightOverlay), "", "",
-         "红叉：方块光是 0、头顶也暗，随时会刷怪；黄叉：方块光是 0，晚上会刷怪。用的是游戏自己的光照，联机也能用"},
-        {"assist", "亮度显示", "lightNumbers", "显示光照数字", ConfigType::Toggle, b(s.lightNumbers), "", "",
-         "附近每个能站的位置标出方块光等级"},
+         "蓝线画在地面上，沿着每个区块（16×16）的边；被地形挡住的地方不画。需要「3D 绘制材质方块」开着（它也用来画这个）"},
+        {"assist", "区块边界", "chunkRadius", "范围（格）", ConfigType::SliderInt, std::to_string(s.chunkRadius), "16",
+         "96", "越远越费性能"},
+        {"assist", "亮度显示", "lightOverlay", "显示亮度数字", ConfigType::Toggle, b(s.lightOverlay), "", "",
+         "每个方块顶上平铺两个数字：红色是方块光（0 就会刷怪，亮了变橙色），绿色是天空光。用的是游戏自己的光照，联机也能用；需要「3D 绘制材质方块」开着（它也用来画这个）"},
+        {"assist", "亮度显示", "lightNumbers", "显示天空光（绿色数字）", ConfigType::Toggle, b(s.lightNumbers), "", "",
+         "关掉就只显示方块光"},
         {"assist", "亮度显示", "lightRadius", "范围（格）", ConfigType::SliderInt, std::to_string(s.lightRadius), "4", "24",
          ""},
         {"assist", "补货", "restock", "手上方块用完自动补", ConfigType::Toggle, b(s.restock), "", "",
@@ -1099,6 +1109,8 @@ private:
       mSettings.lightOverlay = parseBool(value);
     } else if (key == "lightNumbers") {
       mSettings.lightNumbers = parseBool(value);
+    } else if (key == "chunkRadius") {
+      if (auto v = parseInt(value)) mSettings.chunkRadius = std::clamp(*v, 16, 96);
     } else if (key == "lightRadius") {
       if (auto v = parseInt(value)) mSettings.lightRadius = std::clamp(*v, 4, 24);
     } else if (key == "restock") {
@@ -1382,7 +1394,8 @@ private:
         bool want;
         {
           std::lock_guard lock(mMutex);
-          want = mSettings.gl3d && mSettings.ghostStyle == 1;
+          want = mSettings.gl3d &&
+                 (mSettings.ghostStyle == 1 || mSettings.chunkBorders || mSettings.lightOverlay);
         }
         if (want) { // hooked only when used: switching it off before the first use leaves the game untouched
           std::string status;
@@ -1468,12 +1481,18 @@ private:
         game::nightvision::set(false, 0);
         game::server::setRestock(false);
         game::setLightScan(false, 0, 0);
+        game::setSurfaceScan(false, 0);
+        if (mHelpers) {
+          game::ghostgl::setHelpers(nullptr, {});
+          mHelpers.reset();
+        }
         game::setHudReads(false);
       }
       std::this_thread::sleep_for(milliseconds(33));
     }
     pl::modmenu::submitDrawCommands(kModuleId, {});
     game::ghostgl::setScene(nullptr, {});
+    game::ghostgl::setHelpers(nullptr, {});
   }
 
   static void text(std::vector<DrawCommand> &out, float x, float y, std::string s, std::uint32_t color,
@@ -1630,7 +1649,8 @@ private:
       y += 22;
       text(out, x, y, game::nightvision::status(), kGrey, 18);
     }
-    if (s.gl3d && s.ghostStyle == 1 && (s.debugText || !game::ghostgl::active())) {
+    if (s.gl3d && (s.ghostStyle == 1 || s.chunkBorders || s.lightOverlay) &&
+        (s.debugText || !game::ghostgl::active())) {
       y += 22;
       const auto verts = mScene ? mScene->indices.size() / 6 : 0;
       text(out, x, y, game::ghostgl::status() + "  面 " + std::to_string(verts),
@@ -1692,7 +1712,9 @@ private:
 
     if (cam.valid) drawWorld(out, s, lf, cam, W, H);
     game::setLightScan(s.lightOverlay && mModuleOn, s.lightRadius, std::max(6, s.lightRadius / 2));
-    if (cam.valid && (s.chunkBorders || s.lightOverlay)) drawHelpers(out, s, cam, W, H);
+    game::setSurfaceScan(s.chunkBorders && mModuleOn, s.chunkRadius);
+    updateHelperScene(s, cam, W, H);
+    if (s.chunkBorders || s.lightOverlay) drawHelperNotes(out, s, W, H);
     if (cam.valid && s.waypoints) drawWaypoints(out, s, cam, W, H);
     if (s.preview && lf.structure) drawPreview(out, s, lf, t, W, H);
     return out;
@@ -1837,109 +1859,65 @@ private:
     return y + h;
   }
 
-  render::Projector projectorFor(const Settings &s, const game::CameraState &cam, float W, float H) const {
-    render::Camera c;
-    c.eye = {cam.position[0], cam.position[1], cam.position[2]};
-    c.useForward = true;
-    const double flip = s.flipForward ? -1.0 : 1.0;
-    c.forward = {cam.forward[0] * flip, cam.forward[1] * flip, cam.forward[2] * flip};
-    if (cam.fov > 0 && s.fovSource != 1) {
-      c.fovYDeg = cam.fov > 3.2f ? cam.fov : float(cam.fov * 180.0 / 3.14159265358979);
-      c.fovHorizontal = false;
-    } else {
-      c.fovYDeg = s.fovY;
-      c.fovHorizontal = s.fovHorizontal;
-    }
-    c.width = W;
-    c.height = H;
-    return render::Projector(c);
+  /** The view the GL renderer uses, lined up like the overlay's. */
+  static game::ghostgl::View glView(const Settings &s, float alpha, float W, float H) {
+    game::ghostgl::View view;
+    view.flipForward = s.flipForward;
+    view.gameFov = s.fovSource != 1;
+    view.fovY = s.fovY;
+    view.fovHorizontal = s.fovHorizontal;
+    view.alpha = alpha;
+    view.lagFrames = s.gl3dLag;
+    view.overlayW = W;
+    view.overlayH = H;
+    return view;
   }
 
-  /** Chunk borders and the light display. */
-  void drawHelpers(std::vector<DrawCommand> &out, const Settings &s, const game::CameraState &cam, float W, float H) {
-    const auto proj = projectorFor(s, cam, W, H);
-    const auto seg = [&](render::Vec3 a, render::Vec3 b, std::uint32_t color, float width) {
-      if (auto l = proj.segment(a, b)) line(out, *l, color, width);
-    };
-    const double ex = cam.position[0], ey = cam.position[1], ez = cam.position[2];
-    const int feet = int(std::floor(ey - 1.62 + 0.01));
-
-    if (s.chunkBorders) {
-      const int cx = int(std::floor(ex / 16.0)) * 16, cz = int(std::floor(ez / 16.0)) * 16;
-      const double y0 = std::max(-64, feet - 24), y1 = std::min(320, feet + 26);
-      constexpr std::uint32_t kChunk = 0xFFFFE040, kGrid = 0x90FFE040, kNear = 0xFFFF4040, kSub = 0xFF40E0FF;
-      // This chunk's walls: corners, a grid every 2 blocks.
-      for (int i = 0; i <= 16; i += 2) {
-        const std::uint32_t c = (i == 0 || i == 16) ? kChunk : kGrid;
-        const float w = (i == 0 || i == 16) ? 2.5f : 1.2f;
-        seg({double(cx + i), y0, double(cz)}, {double(cx + i), y1, double(cz)}, c, w);
-        seg({double(cx + i), y0, double(cz + 16)}, {double(cx + i), y1, double(cz + 16)}, c, w);
-        if (i != 0 && i != 16) {
-          seg({double(cx), y0, double(cz + i)}, {double(cx), y1, double(cz + i)}, c, w);
-          seg({double(cx + 16), y0, double(cz + i)}, {double(cx + 16), y1, double(cz + i)}, c, w);
-        }
+  /** Chunk borders and light numbers painted on the ground, drawn by GL; rebuilt when a reading or the facing changes. */
+  void updateHelperScene(const Settings &s, const game::CameraState &cam, float W, float H) {
+    const bool want = mModuleOn && cam.valid && s.gl3d && (s.chunkBorders || s.lightOverlay);
+    if (!want) {
+      if (mHelpers) {
+        game::ghostgl::setHelpers(nullptr, {});
+        mHelpers.reset();
       }
-      for (int y = int(y0) + ((int(y0) % 2) + 2) % 2; y <= int(y1); y += 2) {
-        const bool sub = ((y % 16) + 16) % 16 == 0;
-        const std::uint32_t c = sub ? kSub : kGrid;
-        const float w = sub ? 2.0f : 1.0f;
-        const double Y = y;
-        seg({double(cx), Y, double(cz)}, {double(cx + 16), Y, double(cz)}, c, w);
-        seg({double(cx + 16), Y, double(cz)}, {double(cx + 16), Y, double(cz + 16)}, c, w);
-        seg({double(cx + 16), Y, double(cz + 16)}, {double(cx), Y, double(cz + 16)}, c, w);
-        seg({double(cx), Y, double(cz + 16)}, {double(cx), Y, double(cz)}, c, w);
-      }
-      // The neighbours' corners.
-      for (int i = -1; i <= 2; i++)
-        for (int k = -1; k <= 2; k++) {
-          if ((i == 0 || i == 1) && (k == 0 || k == 1)) continue;
-          const double x = cx + 16 * i, z = cz + 16 * k;
-          seg({x, y0, z}, {x, y1, z}, kNear, 2.0f);
-        }
+      mHelperKey = {};
+      return;
     }
-
-    if (s.lightOverlay) {
-      const auto snap = game::lightSnapshot();
-      if (const auto why = game::lightProblem(); !why.empty()) {
-        text(out, W / 2 - textWidth("亮度显示：" + why, 20) / 2, H - 200, "亮度显示：" + why, kYellow, 20);
-        return;
-      }
-      if (!snap) return;
-      constexpr std::uint32_t kRedX = 0xFFFF3030, kYellowX = 0xFFFFD030, kNum = 0xFFFFFFFF, kNumLit = 0xFF80FF80;
-      std::size_t drawn = 0;
-      for (const auto &c : snap->cells) {
-        if (drawn > 1400) break;
-        const bool spawn = c.blockLight == 0;
-        const render::Vec3 mid{c.x + 0.5, c.y + 0.02, c.z + 0.5};
-        const double dx = mid.x - ex, dy = mid.y - ey, dz = mid.z - ez, dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-        const bool showNumber = s.lightNumbers && dist < 9;
-        if (!spawn && !showNumber) continue;
-        if (proj.depth(mid) < 0.2) continue;
-        // Hidden behind a full block on the way from the eye.
-        bool hidden = false;
-        if (dist > 1.0) {
-          const auto cells = render::rayCells({ex, ey, ez}, {dx / dist, dy / dist, dz / dist}, dist - 0.05, 96);
-          for (std::size_t i = 0; i + 1 < cells.size() && !hidden; i++)
-            hidden = snap->kindAt(cells[i].x, cells[i].y, cells[i].z) == 1;
-        }
-        if (hidden) continue;
-        if (spawn) {
-          const std::uint32_t col = c.skyLight > 7 ? kYellowX : kRedX;
-          const double y = c.y + 0.02, a = 0.12, b = 0.88;
-          seg({c.x + a, y, c.z + a}, {c.x + b, y, c.z + b}, col, 2.5f);
-          seg({c.x + a, y, c.z + b}, {c.x + b, y, c.z + a}, col, 2.5f);
-          drawn += 2;
-        }
-        if (showNumber) {
-          if (auto p = proj.point(mid)) {
-            const float size = float(std::clamp(34.0 / std::max(dist, 1.0), 12.0, 28.0));
-            const std::string n = std::to_string(c.blockLight);
-            text(out, (*p)[0] - textWidth(n, size) / 2, (*p)[1] + size / 3, n, spawn ? kNum : kNumLit, size);
-            drawn++;
-          }
-        }
-      }
+    const auto light = s.lightOverlay ? game::lightSnapshot() : nullptr;
+    const auto surface = s.chunkBorders ? game::surfaceSnapshot() : nullptr;
+    const double flip = s.flipForward ? -1.0 : 1.0;
+    HelperKey key;
+    key.light = light.get();
+    key.surface = surface.get();
+    key.facing = game::helpers::facingOf(cam.forward[0] * flip, cam.forward[2] * flip);
+    key.numbers = s.lightOverlay;
+    key.sky = s.lightNumbers;
+    key.lines = s.chunkBorders;
+    if (!(key == mHelperKey)) {
+      mHelperKey = key;
+      game::helpers::Options o;
+      o.chunkBorders = s.chunkBorders;
+      o.lightNumbers = s.lightOverlay;
+      o.skyLight = s.lightNumbers;
+      o.eye[0] = cam.position[0], o.eye[1] = cam.position[1], o.eye[2] = cam.position[2];
+      o.facing = key.facing;
+      mHelpers = game::helpers::build(light.get(), surface.get(), o);
     }
+    game::ghostgl::setHelpers(mHelpers, glView(s, 0.92f, W, H));
+  }
+
+  /** Why the chunk borders or the light numbers are not shown, if they cannot be. */
+  void drawHelperNotes(std::vector<DrawCommand> &out, const Settings &s, float W, float H) {
+    std::string why;
+    if (!s.gl3d)
+      why = "区块边界和亮度数字是画在地面上的，要先在「显示 → 3D 绘制」里打开「3D 绘制材质方块」";
+    else if (!game::ghostgl::installed())
+      why = "区块边界 / 亮度显示：正在接上 3D 绘制…";
+    else if (s.lightOverlay && !game::lightProblem().empty())
+      why = "亮度显示：" + game::lightProblem();
+    if (why.empty()) return;
+    text(out, W / 2 - textWidth(why, 20) / 2, H - 200, why, kYellow, 20);
   }
 
   /** Projection in the world: placement frame, the outer faces' block outlines near the camera, alignment box. */
@@ -2200,15 +2178,7 @@ private:
       cells.push_back(&c);
       mix(game::packPos(c.x, c.y, c.z) * 31 + std::uint64_t(c.palette));
     }
-    game::ghostgl::View view;
-    view.flipForward = s.flipForward;
-    view.gameFov = s.fovSource != 1;
-    view.fovY = s.fovY;
-    view.fovHorizontal = s.fovHorizontal;
-    view.alpha = s.ghostAlpha;
-    view.lagFrames = s.gl3dLag;
-    view.overlayW = W;
-    view.overlayH = H;
+    const auto view = glView(s, s.ghostAlpha, W, H);
     if (key == mSceneKey && mScene) {
       game::ghostgl::setScene(mScene, view);
       return;

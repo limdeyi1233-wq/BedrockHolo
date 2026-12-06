@@ -23,6 +23,7 @@ add_library(lamium_core STATIC
     src/game/Memory.cpp
     src/game/ItemNbt.cpp
     src/game/BlockTag.cpp
+    src/game/Helpers.cpp
     src/assets/Zip.cpp
     src/assets/BrArchive.cpp
     src/assets/Image.cpp)

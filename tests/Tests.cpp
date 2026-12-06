@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 
+#include "game/Helpers.h"
 #include "game/CameraScan.h"
 #include "assets/Image.h"
 #include "assets/Zip.h"
@@ -940,6 +941,48 @@ void testShapes() {
     if (q.n.y > 0.9 && q.o.y > 0.9) CHECK(q.o.x + q.u.x <= 0.5 + 1e-9 && q.o.x <= 0.5 + 1e-9);
 }
 
+static void testHelpers() {
+  using namespace lamium::game;
+  // A flat floor at y = 63 (tops at 64), 33 × 33 columns around x 0..32, z 0..32.
+  SurfaceMap sm;
+  sm.minX = 0;
+  sm.minZ = 0;
+  sm.size = 33;
+  sm.top.assign(33 * 33, 63);
+  sm.top[5 * 33 + 16] = 65; // a step on the border x = 16
+  helpers::Options o;
+  o.chunkBorders = true;
+  o.eye[0] = 10, o.eye[1] = 66, o.eye[2] = 10;
+  auto m = helpers::build(nullptr, &sm, o);
+  CHECK(m && m->occluderIndexCount > 0 && m->indices.size() > m->occluderIndexCount);
+  CHECK(m->indices.size() % 6 == 0 && m->occluderIndexCount % 6 == 0);
+  // Every line vertex lies on a chunk edge (within 0.2 of x or z = 0, 16, 32) and just above a top.
+  bool onEdge = true;
+  for (std::size_t i = m->occluderIndexCount; i < m->indices.size(); i++) {
+    const auto &v = m->vertices[m->indices[i]];
+    const double x = v.pos[0] + m->origin[0], z = v.pos[2] + m->origin[2];
+    const auto near16 = [](double a) {
+      const double r = std::fmod(a + 1600.0, 16.0);
+      return r < 0.21 || r > 15.79;
+    };
+    if (!near16(x) && !near16(z)) onEdge = false;
+  }
+  CHECK(onEdge);
+  // Light numbers: one cell with block light 0, sky 15 → "0" and "15", each digit with a shadow.
+  LightSnapshot ls;
+  ls.minX = 0, ls.minY = 63, ls.minZ = 0, ls.sx = 1, ls.sy = 2, ls.sz = 1;
+  ls.kinds = {1, 0};
+  ls.cells.push_back({0, 64, 0, 0, 15});
+  helpers::Options o2;
+  o2.lightNumbers = true;
+  auto m2 = helpers::build(&ls, nullptr, o2);
+  CHECK(m2 && (m2->indices.size() - m2->occluderIndexCount) / 6 == 6);
+  CHECK(m2->occluderIndexCount / 6 == 1); // only the top: the rest of its neighbours are outside the box
+  const auto font = helpers::font();
+  CHECK(font->width == 64 && font->rgba[3] == 255 && font->rgba[(3) * 4 + 3] == 0);
+  CHECK(helpers::facingOf(0.1, 0.9) == 0 && helpers::facingOf(-0.9, 0.1) == 1 && helpers::facingOf(0.9, 0) == 3);
+}
+
 int main(int argc, char **argv) {
   if (argc > 1) {
     testSampleFile(argv[1]);
@@ -962,6 +1005,7 @@ int main(int argc, char **argv) {
   testTransforms();
   testStates();
   testProjection();
+  testHelpers();
   if (gFailures) {
     std::printf("%d check(s) failed\n", gFailures);
     return 1;

@@ -68,6 +68,7 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.lightOverlay = j.value("lightOverlay", s.lightOverlay);
   s.lightRadius = std::clamp(j.value("lightRadius", s.lightRadius), 4, 24);
   s.lightNumbers = j.value("lightNumbers", s.lightNumbers);
+  s.chunkRadius = std::clamp(j.value("chunkRadius", s.chunkRadius), 16, 96);
   s.locked = j.value("locked", s.locked);
   s.ghostStyle = std::clamp(j.value("ghostStyle", s.ghostStyle), 0, 1);
   s.ghostDetail = std::clamp(j.value("ghostDetail", s.ghostDetail), 0, 16);
@@ -136,6 +137,7 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"lightOverlay", s.lightOverlay},
       {"lightRadius", s.lightRadius},
       {"lightNumbers", s.lightNumbers},
+      {"chunkRadius", s.chunkRadius},
       {"locked", s.locked},
       {"ghostStyle", s.ghostStyle},
       {"ghostDetail", s.ghostDetail},

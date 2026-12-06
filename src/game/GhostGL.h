@@ -44,11 +44,32 @@ struct View {
   float overlayW = 0, overlayH = 0;
 };
 
+/** Chunk borders and light numbers painted on the block tops. */
+struct HelperVertex {
+  float pos[3];             // relative to HelperMesh::origin
+  float uv[2];              // in the font (Atlas below)
+  std::uint8_t color[4];
+};
+
+struct HelperMesh {
+  double origin[3]{};
+  std::vector<HelperVertex> vertices;
+  std::vector<std::uint32_t> indices;     // two triangles per quad
+  std::uint32_t occluderIndexCount = 0;    // the first indices: terrain faces, drawn into the depth only
+  std::shared_ptr<const Atlas> font;       // white glyphs; alpha < 0.5 is not drawn
+};
+
 /** Worker thread: hooks the frame swap once the graphics library is loaded. True when hooked or given up. */
 bool install(std::string &status);
 
 /** What to draw from the next frame on; a null mesh draws nothing. */
 void setScene(std::shared_ptr<const Mesh> mesh, const View &view);
+
+/** The helpers to draw from the next frame on (view.alpha: their opacity); null draws none. */
+void setHelpers(std::shared_ptr<const HelperMesh> mesh, const View &view);
+
+/** Whether the frame swap is hooked. */
+bool installed();
 
 /** Whether frames were drawn in the last second (else the overlay draws the blocks). */
 bool active();

@@ -46,10 +46,11 @@ struct Settings {
   // Player helpers.
   bool nightVision = false;   // the world lit as with the night vision effect (the UI unchanged)
   int nightStrength = 100;    // 0..100
-  bool chunkBorders = false;   // lines on the chunk edges around the player
-  bool lightOverlay = false;   // where mobs can spawn, and the light level there
+  bool chunkBorders = false;   // lines on the ground along the chunk edges around the player
+  int chunkRadius = 48;        // blocks around the player
+  bool lightOverlay = false;   // the light levels as numbers on the block tops
   int lightRadius = 12;        // blocks around the player
-  bool lightNumbers = true;    // the block light level as a number on the closer cells
+  bool lightNumbers = true;    // the sky light (green) next to the block light (red)
   bool restock = false;       // refill the hand from the inventory when its stack runs out (single player)
   bool showExtra = false;   // mark blocks where the structure wants air (often just terrain)
   // Automatic placing (single-player / worlds hosted on this device).

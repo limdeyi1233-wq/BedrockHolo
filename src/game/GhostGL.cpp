@@ -9,6 +9,7 @@
 #include <sys/mman.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -35,6 +36,8 @@ bool gInstalled = false;                                 // worker thread
 std::mutex gMutex;
 std::shared_ptr<const Mesh> gMesh;
 View gView;
+std::shared_ptr<const HelperMesh> gHelpers;
+View gHelperView;
 std::string gStatus = "3D：未启动";
 std::atomic<std::int64_t> gLastDrawMs{0};
 std::atomic<std::uint64_t> gFrames{0};
@@ -117,6 +120,32 @@ void main() {
 }
 )";
 
+constexpr const char *kHelpVs = R"(#version 300 es
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec2 aUv;
+layout(location = 2) in vec4 aColor;
+uniform mat4 uMvp;
+out vec2 vUv;
+out vec4 vColor;
+void main() {
+  gl_Position = uMvp * vec4(aPos, 1.0);
+  vUv = aUv;
+  vColor = aColor;
+}
+)";
+
+constexpr const char *kHelpFs = R"(#version 300 es
+precision mediump float;
+uniform sampler2D uFont;
+in vec2 vUv;
+in vec4 vColor;
+out vec4 oColor;
+void main() {
+  if (texture(uFont, vUv).a < 0.5) discard;
+  oColor = vec4(vColor.rgb, 1.0);
+}
+)";
+
 struct GL {
   EGLContext ctx = EGL_NO_CONTEXT;
   bool failed = false;
@@ -128,6 +157,13 @@ struct GL {
   std::shared_ptr<const Mesh> meshKeep;
   const Atlas *atlas = nullptr;
   std::shared_ptr<const Atlas> atlasKeep;
+  // The helpers.
+  GLuint help = 0, helpVao = 0, helpVbo = 0, helpIbo = 0, fontTex = 0;
+  GLint uHelpMvp = -1, uFont = -1;
+  const HelperMesh *helpers = nullptr;
+  std::shared_ptr<const HelperMesh> helpersKeep;
+  const Atlas *font = nullptr;
+  std::shared_ptr<const Atlas> fontKeep;
 };
 GL gGL;
 
@@ -173,11 +209,25 @@ GLuint link(const char *vs, const char *fs, std::string &err) {
   return p;
 }
 
+bool initComp() {
+  if (gGL.comp) return true;
+  std::string err;
+  gGL.comp = link(kCompVs, kCompFs, err);
+  if (!gGL.comp) {
+    setStatus("3D：着色器出错 " + err.substr(0, 120));
+    return false;
+  }
+  gGL.uScene = glGetUniformLocation(gGL.comp, "uScene");
+  gGL.uAlpha = glGetUniformLocation(gGL.comp, "uAlpha");
+  glGenVertexArrays(1, &gGL.emptyVao);
+  return true;
+}
+
 bool initGL() {
+  if (!initComp()) return false;
   std::string err;
   gGL.prog = link(kMeshVs, kMeshFs, err);
-  if (gGL.prog) gGL.comp = link(kCompVs, kCompFs, err);
-  if (!gGL.prog || !gGL.comp) {
+  if (!gGL.prog) {
     setStatus("3D：着色器出错 " + err.substr(0, 120));
     return false;
   }
@@ -185,10 +235,7 @@ bool initGL() {
   gGL.uTex = glGetUniformLocation(gGL.prog, "uTex");
   gGL.uTileSize = glGetUniformLocation(gGL.prog, "uTileSize");
   gGL.uOutline = glGetUniformLocation(gGL.prog, "uOutline");
-  gGL.uScene = glGetUniformLocation(gGL.comp, "uScene");
-  gGL.uAlpha = glGetUniformLocation(gGL.comp, "uAlpha");
   glGenVertexArrays(1, &gGL.vao);
-  glGenVertexArrays(1, &gGL.emptyVao);
   glGenBuffers(1, &gGL.vbo);
   glGenBuffers(1, &gGL.ibo);
   glBindVertexArray(gGL.vao);
@@ -207,6 +254,48 @@ bool initGL() {
   attr(5, 2, offsetof(Vertex, size));
   glGenTextures(1, &gGL.atlasTex);
   return true;
+}
+
+bool initHelpers() {
+  if (!initComp()) return false;
+  std::string err;
+  gGL.help = link(kHelpVs, kHelpFs, err);
+  if (!gGL.help) {
+    setStatus("3D：辅助着色器出错 " + err.substr(0, 120));
+    return false;
+  }
+  gGL.uHelpMvp = glGetUniformLocation(gGL.help, "uMvp");
+  gGL.uFont = glGetUniformLocation(gGL.help, "uFont");
+  glGenVertexArrays(1, &gGL.helpVao);
+  glGenBuffers(1, &gGL.helpVbo);
+  glGenBuffers(1, &gGL.helpIbo);
+  glBindVertexArray(gGL.helpVao);
+  glBindBuffer(GL_ARRAY_BUFFER, gGL.helpVbo);
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gGL.helpIbo);
+  const auto stride = GLsizei(sizeof(HelperVertex));
+  glEnableVertexAttribArray(0);
+  glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void *>(offsetof(HelperVertex, pos)));
+  glEnableVertexAttribArray(1);
+  glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void *>(offsetof(HelperVertex, uv)));
+  glEnableVertexAttribArray(2);
+  glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride,
+                        reinterpret_cast<const void *>(offsetof(HelperVertex, color)));
+  glGenTextures(1, &gGL.fontTex);
+  return true;
+}
+
+void uploadTexture(GLuint tex, const Atlas &a) {
+  glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+  glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+  glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
+  glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
+  glBindTexture(GL_TEXTURE_2D, tex);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, a.width, a.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, a.rgba.data());
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
 }
 
 bool ensureTarget(int w, int h) {
@@ -375,6 +464,24 @@ bool cameraMatrix(const CameraState &cam, const View &view, const double origin[
   return true;
 }
 
+/** Our buffer over the finished frame, see-through. */
+void composite(float alpha, int w, int h) {
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glViewport(0, 0, w, h);
+  glDisable(GL_DEPTH_TEST);
+  glDepthMask(GL_FALSE);
+  glEnable(GL_BLEND);
+  glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
+  glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+  glUseProgram(gGL.comp);
+  glUniform1i(gGL.uScene, 0);
+  glUniform1f(gGL.uAlpha, std::clamp(alpha, 0.1f, 1.0f));
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, gGL.colorTex);
+  glBindVertexArray(gGL.emptyVao);
+  glDrawArrays(GL_TRIANGLES, 0, 3);
+}
+
 bool render(const Mesh &mesh, const std::shared_ptr<const Mesh> &meshPtr, const View &view, const CameraState &cam,
             int w, int h) {
   if (!gGL.prog && !initGL()) return false;
@@ -390,18 +497,7 @@ bool render(const Mesh &mesh, const std::shared_ptr<const Mesh> &meshPtr, const 
     gGL.meshKeep = meshPtr;
   }
   if (gGL.atlas != mesh.atlas.get()) {
-    const auto &a = *mesh.atlas;
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    glPixelStorei(GL_UNPACK_SKIP_PIXELS, 0);
-    glPixelStorei(GL_UNPACK_SKIP_ROWS, 0);
-    glBindTexture(GL_TEXTURE_2D, gGL.atlasTex);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, a.width, a.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, a.rgba.data());
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    uploadTexture(gGL.atlasTex, *mesh.atlas);
     gGL.atlas = mesh.atlas.get();
     gGL.atlasKeep = mesh.atlas;
   }
@@ -439,20 +535,67 @@ bool render(const Mesh &mesh, const std::shared_ptr<const Mesh> &meshPtr, const 
   glBindVertexArray(gGL.vao);
   glDrawElements(GL_TRIANGLES, GLsizei(mesh.indices.size()), GL_UNSIGNED_INT, nullptr);
 
-  // Then over the finished frame, see-through.
-  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  composite(view.alpha, w, h);
+  return true;
+}
+
+bool renderHelpers(const HelperMesh &mesh, const std::shared_ptr<const HelperMesh> &meshPtr, const View &view,
+                   const CameraState &cam, int w, int h) {
+  if (!gGL.help && !initHelpers()) return false;
+  if (gGL.helpers != &mesh) {
+    glBindVertexArray(gGL.helpVao);
+    glBindBuffer(GL_ARRAY_BUFFER, gGL.helpVbo);
+    glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(mesh.vertices.size() * sizeof(HelperVertex)), mesh.vertices.data(),
+                 GL_STATIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gGL.helpIbo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(mesh.indices.size() * sizeof(std::uint32_t)),
+                 mesh.indices.data(), GL_STATIC_DRAW);
+    gGL.helpers = &mesh;
+    gGL.helpersKeep = meshPtr;
+  }
+  if (gGL.font != mesh.font.get()) {
+    uploadTexture(gGL.fontTex, *mesh.font);
+    gGL.font = mesh.font.get();
+    gGL.fontKeep = mesh.font;
+  }
+  float mvp[16];
+  if (!cameraMatrix(cam, view, mesh.origin, w, h, mvp)) return false;
+  if (!ensureTarget(w, h)) return false;
+  glBindFramebuffer(GL_FRAMEBUFFER, gGL.fbo);
   glViewport(0, 0, w, h);
-  glDisable(GL_DEPTH_TEST);
-  glDepthMask(GL_FALSE);
-  glEnable(GL_BLEND);
-  glBlendEquationSeparate(GL_FUNC_ADD, GL_FUNC_ADD);
-  glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
-  glUseProgram(gGL.comp);
-  glUniform1i(gGL.uScene, 0);
-  glUniform1f(gGL.uAlpha, std::clamp(view.alpha, 0.1f, 1.0f));
-  glBindTexture(GL_TEXTURE_2D, gGL.colorTex);
-  glBindVertexArray(gGL.emptyVao);
-  glDrawArrays(GL_TRIANGLES, 0, 3);
+  glDisable(GL_SCISSOR_TEST);
+  glDisable(GL_STENCIL_TEST);
+  glDisable(GL_BLEND);
+  glDisable(GL_CULL_FACE);
+  glDisable(GL_DITHER);
+  glDisable(GL_POLYGON_OFFSET_FILL);
+  glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+  glDisable(GL_RASTERIZER_DISCARD);
+  glEnable(GL_DEPTH_TEST);
+  glDepthFunc(GL_LEQUAL);
+  glDepthMask(GL_TRUE);
+  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+  glClearColor(0, 0, 0, 0);
+  glClearDepthf(1);
+  glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+  glUseProgram(gGL.help);
+  glUniformMatrix4fv(gGL.uHelpMvp, 1, GL_FALSE, mvp);
+  glUniform1i(gGL.uFont, 0);
+  glActiveTexture(GL_TEXTURE0);
+  glBindSampler(0, 0);
+  glBindTexture(GL_TEXTURE_2D, gGL.fontTex);
+  glBindVertexArray(gGL.helpVao);
+  // The terrain around, as known: hides what is behind it.
+  const auto occ = std::min<std::size_t>(mesh.occluderIndexCount, mesh.indices.size());
+  if (occ) {
+    glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
+    glDrawElements(GL_TRIANGLES, GLsizei(occ), GL_UNSIGNED_INT, nullptr);
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+  }
+  if (mesh.indices.size() > occ)
+    glDrawElements(GL_TRIANGLES, GLsizei(mesh.indices.size() - occ), GL_UNSIGNED_INT,
+                   reinterpret_cast<const void *>(occ * sizeof(std::uint32_t)));
+  composite(view.alpha, w, h);
   return true;
 }
 
@@ -461,13 +604,21 @@ thread_local bool tInSwap = false;
 void drawFrame(EGLDisplay dpy, EGLSurface surf) {
   if (tInSwap) return; // one swap calling the other
   std::shared_ptr<const Mesh> mesh;
-  View view;
+  std::shared_ptr<const HelperMesh> helpers;
+  View view, helperView;
   {
     std::lock_guard lock(gMutex);
     mesh = gMesh;
     view = gView;
+    helpers = gHelpers;
+    helperView = gHelperView;
   }
-  if (!mesh || mesh->indices.empty() || !mesh->atlas || mesh->atlas->rgba.empty()) return;
+  if (mesh && (mesh->indices.empty() || !mesh->atlas || mesh->atlas->rgba.empty())) mesh.reset();
+  if (helpers && (helpers->indices.size() <= helpers->occluderIndexCount || !helpers->font ||
+                  helpers->font->rgba.empty()))
+    helpers.reset();
+  if (!mesh && !helpers) return;
+  if (!mesh) view = helperView;
   const auto cam = cameraFramesAgo(view.lagFrames);
   if (!cam.valid) return;
   // Menus: the world is not drawn and its camera stops changing (the last one stays valid).
@@ -493,9 +644,18 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
   }
   SavedState saved;
   saved.save();
-  const bool ok = render(*mesh, mesh, view, cam, w, h);
+  bool ok = true;
+  if (mesh) {
+    ok = render(*mesh, mesh, view, cam, w, h);
+    if (!ok && !gGL.prog) gGL.failed = true;
+  }
+  if (helpers && !gGL.failed) {
+    const auto hcam = helperView.lagFrames == view.lagFrames ? cam : cameraFramesAgo(helperView.lagFrames);
+    const bool hok = hcam.valid && renderHelpers(*helpers, helpers, helperView, hcam, w, h);
+    if (!hok && !gGL.help) gGL.failed = true;
+    ok = mesh ? ok : hok;
+  }
   saved.restore();
-  if (!ok && !gGL.prog) gGL.failed = true;
   if (ok) {
     gLastDrawMs = nowMs();
     if (gFrames.fetch_add(1) % 30 == 0) {
@@ -611,6 +771,14 @@ bool install(std::string &status) {
   setStatus(status);
   return true;
 }
+
+void setHelpers(std::shared_ptr<const HelperMesh> mesh, const View &view) {
+  std::lock_guard lock(gMutex);
+  gHelpers = std::move(mesh);
+  gHelperView = view;
+}
+
+bool installed() { return gInstalled; }
 
 void setScene(std::shared_ptr<const Mesh> mesh, const View &view) {
   std::lock_guard lock(gMutex);

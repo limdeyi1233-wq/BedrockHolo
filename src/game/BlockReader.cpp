@@ -184,6 +184,109 @@ void ensureRawBrightness(std::uintptr_t lo, std::uintptr_t hi) {
   gLightProblem = why;
 }
 
+// ---- the floor, for the chunk borders ----
+
+constexpr int kSurfaceCallsPerFrame = 3000;
+
+std::atomic_bool gSurfOn{false};
+std::atomic_int gSurfRadius{48};
+std::shared_ptr<const SurfaceMap> gSurfSnap; // under gMutex
+
+struct SurfaceState {
+  bool active = false;
+  int cx = 0, cz = 0, r = 0, feet = 0;
+  std::vector<std::pair<int, int>> order; // column offsets, nearest ring first
+  int orderR = -1;
+  std::size_t cursor = 0;
+  std::vector<std::int16_t> top; // this pass
+  std::shared_ptr<const SurfaceMap> prev;
+  int wait = 0;                  // frames before the next pass
+} gSurf;
+
+void surfaceFrame(const ReadableMap &map, const float *cameraPos) {
+  auto &st = gSurf;
+  if (!gSurfOn.load(std::memory_order_relaxed)) {
+    if (st.active) {
+      st = SurfaceState{};
+      std::lock_guard lock(gMutex);
+      gSurfSnap.reset();
+    }
+    return;
+  }
+  st.active = true;
+  if (st.wait > 0) {
+    st.wait--;
+    return;
+  }
+  if (st.top.empty()) { // a new pass around the player
+    st.r = std::clamp(gSurfRadius.load(), 8, 96);
+    st.cx = int(std::floor(cameraPos[0]));
+    st.cz = int(std::floor(cameraPos[2]));
+    st.feet = int(std::floor(cameraPos[1] - 1.62f + 0.01f));
+    if (st.orderR != st.r) {
+      st.order.clear();
+      for (int ring = 0; ring <= st.r; ring++)
+        for (int dz = -ring; dz <= ring; dz++)
+          for (int dx = -ring; dx <= ring; dx++)
+            if (std::max(std::abs(dx), std::abs(dz)) == ring) st.order.emplace_back(dx, dz);
+      st.orderR = st.r;
+    }
+    const int size = 2 * st.r + 1;
+    st.top.assign(std::size_t(size) * std::size_t(size), SurfaceMap::kUnknown);
+    st.cursor = 0;
+  }
+  const int size = 2 * st.r + 1;
+  int calls = 0;
+  const auto solid = [&](int x, int y, int z) {
+    calls++;
+    return lightKind(infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(x, y, z)))) != 0;
+  };
+  const auto idx = [&](int dx, int dz) { return std::size_t(dz + st.r) * std::size_t(size) + std::size_t(dx + st.r); };
+  while (calls < kSurfaceCallsPerFrame && st.cursor < st.order.size()) {
+    const auto [dx, dz] = st.order[st.cursor++];
+    const int x = st.cx + dx, z = st.cz + dz;
+    // Where to start looking: this column last time, if near the player's height, else the neighbour on the way
+    // from the player, else under the feet.
+    int hint = SurfaceMap::kUnknown;
+    if (st.prev) {
+      const int p = st.prev->at(x, z);
+      if (p != SurfaceMap::kUnknown && std::abs(p - st.feet) <= 32) hint = p;
+    }
+    if (hint == SurfaceMap::kUnknown && (dx || dz)) {
+      const int sx = (dx > 0) - (dx < 0), sz = (dz > 0) - (dz < 0);
+      hint = st.top[idx(dx - sx, dz - sz)];
+    }
+    if (hint == SurfaceMap::kUnknown) hint = st.feet - 1;
+    hint = std::clamp(hint, -64, 318);
+    int found = SurfaceMap::kUnknown;
+    if (solid(x, hint, z)) {
+      for (int y = hint + 1; y <= std::min(hint + 32, 320); y++)
+        if (y == 320 || !solid(x, y, z)) {
+          found = y - 1;
+          break;
+        }
+    } else {
+      for (int y = hint - 1; y >= std::max(hint - 48, -64); y--)
+        if (solid(x, y, z)) {
+          found = y;
+          break;
+        }
+    }
+    st.top[idx(dx, dz)] = std::int16_t(found);
+  }
+  if (st.cursor < st.order.size()) return;
+  auto snap = std::make_shared<SurfaceMap>();
+  snap->minX = st.cx - st.r;
+  snap->minZ = st.cz - st.r;
+  snap->size = size;
+  snap->top = std::move(st.top);
+  st.top.clear();
+  st.prev = snap;
+  st.wait = 8;
+  std::lock_guard lock(gMutex);
+  gSurfSnap = std::move(snap);
+}
+
 // ---- info HUD ----
 
 std::atomic_bool gHudOn{false};
@@ -272,7 +375,7 @@ void lightFrame(const ReadableMap &map, const float *cameraPos, std::uintptr_t l
     for (int y = 1; y < st.sy; y++)
       for (int z = 0; z < st.sz; z++)
         for (int x = 0; x < st.sx; x++)
-          if (at(x, y, z) == 0 && at(x, y - 1, z) == 1 && (y + 1 >= st.sy || at(x, y + 1, z) == 0))
+          if (at(x, y, z) == 0 && at(x, y - 1, z) == 1)
             st.candidates.push_back({st.minX + x, st.minY + y, st.minZ + z, 0, 0});
   }
   while (gRawBrightness && calls < kLightCallsPerFrame && st.lightCursor < st.candidates.size()) {
@@ -320,6 +423,16 @@ void setHudReads(bool on) {
 HudReads hudReads() {
   std::lock_guard lock(gMutex);
   return gHud;
+}
+
+void setSurfaceScan(bool on, int radius) {
+  gSurfRadius = radius;
+  gSurfOn = on;
+}
+
+std::shared_ptr<const SurfaceMap> surfaceSnapshot() {
+  std::lock_guard lock(gMutex);
+  return gSurfSnap;
 }
 
 void setLightScan(bool on, int radius, int height) {
@@ -376,12 +489,14 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
     gPendingExtra.reset();
     gCursor = 0;
     gLight = LightState{};
+    gSurf = SurfaceState{};
     gRawSearched = false;
     gRawBrightness = nullptr;
     std::lock_guard lock(gMutex);
     gSnapshot.reset();
     gExtraSnapshot.reset();
     gLightSnap.reset();
+    gSurfSnap.reset();
   }
   if (!gSource) {
     if (++gFramesSinceSearch < 60) return;
@@ -398,6 +513,7 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
   if (now != gSource) {
     gSource = 0;
     gLight = LightState{}; // another dimension
+    gSurf = SurfaceState{};
     return;
   }
 
@@ -421,6 +537,7 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
     }
   }
   lightFrame(map, cameraPos, moduleLo, moduleHi);
+  surfaceFrame(map, cameraPos);
   hudFrame(map, cameraPos, cameraForward, moduleLo, moduleHi);
 
   if (!gPending) gPending = std::make_shared<BlockSnapshot>();
