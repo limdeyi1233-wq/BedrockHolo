@@ -51,6 +51,10 @@ struct Settings {
   int redstoneRadius = 12;     // blocks around the player
   bool redstoneHideZero = false; // leave out the parts without power
   bool shapes = true;          // draw the player's shapes (menu 「形状」)
+  bool autoSprint = false;     // keep sprint held (the game still decides: moving forward, food)
+  bool edgeGuard = false;      // sneak at block edges so the player does not walk off
+  int edgeMargin = 20;         // how early, in 1/100 block
+  int attackTicks = 10;        // auto attack: a click every this many ticks (the switch itself is never saved)
   bool restock = false;       // refill the hand from the inventory when its stack runs out (single player)
   bool showExtra = false;   // mark blocks where the structure wants air (often just terrain)
   // Automatic placing (single-player / worlds hosted on this device).

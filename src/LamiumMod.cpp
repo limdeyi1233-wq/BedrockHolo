@@ -42,6 +42,7 @@
 #include "render/Figures.h"
 #include "game/GhostGL.h"
 #include "game/Helpers.h"
+#include "game/InputAssist.h"
 #include "game/NightVision.h"
 #include "schematic/JavaStructure.h"
 #include "schematic/McStructure.h"
@@ -58,7 +59,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.26.0";
+constexpr const char *kVersion = "0.27.0";
 constexpr const char *kModuleId = "bedrockholo.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -617,6 +618,7 @@ private:
   std::vector<render::Figure> mFigures;
   int mFigSel = 0;
   std::uint64_t mFiguresGen = 1;
+  std::atomic_bool mAutoAttack{false}; // auto attack: for this session only
   std::atomic_bool mAddFigure{false};
   std::atomic_bool mFigMoveHere{false};
   // The shapes' mesh (worker thread): what it was built from.
@@ -1002,6 +1004,16 @@ private:
          "只标出有能量的红石线"},
         {"assist", "红石", "redstoneRadius", "范围（格）", ConfigType::SliderInt, std::to_string(s.redstoneRadius), "4",
          "24", ""},
+        {"player", "移动", "autoSprint", "自动疾跑", ConfigType::Toggle, b(s.autoSprint), "", "",
+         "一直按住疾跑键：往前走就是疾跑。游戏照常判断能不能跑（要往前走、饱食度够）。联机也能用"},
+        {"player", "移动", "edgeGuard", "防掉边", ConfigType::Toggle, b(s.edgeGuard), "", "",
+         "站在方块边上时自动按住潜行，走不下去；离开边就松开。需要第一人称视角（按镜头位置算脚的位置）。联机也能用"},
+        {"player", "移动", "edgeMargin", "提前量（1/100 格）", ConfigType::SliderInt, std::to_string(s.edgeMargin), "5",
+         "60", "离边多远就开始潜行；跑得快时调大一点"},
+        {"player", "战斗", "autoAttack", "自动攻击", ConfigType::Toggle, b(mAutoAttack.load()), "", "",
+         "按间隔自动点攻击（准星对着的生物或方块）。只在这次游戏里有效，重启后是关的。服务器可能把太快的点击当作作弊"},
+        {"player", "战斗", "attackTicks", "间隔（游戏刻，20 刻 = 1 秒）", ConfigType::SliderInt,
+         std::to_string(s.attackTicks), "1", "40", ""},
         {"assist", "补货", "restock", "手上方块用完自动补", ConfigType::Toggle, b(s.restock), "", "",
          "手里这一组用完（或工具坏了）时，从背包拿同样的一组到手上；单人或本机开的世界、生存模式"},
         {"align", "调试", "debugText", "显示调试信息", ConfigType::Toggle, b(s.debugText), "", "", ""},
@@ -1080,6 +1092,7 @@ private:
                                        "，按世界分开保存")
         .category("hud", "信息 HUD", "坐标、朝向、准星方块等信息")
         .category("assist", "辅助", "夜视、区块边界、红石能量、自动补货")
+        .category("player", "玩家辅助", "自动疾跑、防掉边、自动攻击：替你按游戏自己的按键")
         .category("align", "对齐与调试", "投影和游戏画面对不齐时用")
         .defaultCategory("place");
     std::unordered_map<std::string, std::vector<std::string>> choices;
@@ -1319,6 +1332,16 @@ private:
       mSettings.redstoneHideZero = parseBool(value);
     } else if (key == "shapes") {
       mSettings.shapes = parseBool(value);
+    } else if (key == "autoSprint") {
+      mSettings.autoSprint = parseBool(value);
+    } else if (key == "edgeGuard") {
+      mSettings.edgeGuard = parseBool(value);
+    } else if (key == "edgeMargin") {
+      if (auto v = parseInt(value)) mSettings.edgeMargin = std::clamp(*v, 5, 60);
+    } else if (key == "autoAttack") {
+      mAutoAttack = parseBool(value);
+    } else if (key == "attackTicks") {
+      if (auto v = parseInt(value)) mSettings.attackTicks = std::clamp(*v, 1, 40);
     } else if (key == "redstoneRadius") {
       if (auto v = parseInt(value)) mSettings.redstoneRadius = std::clamp(*v, 4, 24);
     } else if (key == "restock") {
@@ -1565,6 +1588,9 @@ private:
     auto nextServerInstall = steady_clock::now();
     auto nextGlInstall = steady_clock::now();
     auto nextNightInstall = steady_clock::now();
+    auto nextInputInstall = steady_clock::now();
+    bool inputDone = false;
+    std::string inputNoted;
     auto nextHotReload = steady_clock::now() + seconds(2);
     auto nextWaypoints = steady_clock::now();
     bool hooked = false, serverDone = false, glDone = false, nightDone = false;
@@ -1597,6 +1623,28 @@ private:
           if (nightDone && status.find("已接上") == std::string::npos) notice(status);
         }
         nextNightInstall = steady_clock::now() + seconds(2);
+      }
+      if (hooked && !inputDone && steady_clock::now() >= nextInputInstall) {
+        bool want;
+        {
+          std::lock_guard lock(mMutex);
+          want = mSettings.autoSprint || mSettings.edgeGuard;
+        }
+        want = want || mAutoAttack;
+        if (want) { // hooked only when used
+          std::string status;
+          inputDone = game::input::install(status);
+          mSelf.getLogger().info("Input: {}", status);
+        }
+        nextInputInstall = steady_clock::now() + seconds(2);
+      }
+      if (inputDone) { // say once why it cannot work, if it cannot
+        const auto st = game::input::status();
+        if (st != inputNoted && (st.find("不") != std::string::npos || st.find("没") != std::string::npos ||
+                                 st.find("失败") != std::string::npos)) {
+          inputNoted = st;
+          notice(st);
+        }
       }
       if (hooked && !glDone && steady_clock::now() >= nextGlInstall) {
         bool want;
@@ -1670,6 +1718,10 @@ private:
         game::server::setAutoSelect(s.autoSelect);
         game::server::setRestock(s.restock);
         game::nightvision::set(s.nightVision, float(s.nightStrength) / 100.0f);
+        game::input::setSprint(s.autoSprint);
+        game::input::setEdgeGuard(s.edgeGuard);
+        game::setEdgeScan(s.edgeGuard, float(s.edgeMargin) / 100.0f);
+        game::input::setAttack(mAutoAttack, s.attackTicks);
         if (auto r = game::server::takeRestocked())
           notice("自动补货：" + schematic::displayName(r->item, s.chineseNames) + " ×" + std::to_string(r->count) +
                  (r->from >= 9 ? "（从背包）" : "（从第 " + std::to_string(r->from + 1) + " 格）"));
@@ -1687,6 +1739,10 @@ private:
           mSceneKey = 0;
         }
         game::nightvision::set(false, 0);
+        game::input::setSprint(false);
+        game::input::setEdgeGuard(false);
+        game::setEdgeScan(false, 0);
+        game::input::setAttack(false, 10);
         game::server::setRestock(false);
         game::setPowerScan(false, 0, 0);
         game::setSurfaceScan(false, 0);
@@ -1802,6 +1858,12 @@ private:
       for (const auto &l : game::server::statusLines()) {
         y += 22;
         text(out, x, y, l, kGreen, 18);
+      }
+      if (s.autoSprint || s.edgeGuard || mAutoAttack) {
+        y += 22;
+        const int edge = game::edgeState();
+        text(out, x, y, game::input::status() + (s.edgeGuard ? edge == 1 ? "  在边上" : edge == 0 ? "  不在边上" : "  不在地面" : ""),
+             kGreen, 18);
       }
       // Waterlogged blocks near the camera: how many, how many still dry, whether their water layer was read.
       std::size_t wet = 0, dry = 0;

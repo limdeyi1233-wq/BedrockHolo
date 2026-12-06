@@ -98,6 +98,13 @@ void setSurfaceScan(bool on, int radius);
 /** Latest floor reading; null while off or before the first one. */
 std::shared_ptr<const SurfaceMap> surfaceSnapshot();
 
+/**
+ * Edge guard: each frame, whether the player stands on the ground with a drop within `margin` blocks of the
+ * sides of their body (0.6 wide). -1 unknown or not on the ground, 0 no drop near, 1 at an edge.
+ */
+void setEdgeScan(bool on, float margin);
+int edgeState();
+
 /** For the info HUD, read every frame: the block under the crosshair and the light at the feet. */
 struct HudReads {
   bool valid = false;

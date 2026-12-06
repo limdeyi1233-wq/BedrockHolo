@@ -315,6 +315,38 @@ void hudFrame(const ReadableMap &map, const float *pos, const float *fwd, std::u
   gHud = r;
 }
 
+std::atomic_bool gEdgeOn{false};
+std::atomic<float> gEdgeMargin{0.2f};
+std::atomic_int gEdge{-1};
+
+void edgeFrame(const ReadableMap &map, const float *pos) {
+  if (!gEdgeOn.load(std::memory_order_relaxed)) {
+    gEdge = -1;
+    return;
+  }
+  const double x = pos[0], z = pos[2], feet = double(pos[1]) - 1.62;
+  const int ly = int(std::floor(feet - 0.05)); // the layer the feet stand on
+  const auto solid = [&](double px, double pz) {
+    const auto *info = infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(int(std::floor(px)), ly, int(std::floor(pz)))));
+    return info && blockKind(info) != 0;
+  };
+  // On the ground: something under the body, and the feet on its top (a slab's top is half a block lower).
+  constexpr double kHalf = 0.3;
+  bool ground = false;
+  for (const double dx : {-kHalf, kHalf})
+    for (const double dz : {-kHalf, kHalf}) ground = ground || solid(x + dx, z + dz);
+  if (!ground || feet - ly > 1.05) {
+    gEdge = -1;
+    return;
+  }
+  const double r = kHalf + std::clamp(double(gEdgeMargin.load()), 0.0, 1.0);
+  int edge = 0;
+  for (const double dx : {-r, 0.0, r})
+    for (const double dz : {-r, 0.0, r})
+      if ((dx != 0 || dz != 0) && !solid(x + dx, z + dz)) edge = 1;
+  gEdge = edge;
+}
+
 /** The power of a redstone dust (its redstone_signal state); -1 for anything else. */
 std::pair<int, float> powerOf(const BlockInfo *b) {
   if (!b) return {-1, 0};
@@ -505,6 +537,14 @@ void surfaceFrame(const ReadableMap &map, const float *cameraPos) {
 
 } // namespace
 
+void setEdgeScan(bool on, float margin) {
+  gEdgeOn = on;
+  gEdgeMargin = margin;
+  if (!on) gEdge = -1;
+}
+
+int edgeState() { return gEdge.load(); }
+
 void setHudReads(bool on) {
   gHudOn = on;
   if (!on) {
@@ -592,6 +632,7 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
     gSurfSnap.reset();
   }
   if (!gSource) {
+    gEdge = -1;
     if (++gFramesSinceSearch < 60) return;
     gFramesSinceSearch = 0;
     if (!findSource(renderer, rendererLen, map, moduleLo, moduleHi, cameraPos)) {
@@ -603,6 +644,7 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
   // The field may be replaced (dimension change): check it still points at the source.
   if (readPath(renderer, rendererLen, map, gSourcePath) != gSource) {
     gSource = 0;
+    gEdge = -1;
     gPower = PowerState{}; // another dimension
     gSurf = SurfaceState{};
     return;
@@ -643,6 +685,7 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
   powerFrame(map, cameraPos);
   surfaceFrame(map, cameraPos);
   hudFrame(map, cameraPos, cameraForward, moduleLo, moduleHi);
+  edgeFrame(map, cameraPos);
 
   if (!gPending) gPending = std::make_shared<BlockSnapshot>();
   if (!gPendingExtra) gPendingExtra = std::make_shared<BlockSnapshot>();

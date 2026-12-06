@@ -69,6 +69,10 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.redstoneRadius = std::clamp(j.value("redstoneRadius", s.redstoneRadius), 4, 24);
   s.redstoneHideZero = j.value("redstoneHideZero", s.redstoneHideZero);
   s.shapes = j.value("shapes", s.shapes);
+  s.autoSprint = j.value("autoSprint", s.autoSprint);
+  s.edgeGuard = j.value("edgeGuard", s.edgeGuard);
+  s.edgeMargin = std::clamp(j.value("edgeMargin", s.edgeMargin), 5, 60);
+  s.attackTicks = std::clamp(j.value("attackTicks", s.attackTicks), 1, 40);
   s.locked = j.value("locked", s.locked);
   s.ghostStyle = std::clamp(j.value("ghostStyle", s.ghostStyle), 0, 1);
   s.ghostDetail = std::clamp(j.value("ghostDetail", s.ghostDetail), 0, 16);
@@ -138,6 +142,10 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"redstoneRadius", s.redstoneRadius},
       {"redstoneHideZero", s.redstoneHideZero},
       {"shapes", s.shapes},
+      {"autoSprint", s.autoSprint},
+      {"edgeGuard", s.edgeGuard},
+      {"edgeMargin", s.edgeMargin},
+      {"attackTicks", s.attackTicks},
       {"locked", s.locked},
       {"ghostStyle", s.ghostStyle},
       {"ghostDetail", s.ghostDetail},
