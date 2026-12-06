@@ -38,17 +38,9 @@ struct Settings {
   bool deathPoints = true;    // add one where the player dies (single player / hosted worlds)
   bool deathTemporary = true; // a death point goes away once reached
   // Player helpers.
-  bool nightVision = false;   // brighten the dark parts of the picture (the game's UI too)
-  int nightStrength = 60;     // 0..100
+  bool nightVision = false;   // the world lit as with the night vision effect (the UI unchanged)
+  int nightStrength = 100;    // 0..100
   bool restock = false;       // refill the hand from the inventory when its stack runs out (single player)
-  // Minimap.
-  bool minimap = false;
-  int minimapSize = 220;      // side on screen, overlay units
-  int minimapRange = 40;      // blocks from the centre to the edge
-  bool minimapRotate = true;  // turns with the view (else north up)
-  int minimapCorner = 0;      // 0 top right, 1 top left, 2 bottom left, 3 bottom right
-  int minimapOffset = 0;      // moved down (top corners) or up (bottom corners) by this much
-  int minimapCave = 0;        // 0 automatic, 1 surface, 2 cave view
   bool showExtra = false;   // mark blocks where the structure wants air (often just terrain)
   // Automatic placing (single-player / worlds hosted on this device).
   bool autoSelect = false;  // C: hold the item for the missing block under the crosshair

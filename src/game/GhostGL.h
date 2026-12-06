@@ -44,47 +44,16 @@ struct View {
   float overlayW = 0, overlayH = 0;
 };
 
-/** Brightens the dark parts of each frame (the game's UI too): strength 0..1. */
-struct NightVision {
-  bool on = false;
-  float strength = 0.6f;
-};
-void setNightVision(const NightVision &nv);
-
-/** The minimap's picture: one pixel per block column, row 0 the northmost (smallest z). */
-struct MapImage {
-  int width = 0, height = 0;
-  double minX = 0, minZ = 0; // world x, z of the top-left pixel's corner
-  std::vector<std::uint8_t> rgba;
-};
-
-struct MapMark {
-  double x = 0, z = 0;
-  std::uint32_t color = 0xFFFFFFFF; // 0xAARRGGBB
-  bool cross = false;               // a death point
-};
-
-struct MapView {
-  float x = 0, y = 0, size = 0; // the map square, overlay units from the top-left
-  float overlayW = 0, overlayH = 0;
-  float range = 40;             // blocks from the centre to an edge
-  bool rotate = true;           // the view direction points up (else north)
-  std::vector<MapMark> marks;
-};
-
-/** What the minimap shows from the next frame on; a null image hides it. */
-void setMinimap(std::shared_ptr<const MapImage> image, const MapView &view);
-
 /** Worker thread: hooks the frame swap once the graphics library is loaded. True when hooked or given up. */
 bool install(std::string &status);
 
 /** What to draw from the next frame on; a null mesh draws nothing. */
 void setScene(std::shared_ptr<const Mesh> mesh, const View &view);
 
-/** Whether blocks were drawn in the last second (else the overlay draws them). */
+/** Whether frames were drawn in the last second (else the overlay draws the blocks). */
 bool active();
 
-/** Frames drawn so far (blocks, night vision or the minimap). */
+/** Frames drawn so far. */
 std::uint64_t frames();
 
 /** One line for the debug text. */

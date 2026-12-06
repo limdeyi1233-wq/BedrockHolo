@@ -32,6 +32,9 @@ public:
    */
   [[nodiscard]] std::uintptr_t findVtable(std::string_view className) const;
 
+  /** Every table that looks like a primary virtual table of the class (first function slots). */
+  [[nodiscard]] std::vector<std::uintptr_t> findVtables(std::string_view className) const;
+
   [[nodiscard]] bool contains(std::uintptr_t addr) const;
   [[nodiscard]] bool isCode(std::uintptr_t addr) const;
 

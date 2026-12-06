@@ -42,28 +42,6 @@ std::string blockReaderStatus();
 /** Text for the debug dump. */
 std::string blockReaderReport();
 
-/** One column of the minimap: the top block as seen from above (or, in the cave view, below the head). */
-struct MapColumn {
-  const BlockInfo *block = nullptr; // null: not read yet, or nothing found (a chunk not loaded)
-  std::int16_t y = 0;               // height of that block
-  std::uint8_t depth = 0;           // when it is water: how many blocks of water
-  bool scanned = false;
-  bool wall = false;                // cave view: solid at head height
-  std::uint32_t pass = 0;           // scan pass that last read it in full
-};
-
-struct MinimapSnapshot {
-  int centerX = 0, centerZ = 0, radius = 0; // cells cover centre ± radius
-  bool cave = false;
-  std::vector<MapColumn> cells; // (2r+1)², rows from north (smallest z) to south, west to east in a row
-};
-
-/** What the minimap wants read: off stops the reading. caveMode: 0 automatic, 1 surface, 2 cave view. */
-void setMinimapScan(bool on, int radius, int caveMode);
-
-/** Latest minimap columns around the player; null while off or before the first ones. */
-std::shared_ptr<const MinimapSnapshot> minimapSnapshot();
-
 /** Render thread, from the frame hook: finds the block source once, then reads a batch of queries. */
 void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, const ReadableMap &map,
                       std::uintptr_t moduleLo, std::uintptr_t moduleHi, const float *cameraPos);

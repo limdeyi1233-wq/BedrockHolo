@@ -39,6 +39,7 @@
 #include "render/Projection.h"
 #include "render/Shapes.h"
 #include "game/GhostGL.h"
+#include "game/NightVision.h"
 #include "schematic/JavaStructure.h"
 #include "schematic/McStructure.h"
 #include "schematic/Materials.h"
@@ -54,7 +55,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.18.0";
+constexpr const char *kVersion = "0.19.0";
 constexpr const char *kModuleId = "bedrockholo.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -378,8 +379,8 @@ public:
     applyFovSource(mSettings);
     if (std::filesystem::exists(glMarkerFile(), ec)) { // the game died while 3D drawing was starting
       std::filesystem::remove(glMarkerFile(), ec);
-      if (mSettings.gl3d || mSettings.nightVision || mSettings.minimap) {
-        mSettings.gl3d = mSettings.nightVision = mSettings.minimap = false;
+      if (mSettings.gl3d) {
+        mSettings.gl3d = false;
         saveSettings(settingsFile(), mSettings);
         mGlCrashed = true;
         mSelf.getLogger().warn("3D drawing was on when the game stopped last time: switched off");
@@ -475,11 +476,6 @@ private:
   std::shared_ptr<const game::ghostgl::Mesh> mScene; // 3D: what the GL renderer draws
   std::uint64_t mSceneKey = 0;                       // the cells it was built from
   std::shared_ptr<const game::ghostgl::Atlas> mAtlas;
-  // Minimap (worker thread).
-  bool mMapOn = false;
-  std::shared_ptr<const game::MinimapSnapshot> mMapSnap;
-  std::shared_ptr<const game::ghostgl::MapImage> mMapImage;
-  std::unordered_map<const game::BlockInfo *, std::uint32_t> mMapColors;
   std::string mAtlasKey;
   std::atomic_int mTextureGen{0};                    // bumped when the textures are read again
   std::filesystem::path mHome; // schematics, textures and settings (set in load)
@@ -825,24 +821,9 @@ private:
         {"wp", "编辑路标", "wpColor", "颜色", ConfigType::Radio, std::to_string(wpColor), kWaypointColorNames, "", ""},
         {"wp", "编辑路标", "wpMoveHere", "把它移到我脚下", ConfigType::Button, "", "", "", ""},
         {"wp", "编辑路标", "wpDelete", "删除这个路标", ConfigType::Button, "", "", "", ""},
-        // Minimap.
-        {"map", "小地图", "minimap", "显示小地图", ConfigType::Toggle, b(s.minimap), "", "",
-         "用游戏已加载的区块画，联机也能用；需要 OpenGL（和 3D 绘制同一套）"},
-        {"map", "小地图", "minimapRotate", "跟着视角转", ConfigType::Toggle, b(s.minimapRotate), "", "",
-         "关掉：上方永远是北"},
-        {"map", "小地图", "minimapCave", "地形/洞穴", ConfigType::Radio, std::to_string(s.minimapCave),
-         "自动,总是地表,总是洞穴", "", "自动：头顶有方块（洞里、屋里、下界）时显示脚下这一层"},
-        {"map", "大小和位置", "minimapRange", "显示范围（格）", ConfigType::SliderInt, std::to_string(s.minimapRange),
-         "16", "96", "中心到边的距离"},
-        {"map", "大小和位置", "minimapSize", "大小", ConfigType::SliderInt, std::to_string(s.minimapSize), "100", "600",
-         ""},
-        {"map", "大小和位置", "minimapCorner", "放在", ConfigType::Radio, std::to_string(s.minimapCorner),
-         "右上,左上,左下,右下", "", ""},
-        {"map", "大小和位置", "minimapOffset", "离角落的距离（上下）", ConfigType::SliderInt,
-         std::to_string(s.minimapOffset), "0", "800", "挡住按钮时调这个"},
         // Player helpers.
         {"assist", "夜视", "nightVision", "夜视", ConfigType::Toggle, b(s.nightVision), "", "",
-         "把画面里暗的地方提亮，联机也能用；不给药水效果。游戏的按钮也会变亮一点"},
+         "像夜视药水一样只把世界照亮，按钮和界面不变；不给药水效果，联机也能用"},
         {"assist", "夜视", "nightStrength", "夜视强度", ConfigType::SliderInt, std::to_string(s.nightStrength), "0",
          "100", ""},
         {"assist", "补货", "restock", "手上方块用完自动补", ConfigType::Toggle, b(s.restock), "", "",
@@ -868,7 +849,6 @@ private:
         .category("view", "显示", "缺的方块怎么画，屏幕上显示什么")
         .category("build", "建造", "自动拿方块、打印机、一键粘贴")
         .category("wp", "路标", "当前世界：" + worldTitle + "。路标按世界分开保存")
-        .category("map", "小地图", "屏幕角落的地图，显示路标和死亡点")
         .category("assist", "辅助", "夜视、自动补货")
         .category("align", "对齐与调试", "投影和游戏画面对不齐时用")
         .defaultCategory("place");
@@ -1061,24 +1041,8 @@ private:
       for (auto &w : mWp.points)
         if (w.death) w.temporary = mSettings.deathTemporary;
       saveWaypointsLocked();
-    } else if (key == "minimap") {
-      mSettings.minimap = parseBool(value);
-      if (mSettings.minimap) mGlCrashed = false;
-    } else if (key == "minimapRotate") {
-      mSettings.minimapRotate = parseBool(value);
-    } else if (key == "minimapCave") {
-      if (auto v = parseInt(value)) mSettings.minimapCave = std::clamp(*v, 0, 2);
-    } else if (key == "minimapRange") {
-      if (auto v = parseInt(value)) mSettings.minimapRange = std::clamp(*v, 16, 96);
-    } else if (key == "minimapSize") {
-      if (auto v = parseInt(value)) mSettings.minimapSize = std::clamp(*v, 100, 600);
-    } else if (key == "minimapCorner") {
-      if (auto v = parseInt(value)) mSettings.minimapCorner = std::clamp(*v, 0, 3);
-    } else if (key == "minimapOffset") {
-      if (auto v = parseInt(value)) mSettings.minimapOffset = std::clamp(*v, 0, 800);
     } else if (key == "nightVision") {
       mSettings.nightVision = parseBool(value);
-      if (mSettings.nightVision) mGlCrashed = false;
     } else if (key == "nightStrength") {
       if (auto v = parseInt(value)) mSettings.nightStrength = std::clamp(*v, 0, 100);
     } else if (key == "restock") {
@@ -1324,9 +1288,10 @@ private:
     auto nextInstall = steady_clock::now();
     auto nextServerInstall = steady_clock::now();
     auto nextGlInstall = steady_clock::now();
+    auto nextNightInstall = steady_clock::now();
     auto nextHotReload = steady_clock::now() + seconds(2);
     auto nextWaypoints = steady_clock::now();
-    bool hooked = false, serverDone = false, glDone = false;
+    bool hooked = false, serverDone = false, glDone = false, nightDone = false;
     int glWatch = 0; // 0 nothing drawn yet, 1 first frames (marker on), 2 fine
     std::uint64_t glWatchFrom = 0;
     while (mRunning) {
@@ -1343,11 +1308,25 @@ private:
         nextServerInstall = steady_clock::now() + seconds(3);
       }
       if (serverDone) game::server::workerUpdate();
+      if (hooked && !nightDone && steady_clock::now() >= nextNightInstall) {
+        bool want;
+        {
+          std::lock_guard lock(mMutex);
+          want = mSettings.nightVision;
+        }
+        if (want) { // hooked only when used, like the 3D drawing
+          std::string status;
+          nightDone = game::nightvision::install(status);
+          mSelf.getLogger().info("Night vision: {}", status);
+          if (nightDone && status.find("已接上") == std::string::npos) notice(status);
+        }
+        nextNightInstall = steady_clock::now() + seconds(2);
+      }
       if (hooked && !glDone && steady_clock::now() >= nextGlInstall) {
         bool want;
         {
           std::lock_guard lock(mMutex);
-          want = (mSettings.gl3d && mSettings.ghostStyle == 1) || mSettings.nightVision || mSettings.minimap;
+          want = mSettings.gl3d && mSettings.ghostStyle == 1;
         }
         if (want) { // hooked only when used: switching it off before the first use leaves the game untouched
           std::string status;
@@ -1413,7 +1392,7 @@ private:
         game::server::setPrinter(s.printer, s.printerSpeed);
         game::server::setAutoSelect(s.autoSelect);
         game::server::setRestock(s.restock);
-        game::ghostgl::setNightVision({s.nightVision, float(s.nightStrength) / 100.0f});
+        game::nightvision::set(s.nightVision, float(s.nightStrength) / 100.0f);
         if (auto r = game::server::takeRestocked())
           notice("自动补货：" + schematic::displayName(r->item, s.chineseNames) + " ×" + std::to_string(r->count) +
                  (r->from >= 9 ? "（从背包）" : "（从第 " + std::to_string(r->from + 1) + " 格）"));
@@ -1430,9 +1409,8 @@ private:
           mScene.reset();
           mSceneKey = 0;
         }
-        game::ghostgl::setNightVision({});
+        game::nightvision::set(false, 0);
         game::server::setRestock(false);
-        hideMinimap();
       }
       std::this_thread::sleep_for(milliseconds(33));
     }
@@ -1586,14 +1564,13 @@ private:
       text(out, x, y, "旧版（LitematicBE / Lamium 投影）还装着，两个一起运行会冲突：先确认结构文件已经复制过来，再在 LeviLauncher 里删掉它", kYellow,
            18);
     }
-    if (mGlCrashed && !s.gl3d && !s.nightVision && !s.minimap) {
+    if (mGlCrashed && !s.gl3d) {
       y += 22;
-      text(out, x, y, "上次开着 OpenGL 绘制（3D 绘制、夜视或小地图）时游戏崩溃了，已自动关掉（想再试可以在菜单里打开）",
-           kYellow, 18);
+      text(out, x, y, "上次开着「3D 绘制材质方块」时游戏崩溃了，已自动关掉（想再试可以在菜单里打开）", kYellow, 18);
     }
-    if ((s.nightVision || s.minimap) && !(s.gl3d && s.ghostStyle == 1) && s.debugText) {
+    if (s.nightVision && s.debugText) {
       y += 22;
-      text(out, x, y, game::ghostgl::status(), kGrey, 18);
+      text(out, x, y, game::nightvision::status(), kGrey, 18);
     }
     if (s.gl3d && s.ghostStyle == 1 && (s.debugText || !game::ghostgl::active())) {
       y += 22;
@@ -1645,126 +1622,7 @@ private:
     if (cam.valid) drawWorld(out, s, lf, cam, W, H);
     if (cam.valid && s.waypoints) drawWaypoints(out, s, cam, W, H);
     if (s.preview && lf.structure) drawPreview(out, s, lf, t, W, H);
-    updateMinimap(out, s, cam, W, H, s.preview && lf.structure);
     return out;
-  }
-
-  void hideMinimap() {
-    if (!mMapOn) return;
-    mMapOn = false;
-    game::setMinimapScan(false, 0, 0);
-    game::ghostgl::setMinimap(nullptr, {});
-    mMapSnap.reset();
-    mMapImage.reset();
-  }
-
-  /** A block's colour seen from above, from its texture; foliage, grass and water get a plains tint. */
-  std::uint32_t mapColor(const game::BlockInfo *b) {
-    if (auto it = mMapColors.find(b); it != mMapColors.end()) return it->second;
-    const std::string &n = b->name;
-    std::uint32_t c = 0xFF8A8A8A;
-    auto colors = game::blockFaceColors(n, game::BlockFace::Up, 1);
-    if (colors.empty()) colors = game::blockFaceColors(n, game::BlockFace::Side, 1);
-    if (!colors.empty()) c = colors[0] | 0xFF000000u;
-    std::uint32_t tint = 0;
-    const auto has = [&](std::string_view part) { return n.find(part) != std::string::npos; };
-    if (n == "minecraft:water" || n == "minecraft:flowing_water") c = 0xFF3F76E4;
-    else if (n == "minecraft:grass_block" || n == "minecraft:short_grass" || n == "minecraft:tall_grass" ||
-             n == "minecraft:fern" || n == "minecraft:large_fern" || n == "minecraft:vine")
-      tint = 0x91BD59;
-    else if (has("spruce_leaves")) tint = 0x619961;
-    else if (has("birch_leaves")) tint = 0x80A755;
-    else if (has("leaves") && !has("cherry") && !has("azalea") && !has("pale_oak")) tint = 0x77AB2F;
-    else if (n == "minecraft:waterlily") c = 0xFF208030;
-    if (tint) {
-      const auto mul = [&](int shift) {
-        return (((c >> shift) & 255u) * ((tint >> shift) & 255u) / 255u) << shift;
-      };
-      c = 0xFF000000u | mul(16) | mul(8) | mul(0);
-    }
-    mMapColors.emplace(b, c);
-    return c;
-  }
-
-  std::shared_ptr<const game::ghostgl::MapImage> buildMapImage(const game::MinimapSnapshot &snap) {
-    auto img = std::make_shared<game::ghostgl::MapImage>();
-    const int side = 2 * snap.radius + 1;
-    img->width = img->height = side;
-    img->minX = snap.centerX - snap.radius;
-    img->minZ = snap.centerZ - snap.radius;
-    img->rgba.assign(std::size_t(side) * std::size_t(side) * 4, 0);
-    for (int j = 0; j < side; j++)
-      for (int i = 0; i < side; i++) {
-        const auto &c = snap.cells[std::size_t(j) * std::size_t(side) + std::size_t(i)];
-        if (!c.block) continue; // stays clear: the frame's dark shows
-        const std::uint32_t col = mapColor(c.block);
-        float shade = 0.88f;
-        if (j > 0) { // lit from the north, like the game's maps
-          const auto &north = snap.cells[std::size_t(j - 1) * std::size_t(side) + std::size_t(i)];
-          if (north.block) shade = c.y > north.y ? 1.0f : c.y < north.y ? 0.74f : 0.88f;
-        }
-        if (c.depth) shade = std::max(0.55f, 1.05f - 0.05f * float(c.depth));
-        if (c.wall) shade = 0.42f;
-        auto *px = &img->rgba[(std::size_t(j) * std::size_t(side) + std::size_t(i)) * 4];
-        px[0] = std::uint8_t(std::min(255.0f, float((col >> 16) & 255) * shade));
-        px[1] = std::uint8_t(std::min(255.0f, float((col >> 8) & 255) * shade));
-        px[2] = std::uint8_t(std::min(255.0f, float(col & 255) * shade));
-        px[3] = 255;
-      }
-    return img;
-  }
-
-  void updateMinimap(std::vector<DrawCommand> &out, const Settings &s, const game::CameraState &cam, float W,
-                     float H, bool previewShown) {
-    if (!s.minimap) {
-      hideMinimap();
-      return;
-    }
-    mMapOn = true;
-    const int scanRadius = (s.minimapRotate ? int(std::ceil(s.minimapRange * 1.415)) : s.minimapRange) + 2;
-    game::setMinimapScan(true, scanRadius, s.minimapCave);
-    if (auto snap = game::minimapSnapshot(); snap && snap != mMapSnap) {
-      mMapSnap = snap;
-      mMapImage = buildMapImage(*snap);
-      if (mMapColors.size() > 4096) mMapColors.clear();
-    }
-    const float size = float(s.minimapSize), margin = 24, off = float(s.minimapOffset);
-    float x, y;
-    switch (s.minimapCorner) {
-    case 1: x = margin, y = 56 + off; break;
-    case 2: x = margin, y = H - size - margin - off; break;
-    case 3: x = W - size - margin, y = H - size - margin - off; break;
-    default:
-      x = W - size - margin;
-      if (previewShown) x -= std::min(W, H) * 0.42f + 16; // beside the structure preview
-      y = 56 + off;
-      break;
-    }
-    game::ghostgl::MapView v;
-    v.x = x;
-    v.y = y;
-    v.size = size;
-    v.overlayW = W;
-    v.overlayH = H;
-    v.range = float(s.minimapRange);
-    v.rotate = s.minimapRotate;
-    {
-      std::lock_guard lock(mMutex);
-      for (const auto &w : mWp.points) {
-        if (w.dimension >= 0 && mDimension >= 0 && w.dimension != mDimension) continue;
-        v.marks.push_back({w.x + 0.5, w.z + 0.5, kWaypointColors[std::size_t(std::clamp(w.color, 0, kWaypointColorCount - 1))],
-                           w.death});
-      }
-    }
-    game::ghostgl::setMinimap(mMapImage, v);
-    if (!cam.valid) return;
-    const auto f = feetBlock(cam);
-    std::string label = std::to_string(f.x) + ", " + std::to_string(f.y + 1) + ", " + std::to_string(f.z);
-    if (mMapSnap && mMapSnap->cave) label += "  洞穴";
-    if (!mMapSnap) label += "  读取中…";
-    const float ts = 18, tw = textWidth(label, ts);
-    const bool below = s.minimapCorner <= 1;
-    text(out, x + size / 2 - tw / 2, below ? y + size + 8 + ts : y - 10, label, kWhite, ts);
   }
 
   /** Projection in the world: placement frame, the outer faces' block outlines near the camera, alignment box. */

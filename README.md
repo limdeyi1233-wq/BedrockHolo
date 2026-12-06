@@ -4,7 +4,7 @@
 
 思路来自 [Lamium](https://github.com/amatouhake/Lamium) 的“设计图”功能。本仓库是独立实现，没有复制 Lamium 的代码。
 
-## 功能（0.18.0）
+## 功能（0.19.0）
 
 模组菜单里按 5 类分页（旧版启动器显示成按同样顺序分组的列表）：
 
@@ -26,15 +26,14 @@
   - 在脚下加路标，可以改名、改颜色、移动、删除；世界里显示名字和距离，不在画面里时屏幕边上有箭头指着
   - 死亡点：死后自动在死亡位置加一个红色叉号的路标（单人或本机开的世界），走到附近自动删掉（可关）
   - 按世界分开保存在 `BedrockHolo/waypoints/`；下界、末地的路标只在对应维度显示
-- **小地图**（0.18.0 起）：屏幕角落的地图，用方块材质的颜色画，显示路标和死亡点；可以跟着视角转或者上方固定朝北。头顶有方块时（洞里、屋里、下界）自动换成洞穴视图，显示脚下这一层。用的是游戏已经加载的区块，联机也能用
-- **夜视**（0.18.0 起）：把画面里暗的地方提亮，强度可调。不给药水效果、不发给服务器，联机也能用；游戏的按钮也会跟着亮一点
+- **夜视**（0.19.0 起）：和夜视药水一样只把世界照亮（改的是游戏自己的光照数据），按钮和界面不变，强度可调。不给药水效果、不发给服务器，联机也能用
 - **自动补货**（0.18.0 起）：手里这一组方块用完（或者工具坏了），自动从背包拿同样的一组到手上（单人或本机开的世界，生存模式）
 - **对齐与调试**：对齐测试、FOV 来源、调试信息、导出调试数据
 
 ## 安装
 
 1. 安装 LeviLauncher 安卓版，并用它装好基岩版（需要 Google Play 正版）。
-2. 下载安装包 **[bedrockholo-0.18.0.levipack](https://github.com/limdeyi1233-wq/BedrockHolo/raw/claude/dreamy-ritchie-jig1ds/download/bedrockholo-0.18.0.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
+2. 下载安装包 **[bedrockholo-0.19.0.levipack](https://github.com/limdeyi1233-wq/BedrockHolo/raw/claude/dreamy-ritchie-jig1ds/download/bedrockholo-0.19.0.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
    仅支持 Minecraft 基岩版 1.26.66，安卓 64 位手机。
 3. 启动游戏，打开模组菜单，找到“BedrockHolo”。
 

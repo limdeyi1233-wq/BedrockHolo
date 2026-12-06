@@ -88,11 +88,17 @@ std::vector<std::uintptr_t> GameModule::findPointers(std::uintptr_t value) const
 }
 
 std::uintptr_t GameModule::findVtable(std::string_view className) const {
+  const auto all = findVtables(className);
+  return all.empty() ? 0 : all.front();
+}
+
+std::vector<std::uintptr_t> GameModule::findVtables(std::string_view className) const {
+  std::vector<std::uintptr_t> out;
   // Itanium mangled RTTI name: "<len><name>\0".
   std::string mangled = std::to_string(className.size()) + std::string(className);
   mangled.push_back('\0');
   const std::uintptr_t name = findString(mangled);
-  if (!name) return 0;
+  if (!name) return out;
   for (std::uintptr_t nameSlot : findPointers(name)) {
     const std::uintptr_t typeinfo = nameSlot - sizeof(void *); // {vptr, name, ...}
     for (std::uintptr_t tiSlot : findPointers(typeinfo)) {
@@ -100,10 +106,10 @@ std::uintptr_t GameModule::findVtable(std::string_view className) const {
       const auto offsetToTop = *reinterpret_cast<const std::intptr_t *>(tiSlot - sizeof(void *));
       if (offsetToTop != 0) continue;
       const std::uintptr_t first = tiSlot + sizeof(void *);
-      if (isCode(*reinterpret_cast<const std::uintptr_t *>(first))) return first;
+      if (isCode(*reinterpret_cast<const std::uintptr_t *>(first))) out.push_back(first);
     }
   }
-  return 0;
+  return out;
 }
 
 } // namespace lamium::game
