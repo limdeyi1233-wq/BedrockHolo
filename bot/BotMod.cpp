@@ -38,6 +38,7 @@
 #include <vector>
 
 #include <pl/Mod.hpp>
+#include <pl/Input.hpp>
 #include <pl/ModMenu.hpp>
 #include <pl/memory/Hook.hpp>
 #include <pl/memory/Patch.hpp>
@@ -47,7 +48,7 @@
 
 namespace {
 
-constexpr const char *kVersion = "1.0.1";
+constexpr const char *kVersion = "1.1.0";
 constexpr std::string_view kLib = "libminecraftpe.so";
 constexpr const char *kModuleId = "techki.bot";
 
@@ -66,7 +67,7 @@ struct Build {
     Anchor anchors[3];
     std::uintptr_t handle, getServerPlayer, onTick, create, simDtor, simVt, setSelectedSlot, getDim;
     std::uintptr_t jump, localMove, stopMoving, attack, useItemInSlot, interact, stopDestroying, stopInteracting,
-        stopUsingItem, dropSelected, disconnect, respawn, lookAt;
+        stopUsingItem, dropSelected, disconnect, respawn, lookAt, playerDtor;
     std::size_t snhLevel, levelGetNec, necOff, subOff, cmdOff, pos, rot, teleportSlot;
 };
 
@@ -76,7 +77,7 @@ constexpr Build kBuilds[] = {
         "e96ddd68541814923c35460f8b99f27a66c51232",
         0x14320098,
         {{"31ClientInputUpdateSystemInternal", 6, 0x9c50cd4}, {"20LoopbackPacketSender", 3, 0xcc89f38}, {"14ClientInstance", 24, 0x9b7b418}},
-        0xcbda854, 0xcbfb8e0, 0xcbec170, 0xf428c84, 0xf477070, 0x13c78548, 0x102039d4, 0xfd8344c, 0xf429c00, 0xf42a284, 0xf429a84, 0xf42ac24, 0xf42b1e8, 0xf42b77c, 0xf429918, 0xf42bc38, 0xf42b464, 0xf42b630, 0xf42c1a0, 0xf42c344, 0xf42bc44,
+        0xcbda854, 0xcbfb8e0, 0xcbec170, 0xf428c84, 0xf477070, 0x13c78548, 0x102039d4, 0xfd8344c, 0xf429c00, 0xf42a284, 0xf429a84, 0xf42ac24, 0xf42b1e8, 0xf42b77c, 0xf429918, 0xf42bc38, 0xf42b464, 0xf42b630, 0xf42c1a0, 0xf42c344, 0xf42bc44, 0xf4a1660,
         0x98, 0xa50, 0x10, 0x10, 0x30, 0x228, 0x238, 22,
     },
 };
@@ -186,6 +187,24 @@ Bot *findBot(std::string_view name) {
     return nullptr;
 }
 
+// ---- 面板：/bot 打开。触摸在界面线程、绘制在绘制线程，指令排队到服务器线程（onTick）执行 ----
+std::atomic<void *> gHost{nullptr};  // 最近一次发 /bot 的玩家（ServerPlayer*），析构时清空
+std::atomic<bool> gPanelOpen{false};
+struct PanelBot {
+    std::string name;
+    int attack, use, jump, slot;
+};
+struct HitBox {
+    float x, y, w, h;
+    int id;
+};
+std::mutex gPanelMutex;  // 管下面这些；拿着它时不去拿 gBotMutex
+std::vector<PanelBot> gPanelBots;
+std::string gSelected = "all";
+std::vector<lamium::bot::Command> gPanelQueue;
+std::vector<HitBox> gHits;
+float gPanelRect[4] = {0, 0, 0, 0};
+
 // ---- hook ----
 using HandleFn = void (*)(void *snh, void *netId, void *packet);
 HandleFn gOrigHandle = nullptr;
@@ -278,7 +297,8 @@ void stopAll(Bot &b) {
 }
 
 std::string repeatText(int every) {
-    if (every <= 0) return "一次";
+    if (every < 0) return "停止";
+    if (every == 0) return "一次";
     if (every == 1) return "连续";
     return "每 " + std::to_string(every) + " 刻";
 }
@@ -319,17 +339,17 @@ void apply(Bot &b, const lamium::bot::Command &c, void *host) {
         if (host) lookAt(p, actorPos(host));
         break;
     case Verb::Attack:
-        b.attackEvery = c.interval;
+        b.attackEvery = std::max(0, c.interval);
         if (c.interval == 0) call<bool>(gB->attack, p);
         notice("假人 " + b.name + "：攻击 " + repeatText(c.interval));
         break;
     case Verb::Use:
-        b.useEvery = c.interval;
+        b.useEvery = std::max(0, c.interval);
         if (c.interval == 0) doUse(b);
         notice("假人 " + b.name + "：使用 " + repeatText(c.interval));
         break;
     case Verb::Jump:
-        b.jumpEvery = c.interval;
+        b.jumpEvery = std::max(0, c.interval);
         if (c.interval == 0) call<bool>(gB->jump, p);
         break;
     case Verb::Stop:
@@ -372,6 +392,14 @@ void runCommand(void *snh, void *host, const lamium::bot::Command &c) {
     switch (c.verb) {
     case Verb::Help:
         notice(std::string("TechKi 假人 ") + kVersion + "\n" + lamium::bot::helpText());
+        return;
+    case Verb::Panel:
+        if (!host) {
+            notice("假人：找不到你自己");
+            return;
+        }
+        gPanelOpen.store(true);
+        notice("假人面板已打开（右边），点「关闭」收起");
         return;
     case Verb::Bad:
         notice("假人：" + c.error);
@@ -434,6 +462,7 @@ void handleDetour(void *snh, void *netId, void *packet) {
                 using GetPlayerFn = void *(*)(void *, void *, std::uint8_t);
                 const auto sub = *(static_cast<const std::uint8_t *>(packet) + gB->subOff);
                 void *host = reinterpret_cast<GetPlayerFn>(at(gB->getServerPlayer))(snh, netId, sub);
+                if (host) gHost.store(host);
                 runCommand(snh, host, c);
                 return;  // 吞掉：不交给游戏，免得提示「未知命令」
             }
@@ -446,6 +475,13 @@ void tickDetour(void *snh) {
     if (gOrigTick) gOrigTick(snh);
     std::lock_guard lock(gBotMutex);
     ++gTick;
+    std::vector<lamium::bot::Command> queued;
+    {
+        std::lock_guard panel(gPanelMutex);
+        queued.swap(gPanelQueue);
+    }
+    for (const auto &c : queued)
+        if (void *host = gHost.load()) runCommand(snh, host, c);
     pruneDead();
     for (std::size_t i = 0; i < gBots.size(); ++i) {
         Bot &b = gBots[i];
@@ -453,6 +489,113 @@ void tickDetour(void *snh) {
         if (b.useEvery > 0 && b.player && gTick % std::uint64_t(b.useEvery) == 0) doUse(b);
         if (b.jumpEvery > 0 && b.player && gTick % std::uint64_t(b.jumpEvery) == 0) call<bool>(gB->jump, b.player);
     }
+    if (gPanelOpen.load(std::memory_order_relaxed)) {
+        std::vector<PanelBot> snap;
+        for (const auto &b : gBots)
+            if (b.player) snap.push_back({b.name, b.attackEvery, b.useEvery, b.jumpEvery, b.slot});
+        std::lock_guard panel(gPanelMutex);
+        gPanelBots.swap(snap);
+    }
+}
+
+// 自己（发 /bot 的玩家）没了：退出世界之类，面板收起，不再用这个指针
+DtorFn gOrigPlayerDtor = nullptr;
+void *playerDtorDetour(void *self) {
+    void *expected = self;
+    if (gHost.compare_exchange_strong(expected, nullptr)) gPanelOpen.store(false);
+    return gOrigPlayerDtor ? gOrigPlayerDtor(self) : self;
+}
+
+// ---- 面板按钮 ----
+enum PanelId {
+    kClose = 1, kSpawn, kSelAll, kAttack, kAttackHold, kUse, kUseHold, kJump, kFwd, kBack, kLeft, kRight, kStop,
+    kTp, kLook, kLookMe, kDrop, kKill,
+    kSelBot = 100,  // + 第几个假人
+    kSlot = 200,    // + 0..8
+};
+
+// 在 gPanelMutex 里调用
+void panelPress(int id) {
+    using lamium::bot::Command;
+    using lamium::bot::Verb;
+    const PanelBot *sel = nullptr;
+    for (const auto &b : gPanelBots)
+        if (b.name == gSelected) sel = &b;
+    if (id == kClose) {
+        gPanelOpen.store(false);
+        return;
+    }
+    if (id == kSelAll) {
+        gSelected = "all";
+        return;
+    }
+    if (id >= kSelBot && id < kSlot) {
+        const std::size_t i = std::size_t(id - kSelBot);
+        if (i < gPanelBots.size()) gSelected = gPanelBots[i].name;
+        return;
+    }
+    if (id == kKill && !sel) {
+        notice("假人：先在上面点选一个假人再删除");
+        return;
+    }
+    Command c;
+    c.target = sel ? gSelected : "all";
+    auto toggle = [&](Verb v, int current) {
+        c.verb = v;
+        c.interval = sel && current == 1 ? -1 : 1;
+    };
+    switch (id) {
+    case kSpawn: c.verb = Verb::Spawn; break;
+    case kAttack: c.verb = Verb::Attack; break;
+    case kAttackHold: toggle(Verb::Attack, sel ? sel->attack : 0); break;
+    case kUse: c.verb = Verb::Use; break;
+    case kUseHold: toggle(Verb::Use, sel ? sel->use : 0); break;
+    case kJump: c.verb = Verb::Jump; break;
+    case kFwd: c.verb = Verb::Move; c.moveZ = 1.f; break;
+    case kBack: c.verb = Verb::Move; c.moveZ = -1.f; break;
+    case kLeft: c.verb = Verb::Move; c.moveX = 1.f; break;
+    case kRight: c.verb = Verb::Move; c.moveX = -1.f; break;
+    case kStop: c.verb = Verb::Stop; break;
+    case kTp: c.verb = Verb::Tp; break;
+    case kLook: c.verb = Verb::Look; break;
+    case kLookMe: c.verb = Verb::LookMe; break;
+    case kDrop: c.verb = Verb::Drop; break;
+    case kKill: c.verb = Verb::Kill; break;
+    default:
+        if (id >= kSlot && id < kSlot + 9) {
+            c.verb = Verb::Slot;
+            c.slot = id - kSlot;
+        } else {
+            return;
+        }
+    }
+    gPanelQueue.push_back(std::move(c));
+}
+
+bool onTouch(const pl::input::TouchEvent &e) {
+    if (!gPanelOpen.load(std::memory_order_relaxed)) return false;
+    const int action = e.action & 0xff;
+    std::lock_guard lock(gPanelMutex);
+    const float *r = gPanelRect;
+    if (e.x < r[0] || e.y < r[1] || e.x > r[0] + r[2] || e.y > r[1] + r[3]) return false;  // 面板外面照常给游戏
+    if (action == 0 || action == 5) {  // ACTION_DOWN / ACTION_POINTER_DOWN
+        for (const auto &h : gHits) {
+            if (e.x >= h.x && e.y >= h.y && e.x <= h.x + h.w && e.y <= h.y + h.h) {
+                panelPress(h.id);
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+float textWidth(std::string_view text, float size) {
+    float w = 0;
+    for (unsigned char ch : text) {
+        if (ch < 0x80) w += size * 0.55f;
+        else if ((ch & 0xC0) != 0x80) w += size;
+    }
+    return w;
 }
 
 bool hookAt(std::uintptr_t va, void *detour, void *orig) {
@@ -476,7 +619,9 @@ public:
             const bool a = hookAt(gB->handle, reinterpret_cast<void *>(&handleDetour), &gOrigHandle);
             const bool b = hookAt(gB->onTick, reinterpret_cast<void *>(&tickDetour), &gOrigTick);
             const bool c = hookAt(gB->simDtor, reinterpret_cast<void *>(&simDtorDetour), &gOrigDtor);
-            mStatus = a && b && c ? "" : "TechKi 假人：有函数没挂上，可能用不了";
+            const bool d = hookAt(gB->playerDtor, reinterpret_cast<void *>(&playerDtorDetour), &gOrigPlayerDtor);
+            mStatus = a && b && c && d ? "" : "TechKi 假人：有函数没挂上，可能用不了";
+            pl::input::registerTouchCallback(&onTouch);
         }
         mSelf.getLogger().info("Bot: {}", mStatus.empty() ? "ok" : mStatus);
         if (!mStatus.empty()) notice(mStatus);
@@ -487,7 +632,7 @@ public:
         const bool registered = pl::modmenu::ModuleBuilder(kModuleId, "TechKi 假人")
             .modId(mSelf.getId())
             .description((mStatus.empty() ? std::string() : mStatus + "\n") +
-                         "在单人或自己开的世界里，用聊天指令生成和操控假人。输 /bot 看用法。\n" + lamium::bot::helpText())
+                         "在单人或自己开的世界里生成和操控假人。聊天里输 /bot 打开面板，/bot help 看指令。\n" + lamium::bot::helpText())
             .defaultEnabled(true)
             .onToggle([](std::string_view, bool on) { gEnabled.store(on); })
             .registerModule();
@@ -505,6 +650,127 @@ public:
     }
 
 private:
+    using Cmd = pl::modmenu::DrawCommand;
+    using CmdType = pl::modmenu::DrawCommandType;
+
+    static void rect(std::vector<Cmd> &out, float x, float y, float w, float h, std::uint32_t color, float radius) {
+        Cmd c;
+        c.type = CmdType::RectFilled;
+        c.x = x;
+        c.y = y;
+        c.w = w;
+        c.h = h;
+        c.color = color;
+        c.x3 = radius;
+        out.push_back(std::move(c));
+    }
+    static void text(std::vector<Cmd> &out, float x, float y, std::string s, std::uint32_t color, float size) {
+        Cmd c;
+        c.type = CmdType::Text;
+        c.x = x;
+        c.y = y;
+        c.text = std::move(s);
+        c.color = color;
+        c.size = size;
+        out.push_back(std::move(c));
+    }
+
+    // 在 gPanelMutex 里调用：画面板，同时记下每个按钮的位置给触摸用
+    static void buildPanel(std::vector<Cmd> &out, float W, float H) {
+        constexpr std::uint32_t kBg = 0xD8101418u, kBtn = 0xFF2A3340u, kOn = 0xFF2F7FD0u, kRed = 0xFF8A2A2Au,
+                                kText = 0xFFFFFFFFu, kDim = 0xFFB8C0CCu;
+        const float pw = std::min(W * 0.46f, 820.f);
+        const float px = W - pw - 20.f, py = H * 0.10f;
+        const float pad = 12.f, gap = 8.f;
+        const float bh = std::clamp(H * 0.07f, 40.f, 72.f);
+        const float fs = bh * 0.42f;
+        gHits.clear();
+        std::vector<Cmd> body;
+        auto button = [&](float x, float y, float w, float h, const std::string &label, int id, std::uint32_t color) {
+            rect(body, x, y, w, h, color, 8.f);
+            const float f = std::min(fs, (w - 6.f) / std::max(1.f, textWidth(label, 1.f)));
+            text(body, x + (w - textWidth(label, f)) / 2.f, y + h / 2.f + f * 0.36f, label, kText, f);
+            gHits.push_back({x, y, w, h, id});
+        };
+        const PanelBot *sel = nullptr;
+        for (const auto &b : gPanelBots)
+            if (b.name == gSelected) sel = &b;
+        if (!sel) gSelected = "all";
+
+        float y = py + pad;
+        // 标题 + 关闭
+        text(body, px + pad, y + bh * 0.5f + fs * 0.36f, std::string("TechKi 假人 ") + kVersion, kDim, fs * 0.9f);
+        button(px + pw - pad - bh * 1.8f, y, bh * 1.8f, bh * 0.85f, "关闭", kClose, kRed);
+        y += bh * 0.85f + gap;
+        // 选假人
+        {
+            float x = px + pad;
+            auto chip = [&](const std::string &label, int id, bool on) {
+                const float w = textWidth(label, fs) + 2 * pad;
+                if (x + w > px + pw - pad) {
+                    x = px + pad;
+                    y += bh * 0.8f + gap;
+                }
+                button(x, y, w, bh * 0.8f, label, id, on ? kOn : kBtn);
+                x += w + gap;
+            };
+            chip("全部", kSelAll, !sel);
+            for (std::size_t i = 0; i < gPanelBots.size() && i < 20; ++i)
+                chip(gPanelBots[i].name, kSelBot + int(i), sel == &gPanelBots[i]);
+            chip("＋ 生成", kSpawn, false);
+            y += bh * 0.8f + gap;
+        }
+        // 动作
+        const float bw5 = (pw - 2 * pad - 4 * gap) / 5.f;
+        auto row5 = [&](std::initializer_list<std::tuple<const char *, int, bool>> items) {
+            float x = px + pad;
+            for (const auto &[label, id, on] : items) {
+                button(x, y, bw5, bh, label, id, id == kKill ? kRed : on ? kOn : kBtn);
+                x += bw5 + gap;
+            }
+            y += bh + gap;
+        };
+        const bool atk = sel && sel->attack == 1, use = sel && sel->use == 1;
+        row5({{"攻击", kAttack, false}, {"连续攻击", kAttackHold, atk}, {"使用", kUse, false}, {"连续使用", kUseHold, use},
+              {"跳", kJump, false}});
+        row5({{"前进", kFwd, false}, {"后退", kBack, false}, {"左移", kLeft, false}, {"右移", kRight, false},
+              {"停下", kStop, false}});
+        row5({{"传送到我", kTp, false}, {"看准星", kLook, false}, {"看我", kLookMe, false}, {"丢一组", kDrop, false},
+              {"删除", kKill, false}});
+        // 快捷栏
+        {
+            const float bw9 = (pw - 2 * pad - 8 * gap) / 9.f;
+            float x = px + pad;
+            for (int i = 0; i < 9; ++i) {
+                button(x, y, bw9, bh * 0.8f, std::to_string(i + 1), kSlot + i, sel && sel->slot == i ? kOn : kBtn);
+                x += bw9 + gap;
+            }
+            y += bh * 0.8f + gap;
+        }
+        // 状态
+        std::string st;
+        if (gPanelBots.empty()) {
+            st = "还没有假人：点「＋ 生成」";
+        } else if (!sel) {
+            st = "对全部 " + std::to_string(gPanelBots.size()) + " 个假人操作";
+        } else {
+            auto rep = [](int every) {
+                return every <= 0 ? std::string("关") : every == 1 ? std::string("连续") : "每" + std::to_string(every) + "刻";
+            };
+            st = sel->name + "：攻击 " + rep(sel->attack) + " · 使用 " + rep(sel->use) + " · 跳 " + rep(sel->jump) +
+                 " · 第 " + std::to_string(sel->slot + 1) + " 格";
+        }
+        text(body, px + pad, y + fs * 1.0f, st, kDim, fs * 0.85f);
+        y += fs * 1.4f + pad;
+
+        gPanelRect[0] = px;
+        gPanelRect[1] = py;
+        gPanelRect[2] = pw;
+        gPanelRect[3] = y - py;
+        rect(out, px, py, pw, y - py, kBg, 14.f);
+        for (auto &c : body) out.push_back(std::move(c));
+    }
+
     void drawLoop() {
         using namespace std::chrono;
         bool shown = false;
@@ -516,39 +782,30 @@ private:
                 while (!gNotes.empty() && gNotes.front().second < now) gNotes.pop_front();
                 for (const auto &n : gNotes) lines.push_back(n.first);
             }
-            if (!lines.empty() || shown) {
-                std::vector<pl::modmenu::DrawCommand> cmds;
+            const bool panel = gPanelOpen.load();
+            if (!lines.empty() || panel || shown) {
+                std::vector<Cmd> cmds;
+                const auto surface = pl::modmenu::getHudSurfaceSize();
+                const float H = surface.height > 0 ? surface.height : 1080.0f;
+                const float W = surface.width > 0 ? surface.width : 1920.0f;
                 if (!lines.empty()) {
-                    const auto surface = pl::modmenu::getHudSurfaceSize();
-                    const float H = surface.height > 0 ? surface.height : 1080.0f;
-                    const float W = surface.width > 0 ? surface.width : 1920.0f;
                     const float y0 = H * 0.42f;
-                    pl::modmenu::DrawCommand bg;
-                    bg.type = pl::modmenu::DrawCommandType::RectFilled;
-                    bg.x = 12;
-                    bg.y = y0 - 30;
-                    bg.w = std::min(W * 0.6f, 900.0f);
-                    bg.h = 30.f * float(lines.size()) + 14.f;
-                    bg.color = 0x99000000u;
-                    bg.x3 = 10;
-                    cmds.push_back(bg);
+                    rect(cmds, 12, y0 - 30, std::min(W * (panel ? 0.45f : 0.6f), 900.0f), 30.f * float(lines.size()) + 14.f,
+                         0x99000000u, 10);
                     float y = y0;
                     for (auto &l : lines) {
-                        pl::modmenu::DrawCommand t;
-                        t.type = pl::modmenu::DrawCommandType::Text;
-                        t.x = 24;
-                        t.y = y;
-                        t.text = std::move(l);
-                        t.color = 0xFFFFE08Au;
-                        t.size = 24;
-                        cmds.push_back(std::move(t));
+                        text(cmds, 24, y, std::move(l), 0xFFFFE08Au, 24);
                         y += 30;
                     }
                 }
+                if (panel) {
+                    std::lock_guard lock(gPanelMutex);
+                    buildPanel(cmds, W, H);
+                }
                 pl::modmenu::submitDrawCommands(kModuleId, cmds);
-                shown = !lines.empty();
+                shown = !lines.empty() || panel;
             }
-            std::this_thread::sleep_for(milliseconds(100));
+            std::this_thread::sleep_for(milliseconds(panel ? 50 : 100));
         }
         pl::modmenu::submitDrawCommands(kModuleId, {});
     }

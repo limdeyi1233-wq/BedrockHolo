@@ -8,7 +8,8 @@ namespace lamium::bot {
 
 enum class Verb {
     None,     // 不是 /bot 指令
-    Help,     // /bot 或 /bot help
+    Panel,    // /bot 或 /bot panel：打开面板
+    Help,     // /bot help
     Spawn,    // /bot spawn [名字]
     List,     // /bot list
     Kill,     // /bot 名字 kill
@@ -31,7 +32,7 @@ struct Command {
     Verb verb = Verb::None;
     std::string target;  // 假人名字，all = 全部
     std::string name;    // spawn 的名字（空 = 自动起名）
-    int interval = 0;    // 攻击/使用/跳：0 = 一次，1 = 每刻（连续），N = 每 N 刻
+    int interval = 0;    // 攻击/使用/跳：0 = 一次，1 = 每刻（连续），N = 每 N 刻，-1 = 停掉这一项（面板用）
     float moveX = 0.f;   // 本地坐标：+x 左，+z 前
     float moveZ = 0.f;
     int slot = -1;       // 0..8

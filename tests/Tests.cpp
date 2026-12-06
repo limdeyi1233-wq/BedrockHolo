@@ -1334,7 +1334,9 @@ static void testBot() {
   using namespace lamium::bot;
   CHECK(parse("/say hi").verb == Verb::None);
   CHECK(parse("/bots").verb == Verb::None);
-  CHECK(parse("/bot").verb == Verb::Help);
+  CHECK(parse("/bot").verb == Verb::Panel);
+  CHECK(parse("/假人 面板").verb == Verb::Panel);
+  CHECK(parse("/bot help").verb == Verb::Help);
   CHECK(parse("/假人 帮助").verb == Verb::Help);
   CHECK(parse("/bot list").verb == Verb::List);
   {

@@ -69,7 +69,11 @@ Command parse(std::string_view text) {
     while (!text.empty() && (text.front() == ' ' || text.front() == '/')) text.remove_prefix(1);
     auto w = split(text);
     if (w.empty() || !is(w[0], {"bot", "假人"})) return c;
-    if (w.size() == 1 || is(w[1], {"help", "帮助", "?"})) {
+    if (w.size() == 1 || is(w[1], {"panel", "面板"})) {
+        c.verb = Verb::Panel;
+        return c;
+    }
+    if (is(w[1], {"help", "帮助", "?"})) {
         c.verb = Verb::Help;
         return c;
     }
@@ -152,7 +156,8 @@ Command parse(std::string_view text) {
 }
 
 const char *helpText() {
-    return "/bot spawn 名字 —— 在你脚下生成假人\n"
+    return "/bot —— 打开假人面板（/bot help 看指令）\n"
+           "/bot spawn 名字 —— 在你脚下生成假人\n"
            "/bot list —— 列出假人\n"
            "/bot 名字 kill / tp / look / lookme / stop / respawn\n"
            "/bot 名字 attack / use / jump [连续 | 每几刻]\n"

@@ -98,6 +98,17 @@ class Lib:
                 out += [s + 8 for s in self.byaddend.get(ti, [])]
         return sorted(set(out))
 
+    def main_vtable(self, name):
+        """The longest vtable of the class (its own one, not an empty construction/secondary vtable)."""
+        best, n_best = None, -1
+        for ap in self.vtables(name):
+            n = 0
+            while ap + 8 * n in self.rel:
+                n += 1
+            if n > n_best:
+                best, n_best = ap, n
+        return best
+
     def slot(self, ap, i):
         """Vtable entry i, or None past the end of this vtable (the next one starts with a plain offset-to-top)."""
         for k in range(i + 1):
@@ -272,6 +283,11 @@ def main():
     r['sim_dtor'] = lib.slot(sim[0], 8)
     d0 = lib.slot(sim[0], 9)
     need(r['sim_dtor'] in lib.calls(d0, 12), 'deleting dtor calls slot 8')
+    sp = lib.main_vtable('ServerPlayer')
+    need(sp, 'ServerPlayer vtable')
+    r['player_dtor'] = lib.slot(sp, 8)
+    need(r['player_dtor'] in lib.calls(lib.slot(sp, 9), 12), 'ServerPlayer deleting dtor calls slot 8')
+    print('ServerPlayer dtor', hex(r['player_dtor']))
     sim_tp = lib.slot(sim[0], 22)
     print('SimulatedPlayer vtable', hex(r['sim_vt']), 'dtor', hex(r['sim_dtor']), 'teleportTo (slot 22)', hex(sim_tp))
 
@@ -404,7 +420,7 @@ def main():
     print('        {%s},' % ', '.join('{"%s", %d, %#x}' % a for a in r['anchors']))
     fields = ['handle', 'get_server_player', 'on_tick', 'create', 'sim_dtor', 'sim_vt', 'set_selected_slot', 'get_dim',
               'jump', 'local_move', 'stop_moving', 'attack', 'use_item_in_slot', 'interact', 'stop_destroying',
-              'stop_interacting', 'stop_using_item', 'drop_selected', 'disconnect', 'respawn', 'look_at']
+              'stop_interacting', 'stop_using_item', 'drop_selected', 'disconnect', 'respawn', 'look_at', 'player_dtor']
     print('        ' + ', '.join('%#x' % r[f] for f in fields) + ',')
     print('        %#x, %#x, %#x, %#x, %#x, %#x, %#x, 22,' % (
         r['snh_level'], r['level_get_nec'], r['nec_off'], r['sub_off'], r['cmd_off'], r['pos'], r['rot']))
