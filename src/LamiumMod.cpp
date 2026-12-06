@@ -61,7 +61,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.31.1";
+constexpr const char *kVersion = "0.31.2";
 constexpr const char *kModuleId = "bedrockholo.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -1671,6 +1671,10 @@ private:
           want = mSettings.autoSprint || mSettings.edgeGuard;
         }
         want = want || mAutoAttack || mHoldAttack || mAutoUse;
+        {
+          std::lock_guard lock(mMutex);
+          want = want || mSettings.noBreakCooldown; // this client's GameMode is reached from the input hook
+        }
         if (want) { // hooked only when used
           std::string status;
           inputDone = game::input::install(status);
@@ -1788,6 +1792,7 @@ private:
                  (r->from >= 9 ? "（从背包）" : "（从第 " + std::to_string(r->from + 1) + " 格）"));
         const auto nowMs = duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
         game::server::setActive(s.printer || s.autoSelect || s.materials || s.restock || s.toolSwitch || s.toolGuard ||
+                                s.noBreakCooldown ||
                                 s.containerPreview || mPasteShown ||
                                 nowMs < mPasteArmedUntil.load());
         if (mPasteRequest.exchange(false)) startPaste(s, *lf);

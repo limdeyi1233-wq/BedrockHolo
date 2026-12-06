@@ -182,10 +182,18 @@ std::atomic<std::uint64_t> gContinueClient{0}, gContinueServer{0}, gWaitsSkipped
 void *gContinueOriginal = nullptr;
 
 /** No wait between broken blocks on this GameMode (or the game's own wait back, once switched off). */
+std::atomic_bool gDelaySeen{false}; // the game's 250 ms seen at the expected field: the layout checks out
+std::atomic<std::uint64_t> gClientModeSeen{0}, gServerModeSeen{0};
+std::string gHookNote = "未安装"; // how finding / hooking startDestroyBlock went (under gMutex)
+
 void applyCooldown(void *gameMode) {
-  if (!gameMode || !gCode.cooldown) return;
+  if (!gameMode) return;
   auto *base = static_cast<std::uint8_t *>(gameMode);
   auto *delay = reinterpret_cast<std::int64_t *>(base + kDestroyDelayOff);
+  if (!gCode.cooldown && !gDelaySeen.load(std::memory_order_relaxed)) {
+    if (*delay != 250) return; // the code check failed and the field does not hold the known value: not touched
+    gDelaySeen = true;
+  }
   if (gNoCooldown.load(std::memory_order_relaxed)) {
     if (*delay < 0 || *delay >= 10000) return; // not the layout expected: leave it alone
     if (*delay > 0) {
@@ -1239,6 +1247,13 @@ void serverTick(void *self) {
     preview = gPreview;
     pal = gPalette;
   }
+  if ((gNoCooldown.load(std::memory_order_relaxed) || gDefaultDelay.load() > 0) && S.gameModeOff) {
+    const auto g = rd(reinterpret_cast<std::uintptr_t>(S.player) + S.gameModeOff);
+    if (heapPtr(g) && (rd(g) == gCode.survivalVt || typeNameOf(S.map, g) == "8GameMode")) {
+      gServerModeSeen.fetch_add(1, std::memory_order_relaxed);
+      applyCooldown(reinterpret_cast<void *>(g));
+    }
+  }
   HandInfo hand;
   if (toolGuard && S.inventory && gCode.items && gCode.select && !creative()) runToolGuard(guardLeft, hand);
   std::optional<ContainerView> view;
@@ -1401,13 +1416,16 @@ bool install(std::string &status) {
     c.containerInit = slotOf(contVt, kSlotContainerInit);
   // SurvivalMode::startDestroyBlock: a trial-mode check, then a tail call to GameMode::startDestroyBlock, which
   // starts with the player (ldr x0, [x0, #8]).
+  std::string hookNote = c.survivalVt ? "找不到跳转" : "找不到 SurvivalMode";
   if (c.survivalVt) {
     const auto fn = slotOf(c.survivalVt, kSlotStartDestroy);
     for (std::size_t i = 0; i < 16 && mod->isCode(fn); i++) {
       const auto w = word(fn + i * 4);
       if ((w & 0xFC000000u) != 0x14000000u) continue;
       const auto target = fn + i * 4 + std::uintptr_t(std::int64_t(std::int32_t(w << 6) >> 6) * 4);
+      hookNote = "目标不符 +" + hex(target - mod->base());
       if (mod->isCode(target) && hasWord(*mod, target, 24, 0xF9400400u)) {
+        hookNote = "找到 +" + hex(target - mod->base());
         c.startDestroy = target;
         // ldr x8, [x20, #0xa0] / str x8, [x20, #0x90]: mNoDestroyUntil = now + delay, after an instant break.
         c.cooldown = hasWord(*mod, target, 200, 0xF9405288u) && hasWord(*mod, target, 200, 0xF9004A88u);
@@ -1428,7 +1446,10 @@ bool install(std::string &status) {
   if (c.startDestroy &&
       pl::memory::hook(reinterpret_cast<void *>(c.startDestroy), reinterpret_cast<void *>(&startDestroyDetour),
                        &gStartDestroyOriginal) != 0)
-    gCode.startDestroy = 0, gCode.cooldown = false;
+    gCode.startDestroy = 0, gCode.cooldown = false, hookNote += " 挂钩失败";
+  else if (c.startDestroy)
+    hookNote += c.cooldown ? " 已挂钩" : " 已挂钩（冷却字段没对上）";
+  gHookNote = hookNote;
   if (c.continueDestroy && gCode.cooldown &&
       pl::memory::hook(reinterpret_cast<void *>(c.continueDestroy), reinterpret_cast<void *>(&continueDestroyDetour),
                        &gContinueOriginal) != 0)
@@ -1607,14 +1628,21 @@ void setTools(bool autoSwitch, bool guard, int guardLeft) {
 
 void setNoBreakCooldown(bool on) { gNoCooldown = on; }
 
+bool noBreakCooldownWanted() { return gNoCooldown.load(std::memory_order_relaxed) || gDefaultDelay.load() > 0; }
+
+void applyBreakCooldown(void *gameMode) {
+  gClientModeSeen.fetch_add(1, std::memory_order_relaxed);
+  applyCooldown(gameMode);
+}
+
 std::string cooldownStatus() {
   std::lock_guard lock(gMutex);
   if (!gInstallDone || !gCode.playerVt) return "挖掘冷却：" + gInstallStatus;
-  if (!gCode.startDestroy || !gCode.cooldown) return "挖掘冷却：没找到挖方块的函数，不可用";
-  return "挖掘冷却：已去掉（原来 " + std::to_string(gDefaultDelay.load()) + " 毫秒，跳过等待 " +
+  return "挖掘冷却：" + std::string(gCode.cooldown || gDelaySeen ? "已去掉" : "还没找到冷却数值") + "（原来 " + std::to_string(gDefaultDelay.load()) + " 毫秒，跳过等待 " +
          std::to_string(gWaitsSkipped.load()) + " 次）  挖：开始 " + std::to_string(gDestroyCalls.load()) + "  继续 本机 " +
          std::to_string(gContinueClient.load()) + " / 世界 " + std::to_string(gContinueServer.load()) +
-         (gCode.continueDestroy ? "" : "（继续挖的函数没接上）");
+         "  改：本机 " + std::to_string(gClientModeSeen.load()) + " / 世界 " + std::to_string(gServerModeSeen.load()) +
+         "  函数：" + gHookNote;
 }
 
 void setContainerPreview(bool on) {
@@ -1636,7 +1664,7 @@ std::string toolStatus() {
   std::string out = "工具：";
   out += gCode.items ? "" : "物品函数不一致，不可用 ";
   out += gToolSwitch ? (gCode.startDestroy ? "自动换工具（开始挖 " + std::to_string(gDestroyCalls.load()) + " 次）"
-                                           : "自动换工具：没找到挖方块的函数")
+                                           : "自动换工具：没找到挖方块的函数（" + gHookNote + "）")
                      : "";
   if (gToolGuard) {
     out += "  手上";

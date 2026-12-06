@@ -100,6 +100,10 @@ void setTools(bool autoSwitch, bool guard, int guardLeft);
  */
 void setNoBreakCooldown(bool on);
 std::string cooldownStatus();
+/** Whether this client's GameMode should be visited (switched on, or the game's wait still to be put back). */
+bool noBreakCooldownWanted();
+/** Client thread: applies the switch to this client's GameMode (found by the input hook). */
+void applyBreakCooldown(void *gameMode);
 /** One line for the overlay: what the tools did last. */
 std::string toolStatus();
 /** The last tool change, once. */
