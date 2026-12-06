@@ -172,14 +172,16 @@ void chunkBorders(Builder &b, HelperMesh &m, const SurfaceMap &s, const Options 
       const int mx = mod16(wx), mz = mod16(wz);
       if (mx != 0 && mx != 15 && mz != 0 && mz != 15) continue; // nothing to paint inside a chunk
       if (std::hypot(wx + 0.5 - o.eye[0], wz + 0.5 - o.eye[2]) > kChunkRange + 1) continue;
+      // Only full blocks: a campfire, slab or water would be outlined as a whole block.
+      const bool full = s.fullAt(wx, wz);
       const int top[3] = {wx, t, wz};
-      paintFace(b, m, top, 1, true, o);
+      if (full) paintFace(b, m, top, 1, true, o);
       // The sides down to a lower neighbour.
       static constexpr int kSides[4][3] = {{1, 0, 1}, {-1, 0, 0}, {0, 1, 1}, {0, -1, 0}}; // dx, dz, high
       for (const auto &sd : kSides) {
         const int n = s.at(wx + sd[0], wz + sd[1]);
         if (n == kU || n >= t) continue;
-        for (int y = std::max(n + 1, t - 24); y <= t; y++) {
+        for (int y = std::max(n + 1, t - 24); y <= (full ? t : t - 1); y++) {
           const int blk[3] = {wx, y, wz};
           paintFace(b, m, blk, sd[0] != 0 ? 0 : 2, sd[2] != 0, o);
         }

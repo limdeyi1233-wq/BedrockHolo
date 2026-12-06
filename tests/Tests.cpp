@@ -980,6 +980,7 @@ static void testHelpers() {
   SurfaceMap sm;
   sm.minX = 0, sm.minZ = 0, sm.size = 33;
   sm.top.assign(33 * 33, 64);
+  sm.full.assign(33 * 33, 1);
   helpers::Options oc;
   oc.chunks = true;
   oc.eye[0] = 10, oc.eye[1] = 67, oc.eye[2] = 10;
@@ -1007,6 +1008,10 @@ static void testHelpers() {
   for (std::size_t i = mb->occluderIndexCount; i < mb->indices.size(); i += 6)
     blueB += mb->vertices[mb->indices[i]].color[0] == 0 && mb->vertices[mb->indices[i]].color[2] == 255;
   CHECK(blueB > blueQuads * 4);
+  // Tops that are not full blocks (a campfire, a slab) are not outlined.
+  sm.full.assign(33 * 33, 0);
+  auto mn = helpers::build(nullptr, &sm, oc);
+  CHECK(!mn || mn->indices.size() == mn->occluderIndexCount);
 }
 
 int main(int argc, char **argv) {

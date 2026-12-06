@@ -78,10 +78,17 @@ struct SurfaceMap {
   static constexpr std::int16_t kUnknown = -32768;
   int minX = 0, minZ = 0, size = 0;
   std::vector<std::int16_t> top; // index z * size + x
+  std::vector<std::uint8_t> full; // the same: whether that top block is a full, opaque one
   [[nodiscard]] int at(int x, int z) const {
     x -= minX, z -= minZ;
     if (x < 0 || z < 0 || x >= size || z >= size) return kUnknown;
     return top[std::size_t(z) * std::size_t(size) + std::size_t(x)];
+  }
+  [[nodiscard]] bool fullAt(int x, int z) const {
+    x -= minX, z -= minZ;
+    if (x < 0 || z < 0 || x >= size || z >= size) return false;
+    const auto i = std::size_t(z) * std::size_t(size) + std::size_t(x);
+    return i < full.size() && full[i];
   }
 };
 

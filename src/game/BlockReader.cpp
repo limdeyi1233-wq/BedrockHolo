@@ -5,6 +5,7 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 
 #include "game/BlockTag.h"
@@ -400,6 +401,7 @@ struct SurfaceState {
   int orderR = -1;
   std::size_t cursor = 0;
   std::vector<std::int16_t> top; // this pass
+  std::vector<std::uint8_t> full;
   std::shared_ptr<const SurfaceMap> prev;
   int wait = 0;                  // frames before the next pass
 } gSurf;
@@ -434,13 +436,17 @@ void surfaceFrame(const ReadableMap &map, const float *cameraPos) {
     }
     const int size = 2 * st.r + 1;
     st.top.assign(std::size_t(size) * std::size_t(size), SurfaceMap::kUnknown);
+    st.full.assign(st.top.size(), 0);
     st.cursor = 0;
   }
   const int size = 2 * st.r + 1;
   int calls = 0;
+  std::uint8_t lastKind = 0, prevKind = 0; // of the last two blocks read
   const auto solid = [&](int x, int y, int z) {
     calls++;
-    return blockKind(infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(x, y, z)))) != 0;
+    prevKind = lastKind;
+    lastKind = blockKind(infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(x, y, z))));
+    return lastKind != 0;
   };
   const auto idx = [&](int dx, int dz) { return std::size_t(dz + st.r) * std::size_t(size) + std::size_t(dx + st.r); };
   while (calls < kSurfaceCallsPerFrame && st.cursor < st.order.size()) {
@@ -460,20 +466,27 @@ void surfaceFrame(const ReadableMap &map, const float *cameraPos) {
     if (hint == SurfaceMap::kUnknown) hint = st.feet - 1;
     hint = std::clamp(hint, -64, 318);
     int found = SurfaceMap::kUnknown;
+    std::uint8_t foundKind = 0;
     if (solid(x, hint, z)) {
-      for (int y = hint + 1; y <= std::min(hint + 32, 320); y++)
-        if (y == 320 || !solid(x, y, z)) {
-          found = y - 1;
+      for (int y = hint + 1; y <= std::min(hint + 32, 320); y++) {
+        if (y == 320) {
+          found = y - 1, foundKind = lastKind;
           break;
         }
+        if (!solid(x, y, z)) {
+          found = y - 1, foundKind = prevKind;
+          break;
+        }
+      }
     } else {
       for (int y = hint - 1; y >= std::max(hint - 48, -64); y--)
         if (solid(x, y, z)) {
-          found = y;
+          found = y, foundKind = lastKind;
           break;
         }
     }
     st.top[idx(dx, dz)] = std::int16_t(found);
+    st.full[idx(dx, dz)] = foundKind == 1;
   }
   if (st.cursor < st.order.size()) return;
   auto snap = std::make_shared<SurfaceMap>();
@@ -481,7 +494,9 @@ void surfaceFrame(const ReadableMap &map, const float *cameraPos) {
   snap->minZ = st.cz - st.r;
   snap->size = size;
   snap->top = std::move(st.top);
+  snap->full = std::move(st.full);
   st.top.clear();
+  st.full.clear();
   st.prev = snap;
   st.wait = 8;
   std::lock_guard lock(gMutex);
@@ -657,6 +672,13 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
     if (gSourceCands[i].p == gSource) which = i + 1;
   std::snprintf(buf, sizeof(buf), "方块读取：脚下 %s  已知方块 %zu 种  检查 %zu 格%s  来源 %zu/%zu", gFeetName.c_str(),
                 gInfos.size(), gWork.size(), failed ? "（有读不出的）" : "", which, gSourceCands.size());
+  if (gPowerSnap) {
+    std::size_t zero = 0;
+    for (const auto &c : gPowerSnap->cells) zero += c.power == 0;
+    char more[96];
+    std::snprintf(more, sizeof(more), "  红石线 %zu（没能量 %zu）", gPowerSnap->cells.size(), zero);
+    std::strncat(buf, more, sizeof(buf) - std::strlen(buf) - 1);
+  }
   gStatus = buf;
   if (gTags.tagOffset() != SIZE_MAX && gReport.find("tag_offset") == std::string::npos) {
     std::snprintf(buf, sizeof(buf), "tag_offset=0x%zx\n", gTags.tagOffset());
