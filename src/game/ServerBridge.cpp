@@ -23,6 +23,7 @@
 #include "game/GameModule.h"
 #include "game/ItemNbt.h"
 #include "game/Memory.h"
+#include "game/SoulFreecam.h"
 #include "schematic/Verify.h"
 
 namespace lamium::game::server {
@@ -280,7 +281,8 @@ bool hasWord(const GameModule &mod, std::uintptr_t fn, std::size_t n, std::uint3
   return false;
 }
 
-std::uintptr_t slotOf(std::uintptr_t vt, std::size_t i) { return *reinterpret_cast<const std::uintptr_t *>(vt + i * 8); }
+// Through 灵魂出窍's guard: the slots it replaced read as the game's own functions.
+std::uintptr_t slotOf(std::uintptr_t vt, std::size_t i) { return soulcam::slotValue(vt + i * 8); }
 
 template <class Fn> Fn virtualFn(const void *object, std::size_t slot) {
   const auto vt = *reinterpret_cast<const std::uintptr_t *>(object);

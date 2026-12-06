@@ -1021,6 +1021,17 @@ void sendDetour(void *self, void *packet) {
 std::mutex gInstallMutex;
 bool gInstalled = false;
 std::string gInstallStatus;
+std::atomic<bool> gOtherMod{false};  // 单独的灵魂出窍模组也在：我们的钩子什么都不做
+
+bool otherModMapped() {
+    FILE *maps = std::fopen("/proc/self/maps", "r");
+    if (!maps) return false;
+    char line[512];
+    bool other = false;
+    while (!other && std::fgets(line, sizeof line, maps)) other = std::strstr(line, "libsoul_freecam.so") != nullptr;
+    std::fclose(maps);
+    return other;
+}
 
 // 装一个 RTTI vtable 槽上的内联 hook，成功返回目标地址
 std::uintptr_t hookSlot(std::string_view rtti, std::size_t slot, void *detour, void *orig) {
@@ -1043,16 +1054,11 @@ bool install(std::string &status) {
     }
     gInstalled = true;
     // 单独的灵魂出窍模组还装着：两个一起挂同一批函数会打架，这次不启用内置的
-    if (FILE *maps = std::fopen("/proc/self/maps", "r")) {
-        char line[512];
-        bool other = false;
-        while (!other && std::fgets(line, sizeof line, maps)) other = std::strstr(line, "libsoul_freecam.so") != nullptr;
-        std::fclose(maps);
-        if (other) {
-            gInstallStatus = "灵魂出窍：单独的「灵魂出窍」模组还装着，请在 LeviLauncher 里删掉它（已经合并进来了）；这次先不启用内置的";
-            status = gInstallStatus;
-            return true;
-        }
+    if (otherModMapped()) {
+        gOtherMod.store(true);
+        gInstallStatus = "灵魂出窍：单独的「灵魂出窍」模组还装着，请在 LeviLauncher 里删掉它（已经合并进来了）；这次先不启用内置的";
+        status = gInstallStatus;
+        return true;
     }
     // 版本保护：不是 1.26.20 就一个 hook 都不装（地址全是按这一版逆向的）
     gVersionOk = checkGameVersion();
@@ -1114,9 +1120,26 @@ bool install(std::string &status) {
     return true;
 }
 
+bool checkOtherMod() {
+    if (gOtherMod.load()) return false;  // 早就知道了
+    if (!otherModMapped()) return false;
+    gOtherMod.store(true);
+    gEnabled.store(false);
+    gWant.store(false);
+    return true;
+}
+
+std::uintptr_t slotValue(std::uintptr_t slotAddr) {
+    for (std::size_t i = 0; i < kGuardCount; ++i) {
+        if (gGuardPatched[i] && at(kGuardPatches[i].vt) + kGuardPatches[i].slot * 8 == slotAddr) return gGuardOrigSlot[i];
+    }
+    return *reinterpret_cast<const std::uintptr_t *>(slotAddr);
+}
+
 void set(const Options &o) {
-    gEnabled.store(o.enabled, std::memory_order_relaxed);
-    if (!o.enabled) gWant.store(false, std::memory_order_relaxed);  // 在外面的话飞回来
+    const bool enabled = o.enabled && !gOtherMod.load(std::memory_order_relaxed);
+    gEnabled.store(enabled, std::memory_order_relaxed);
+    if (!enabled) gWant.store(false, std::memory_order_relaxed);  // 在外面的话飞回来
     gSpeed.store(soul::clampSpeed(o.speed), std::memory_order_relaxed);
     gMaxDist.store(o.maxDistance > 0 ? o.maxDistance : 64.f, std::memory_order_relaxed);
     gRestoreLook.store(o.restoreLook, std::memory_order_relaxed);

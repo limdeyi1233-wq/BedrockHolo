@@ -2,6 +2,7 @@
 // 只用逆向确认过的 1.26.20 接口（build-id 核对不上就一个 hook 都不装），推导见 docs/灵魂出窍.md。
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -28,6 +29,10 @@ bool out();
 std::string statusLine();
 /** 调试信息：各个 hook 装上没有、计数。 */
 std::string debugLine();
+/** 刚发现单独的灵魂出窍模组也加载了时返回 true（之后内置的什么都不做）。 */
+bool checkOtherMod();
+/** vtable 槽里原来的函数：禁止交互改过的槽返回改之前的值，其他照读。 */
+std::uintptr_t slotValue(std::uintptr_t slotAddr);
 /** /fc speed N 改过的速度（取一次就清掉）。 */
 std::optional<float> takeSpeedChange();
 

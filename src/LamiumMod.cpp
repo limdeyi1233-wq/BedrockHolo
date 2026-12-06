@@ -62,7 +62,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.35.0";
+constexpr const char *kVersion = "0.35.1";
 constexpr const char *kModuleId = "bedrockholo.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -511,6 +511,11 @@ public:
     }
     game::setTextureImportDir(texturesDir());
     mSelf.getLogger().info("Loaded settings; schematics folder: {}", schematicsDir().string());
+    if (mSettings.soul) { // 和单独的灵魂出窍模组一样在加载时挂好，游戏还没开始跑这些函数
+      std::string status;
+      game::soulcam::install(status);
+      mSelf.getLogger().info("Soul: {}", status);
+    }
     return true;
   }
 
@@ -1691,6 +1696,7 @@ private:
     auto nextNightInstall = steady_clock::now();
     auto nextInputInstall = steady_clock::now();
     bool inputDone = false, shulkerDone = false, soulDone = false;
+    steady_clock::time_point soulOtherCheck{};
     auto nextShulkerInstall = steady_clock::now() + seconds(5);
     std::string inputNoted;
     auto nextHotReload = steady_clock::now() + seconds(2);
@@ -1712,8 +1718,14 @@ private:
         nextServerInstall = steady_clock::now() + seconds(3);
       }
       if (serverDone) game::server::workerUpdate();
-      // 灵魂出窍：在服务端挂好以后再装（它改 SurvivalMode 的 vtable 槽，服务端是顺着这些槽找挖方块函数的）
-      if (!soulDone && (serverDone || steady_clock::now() - start > seconds(30))) {
+      // 单独的灵魂出窍模组比我们晚加载时，加载时查不到它：过一会儿再查一次
+      if (soulDone && soulOtherCheck != steady_clock::time_point{} && steady_clock::now() >= soulOtherCheck) {
+        soulOtherCheck = {};
+        if (game::soulcam::checkOtherMod())
+          notice("灵魂出窍：单独的「灵魂出窍」模组还装着，请在 LeviLauncher 里删掉它（已经合并进来了）；这次先不用内置的");
+      }
+      // 灵魂出窍：一般在加载时已经挂好（这里只取一次结果）；加载时关着、后来才打开的在这里挂
+      if (!soulDone) {
         bool want;
         {
           std::lock_guard lock(mMutex);
@@ -1724,6 +1736,7 @@ private:
           soulDone = game::soulcam::install(status);
           mSelf.getLogger().info("Soul: {}", status);
           if (status.find("没有启用") != std::string::npos || status.find("删掉") != std::string::npos) notice(status);
+          soulOtherCheck = steady_clock::now() + seconds(10);
         }
       }
       if (hooked && !nightDone && steady_clock::now() >= nextNightInstall) {
