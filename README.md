@@ -73,6 +73,34 @@
 - 出窍时身体不会挖、放、打、用东西；身体被打（可关）、死亡、换维度时自动回到身体
 - 只支持 1.26.20（核对游戏库的 build-id），版本对不上时一个钩子都不装。用到的游戏接口和推导见 `docs/灵魂出窍.md`
 
+### 假人（单独的模组：TechKi 假人）
+
+另一个安装包 **techki-bot**，和 TechKi 分开装，可以只装其中一个。用的是游戏自带的模拟玩家（GameTest 里那个），所以**只能在单人世界或自己开的局域网世界里用**，进别人的服务器或 Realms 没有效果。
+
+在聊天里输指令（指令不会交给游戏，所以不会提示「未知命令」；结果显示在屏幕左边）：
+
+| 指令 | 作用 |
+| --- | --- |
+| `/bot` | 显示用法 |
+| `/bot spawn 名字` | 在你脚下生成假人，朝向和你一样（不写名字就叫 Bot1、Bot2……） |
+| `/bot list` | 列出假人 |
+| `/bot 名字 kill` | 删除假人 |
+| `/bot 名字 tp` | 把假人传送到你这 |
+| `/bot 名字 look` / `lookme` | 看向你准星的方向 / 看着你 |
+| `/bot 名字 attack` | 左键打一下（打它面前的生物） |
+| `/bot 名字 use` | 右键一下（先跟方块、生物互动，不行就用手上的东西） |
+| `/bot 名字 jump` | 跳一下 |
+| `/bot 名字 attack 连续`、`attack 20` | 每刻都打 / 每 20 刻（1 秒）打一次；`use`、`jump` 一样 |
+| `/bot 名字 move 前`（后 / 左 / 右） | 一直往这个方向走 |
+| `/bot 名字 stop` | 停下所有动作和移动 |
+| `/bot 名字 slot 1~9` | 手上拿快捷栏第几格 |
+| `/bot 名字 drop` / `dropall` | 丢掉手上这一组 / 丢掉快捷栏全部 |
+| `/bot 名字 respawn` | 死了以后复活 |
+
+- 名字写 `all` 就是对全部假人；指令词也可以用中文：`/假人 生成 小明`、`/假人 小明 攻击 连续`
+- 给假人东西：把物品扔到它脚下，它会自己捡起来
+- 只支持 1.26.20（核对游戏库的 build-id），版本对不上时一个钩子都不装
+
 ### 设置与调试
 
 - **通用**：方块和物品名称用中文（材料清单、准星方块、补货提示等）
@@ -85,6 +113,7 @@
 2. 下载安装包 **[techki-0.36.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-0.36.0.levipack)**（点链接直接下载；Releases 里也会有），在 LeviLauncher 里导入。
    仅支持 Minecraft 基岩版 1.26.66，安卓 64 位手机。
 3. 启动游戏，打开模组菜单，找到“TechKi”。
+4. 想要假人的话，再导入 **[techki-bot-1.0.0.levipack](https://github.com/limdeyi1233-wq/TechKi/raw/claude/dreamy-ritchie-jig1ds/download/techki-bot-1.0.0.levipack)**（模组菜单里叫“TechKi 假人”）。
 
 从 BedrockHolo 升级（只是改了名字）：**先在 LeviLauncher 里删掉 BedrockHolo，再导入 TechKi**（两个一起运行会冲突）。结构文件、材质、设置、路标和形状放在 `Android/media/org.levimc.launcher/BedrockHolo/`，不在模组文件夹里，删模组不会删掉它们；TechKi 第一次启动时会把这个文件夹整个改名成 `TechKi`，东西都还在。
 
@@ -117,7 +146,7 @@ Java 版的文件会自动换成基岩版的方块和朝向（含水方块、海
 tools/build.sh /path/to/android-ndk
 ```
 
-产物在 `dist/techki.levipack`。
+产物在 `dist/techki.levipack` 和 `dist/techki-bot.levipack`（假人）。
 
 跑电脑上的单元测试（不需要 NDK）：
 
@@ -147,6 +176,7 @@ cmake -S . -B build-host -G Ninja && cmake --build build-host && ./build-host/la
 | `src/game/SoulFreecam.*`、`src/game/SoulLogic.h` | 灵魂出窍（/fc 自由视角） |
 | `src/game/Textures.*`、`src/assets/` | 原版和导入材质包的方块贴图（zip / mcpack / png） |
 | `src/LamiumMod.cpp` | 模组入口：模组菜单、文件列表、屏幕绘制 |
+| `bot/`、`src/bot/` | 假人模组（单独的 .levipack）：入口和用到的游戏接口、/bot 指令解析 |
 | `tests/Tests.cpp` | 电脑上跑的单元测试 |
 
 模组通过 LeviLauncher 的 [preloader-android](https://github.com/LiteLDev/preloader-android) 接口加载、注册菜单、绘制屏幕覆盖层。编译时会自动下载启动器所用的同一版本。

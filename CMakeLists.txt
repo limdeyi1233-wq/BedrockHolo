@@ -25,6 +25,7 @@ add_library(lamium_core STATIC
     src/game/ItemNbt.cpp
     src/game/BlockTag.cpp
     src/game/Helpers.cpp
+    src/bot/BotCommand.cpp
     src/assets/Zip.cpp
     src/assets/BrArchive.cpp
     src/assets/Image.cpp)
@@ -80,3 +81,10 @@ target_include_directories(techki PRIVATE src "${PRELOADER_ANDROID_ROOT}/include
 target_link_libraries(techki PRIVATE lamium_core preloader nlohmann_json::nlohmann_json fmt::fmt ${LOG_LIB} EGL GLESv3)
 target_compile_options(techki PRIVATE -Wall -Wextra -fvisibility=hidden -fvisibility-inlines-hidden)
 target_link_options(techki PRIVATE -Wl,--gc-sections -Wl,-z,max-page-size=16384)
+
+# TechKi 假人：单独一个模组（自己的 .levipack）
+add_library(techki_bot SHARED bot/BotMod.cpp src/bot/BotCommand.cpp)
+target_include_directories(techki_bot PRIVATE src "${PRELOADER_ANDROID_ROOT}/include")
+target_link_libraries(techki_bot PRIVATE preloader fmt::fmt ${LOG_LIB})
+target_compile_options(techki_bot PRIVATE -Wall -Wextra -fvisibility=hidden -fvisibility-inlines-hidden)
+target_link_options(techki_bot PRIVATE -Wl,--gc-sections -Wl,-z,max-page-size=16384)

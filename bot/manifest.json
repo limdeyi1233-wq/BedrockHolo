@@ -1,0 +1,8 @@
+{
+  "type": "preload-native",
+  "name": "TechKi 假人",
+  "author": "limdeyi1233-wq",
+  "version": "1.0.0",
+  "entry": "libtechki_bot.so",
+  "minecraft_versions": []
+}

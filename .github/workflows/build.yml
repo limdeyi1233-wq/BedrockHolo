@@ -30,3 +30,7 @@ jobs:
         with:
           name: techki-levipack
           path: dist/techki.levipack
+      - uses: actions/upload-artifact@v4
+        with:
+          name: techki-bot-levipack
+          path: dist/techki-bot.levipack

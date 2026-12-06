@@ -12,6 +12,7 @@
 
 #include "game/Helpers.h"
 #include "game/SoulLogic.h"
+#include "bot/BotCommand.h"
 #include "game/CameraScan.h"
 #include "assets/Image.h"
 #include "assets/Zip.h"
@@ -1329,6 +1330,66 @@ static void testSoul() {
     }
 }
 
+static void testBot() {
+  using namespace lamium::bot;
+  CHECK(parse("/say hi").verb == Verb::None);
+  CHECK(parse("/bots").verb == Verb::None);
+  CHECK(parse("/bot").verb == Verb::Help);
+  CHECK(parse("/假人 帮助").verb == Verb::Help);
+  CHECK(parse("/bot list").verb == Verb::List);
+  {
+    auto c = parse("/bot spawn");
+    CHECK(c.verb == Verb::Spawn && c.name.empty());
+    c = parse("/bot  spawn  小明");
+    CHECK(c.verb == Verb::Spawn && c.name == "小明");
+    CHECK(parse("/bot spawn all").verb == Verb::Bad);
+    CHECK(parse("/bot spawn a b").verb == Verb::Bad);
+    CHECK(parse("/bot spawn @p").verb == Verb::Bad);
+    CHECK(parse("/bot spawn 一二三四五六七八九十一二三四五六七").verb == Verb::Bad);
+  }
+  {
+    auto c = parse("/bot Steve attack");
+    CHECK(c.verb == Verb::Attack && c.target == "Steve" && c.interval == 0);
+    c = parse("/bot Steve attack 连续");
+    CHECK(c.verb == Verb::Attack && c.interval == 1);
+    c = parse("/bot Steve 攻击 20");
+    CHECK(c.verb == Verb::Attack && c.interval == 20);
+    CHECK(parse("/bot Steve attack 0").verb == Verb::Bad);
+    CHECK(parse("/bot Steve attack x").verb == Verb::Bad);
+    c = parse("/bot 全部 use c");
+    CHECK(c.verb == Verb::Use && c.target == "all" && c.interval == 1);
+    CHECK(parse("/bot Steve jump").verb == Verb::Jump);
+  }
+  {
+    auto c = parse("/bot a move 前");
+    CHECK(c.verb == Verb::Move && c.moveZ == 1.f && c.moveX == 0.f);
+    c = parse("/bot a move left");
+    CHECK(c.verb == Verb::Move && c.moveX == 1.f);
+    c = parse("/bot a move right");
+    CHECK(c.verb == Verb::Move && c.moveX == -1.f);
+    CHECK(parse("/bot a move").verb == Verb::Bad);
+    CHECK(parse("/bot a move up").verb == Verb::Bad);
+  }
+  {
+    auto c = parse("/bot a slot 9");
+    CHECK(c.verb == Verb::Slot && c.slot == 8);
+    CHECK(parse("/bot a slot 0").verb == Verb::Bad);
+    CHECK(parse("/bot a slot 10").verb == Verb::Bad);
+  }
+  CHECK(parse("/bot a kill").verb == Verb::Kill);
+  CHECK(parse("/bot a kill now").verb == Verb::Bad);
+  CHECK(parse("/bot a tp").verb == Verb::Tp);
+  CHECK(parse("/bot a 看我").verb == Verb::LookMe);
+  CHECK(parse("/bot a look").verb == Verb::Look);
+  CHECK(parse("/bot a stop").verb == Verb::Stop);
+  CHECK(parse("/bot a drop").verb == Verb::Drop);
+  CHECK(parse("/bot a dropall").verb == Verb::DropAll);
+  CHECK(parse("/bot a respawn").verb == Verb::Respawn);
+  CHECK(parse("/bot a dance").verb == Verb::Bad);
+  CHECK(parse("/bot a").verb == Verb::Bad);
+  CHECK(validName("Bot_1") && !validName("") && !validName("a b"));
+}
+
 int main(int argc, char **argv) {
   if (argc > 1) {
     testSampleFile(argv[1]);
@@ -1354,6 +1415,7 @@ int main(int argc, char **argv) {
   testHelpers();
   testFigures();
   testSoul();
+  testBot();
   if (gFailures) {
     std::printf("%d check(s) failed\n", gFailures);
     return 1;

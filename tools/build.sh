@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds libtechki.so for arm64-v8a and packs dist/techki.levipack.
+# Builds libtechki.so / libtechki_bot.so for arm64-v8a and packs dist/techki.levipack + dist/techki-bot.levipack.
 # Usage: tools/build.sh [path-to-android-ndk]
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -16,7 +16,7 @@ cmake -S . -B build-android -G Ninja \
   -DANDROID_PLATFORM=android-28 \
   -DANDROID_STL=c++_shared \
   -DCMAKE_BUILD_TYPE=Release
-cmake --build build-android --target techki
+cmake --build build-android --target techki techki_bot
 
 rm -rf dist/pack && mkdir -p dist/pack
 cp manifest.json dist/pack/
@@ -25,3 +25,12 @@ cp build-android/libtechki.so dist/pack/
 rm -f dist/techki.levipack
 (cd dist/pack && python3 -c "import zipfile,sys; z=zipfile.ZipFile('../techki.levipack','w',zipfile.ZIP_DEFLATED); [z.write(f) for f in sys.argv[1:]]; z.close()" manifest.json libtechki.so)
 echo "Built dist/techki.levipack"
+
+# 假人模组
+rm -rf dist/pack-bot && mkdir -p dist/pack-bot
+cp bot/manifest.json dist/pack-bot/
+cp build-android/libtechki_bot.so dist/pack-bot/
+"$NDK"/toolchains/llvm/prebuilt/*/bin/llvm-strip --strip-unneeded dist/pack-bot/libtechki_bot.so
+rm -f dist/techki-bot.levipack
+(cd dist/pack-bot && python3 -c "import zipfile,sys; z=zipfile.ZipFile('../techki-bot.levipack','w',zipfile.ZIP_DEFLATED); [z.write(f) for f in sys.argv[1:]]; z.close()" manifest.json libtechki_bot.so)
+echo "Built dist/techki-bot.levipack"
