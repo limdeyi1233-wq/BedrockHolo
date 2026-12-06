@@ -49,6 +49,16 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.deathPoints = j.value("deathPoints", s.deathPoints);
   s.deathTemporary = j.value("deathTemporary", s.deathTemporary);
   s.chineseNames = j.value("chineseNames", s.chineseNames);
+  s.nightVision = j.value("nightVision", s.nightVision);
+  s.nightStrength = std::clamp(j.value("nightStrength", s.nightStrength), 0, 100);
+  s.restock = j.value("restock", s.restock);
+  s.minimap = j.value("minimap", s.minimap);
+  s.minimapSize = std::clamp(j.value("minimapSize", s.minimapSize), 100, 600);
+  s.minimapRange = std::clamp(j.value("minimapRange", s.minimapRange), 16, 96);
+  s.minimapRotate = j.value("minimapRotate", s.minimapRotate);
+  s.minimapCorner = std::clamp(j.value("minimapCorner", s.minimapCorner), 0, 3);
+  s.minimapOffset = std::clamp(j.value("minimapOffset", s.minimapOffset), 0, 800);
+  s.minimapCave = std::clamp(j.value("minimapCave", s.minimapCave), 0, 2);
   s.locked = j.value("locked", s.locked);
   s.ghostStyle = std::clamp(j.value("ghostStyle", s.ghostStyle), 0, 1);
   s.ghostDetail = std::clamp(j.value("ghostDetail", s.ghostDetail), 0, 16);
@@ -98,6 +108,16 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"deathPoints", s.deathPoints},
       {"deathTemporary", s.deathTemporary},
       {"chineseNames", s.chineseNames},
+      {"nightVision", s.nightVision},
+      {"nightStrength", s.nightStrength},
+      {"restock", s.restock},
+      {"minimap", s.minimap},
+      {"minimapSize", s.minimapSize},
+      {"minimapRange", s.minimapRange},
+      {"minimapRotate", s.minimapRotate},
+      {"minimapCorner", s.minimapCorner},
+      {"minimapOffset", s.minimapOffset},
+      {"minimapCave", s.minimapCave},
       {"locked", s.locked},
       {"ghostStyle", s.ghostStyle},
       {"ghostDetail", s.ghostDetail},

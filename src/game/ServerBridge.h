@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -49,6 +50,17 @@ void setPrinterPlan(std::vector<PrintOp> ops);
 /** C: puts this item in the hand (from the hotbar, or swapped in from the inventory) when it changes. */
 void setAutoSelect(bool on);
 void setWantedItem(const std::string &item);
+
+/** Refills the hand from the inventory when its stack runs out (survival; single player / hosted worlds). */
+void setRestock(bool on);
+
+struct Restocked {
+  std::string item; // "minecraft:stone"
+  int count = 0;
+  int from = -1;    // slot it came from: 0-8 the hotbar, 9-35 the backpack
+};
+/** The last refill, once; nullopt if none since the last call. */
+std::optional<Restocked> takeRestocked();
 
 /** Item name -> how many the player carries (the 36 slots), read every half second; null until read. */
 using InventoryCounts = std::unordered_map<std::string, int>;

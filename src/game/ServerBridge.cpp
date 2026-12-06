@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
@@ -111,6 +112,7 @@ bool gPrinterOn = false;
 int gPrinterRate = 8;
 std::shared_ptr<const std::vector<PrintOp>> gPrintPlan;
 bool gAutoSelect = false;
+bool gRestock = false;
 std::string gWanted;
 std::atomic_bool gActive{false};
 bool gPaletteFailed = false;
@@ -138,6 +140,7 @@ struct PasteStatus {
 std::uint64_t gPrinted = 0;
 std::shared_ptr<const InventoryCounts> gInventory; // what the player carries, for the materials list
 std::string gPrintMissing, gSelectNote;
+std::optional<Restocked> gRestocked;
 // Water put into blocks (second layer) by the printer: set and read back, or refused / not taken.
 std::atomic<std::uint64_t> gWaterSet{0}, gWaterRefused{0};
 
@@ -220,6 +223,10 @@ struct Server {
   double printBudget = 0;
   // auto select
   std::string lastWanted;
+  // restock: what the hand held last tick
+  int handSlot = -1;
+  std::string handItem;
+  int handCount = 0;
   // player info
   std::size_t dimensionOff = 0; // ServerPlayer field holding its Dimension (0 = not found yet)
   std::uint64_t nextInfo = 0;
@@ -775,6 +782,41 @@ void runSelect(const std::string &wanted, std::string &note) {
   note = "背包里没有";
 }
 
+/** When the stack in the hand runs out (used up, or a tool broke), moves another stack of it into the hand. */
+void runRestock(std::optional<Restocked> &note) {
+  const int sel = selectedSlot();
+  auto inv = readInventory();
+  if (sel < 0 || inv.empty()) {
+    S.handSlot = -1;
+    return;
+  }
+  const auto &hand = inv[std::size_t(sel)];
+  if (sel == S.handSlot && hand.item.empty() && !S.handItem.empty() && S.handCount <= 2) {
+    int from = -1;
+    for (int i = kHotbarSlots; i < kInventorySlots && from < 0; i++) // the backpack first
+      if (inv[std::size_t(i)].item == S.handItem) from = i;
+    for (int i = 0; i < kHotbarSlots && from < 0; i++)
+      if (i != sel && inv[std::size_t(i)].item == S.handItem) from = i;
+    std::array<std::uint8_t, 512> tmp{};
+    if (from >= 0 && S.stride <= tmp.size()) {
+      // Same swap as auto select: the empty stack goes where the full one was.
+      auto *a = reinterpret_cast<std::uint8_t *>(inv[std::size_t(from)].stack);
+      auto *h = reinterpret_cast<std::uint8_t *>(inv[std::size_t(sel)].stack);
+      std::memcpy(tmp.data(), a, S.stride);
+      std::memcpy(a, h, S.stride);
+      std::memcpy(h, tmp.data(), S.stride);
+      virtualFn<SendInventoryFn>(S.player, kSlotSendInventory)(S.player, true);
+      note = Restocked{S.handItem, inv[std::size_t(from)].count, from};
+      S.handSlot = sel;
+      S.handCount = inv[std::size_t(from)].count;
+      return;
+    }
+  }
+  S.handSlot = sel;
+  S.handItem = hand.item;
+  S.handCount = hand.count;
+}
+
 int dimensionFromName(const std::string &n) {
   if (n.find("Nether") != std::string::npos) return 1;
   if (n.find("End") != std::string::npos) return 2;
@@ -862,7 +904,7 @@ void serverTick(void *self) {
   std::shared_ptr<const std::vector<PrintOp>> plan;
   std::shared_ptr<const std::unordered_set<std::uintptr_t>> replaceable, rails;
   std::uint64_t pasteGen;
-  bool stop, printerOn, autoSelect;
+  bool stop, printerOn, autoSelect, restock;
   int rate;
   std::string wanted;
   {
@@ -874,6 +916,7 @@ void serverTick(void *self) {
     printerOn = gPrinterOn;
     rate = gPrinterRate;
     autoSelect = gAutoSelect;
+    restock = gRestock;
     wanted = gWanted;
     replaceable = gReplaceable;
     rails = gRails;
@@ -884,6 +927,9 @@ void serverTick(void *self) {
   if (printerOn) runPrinter(src, plan, rate, replaceable, rails.get(), missing, printed);
   if (autoSelect && S.inventory) runSelect(wanted, note);
   else S.lastWanted.clear();
+  std::optional<Restocked> restocked;
+  if (restock && S.inventory && gCode.sendInventory && !creative()) runRestock(restocked);
+  else S.handSlot = -1;
   std::shared_ptr<InventoryCounts> carried;
   if (S.inventory && S.ticks % 10 == 0) { // for the materials list: what is collected already
     carried = std::make_shared<InventoryCounts>();
@@ -910,6 +956,7 @@ void serverTick(void *self) {
   if (carried) gInventory = std::move(carried);
   if (printerOn && (S.ticks % 20 == 0 || !missing.empty())) gPrintMissing = missing;
   if (!note.empty()) gSelectNote = note + "：" + wanted;
+  if (restocked) gRestocked = restocked;
 }
 
 void tickDetour(void *self) {
@@ -1094,6 +1141,16 @@ void setActive(bool active) { gActive = active; }
 void setAutoSelect(bool on) {
   std::lock_guard lock(gMutex);
   gAutoSelect = on;
+}
+
+void setRestock(bool on) {
+  std::lock_guard lock(gMutex);
+  gRestock = on;
+}
+
+std::optional<Restocked> takeRestocked() {
+  std::lock_guard lock(gMutex);
+  return std::exchange(gRestocked, std::nullopt);
 }
 
 void setWantedItem(const std::string &item) {
