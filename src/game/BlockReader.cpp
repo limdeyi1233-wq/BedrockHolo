@@ -368,6 +368,12 @@ void edgeFrame(const ReadableMap &map, const float *pos) {
 }
 
 struct AirTrack {
+  struct Sample {
+    std::int64_t ms;
+    double x, y, z;
+  };
+  Sample recent[32]{}; // the last frames' camera positions, oldest first
+  int count = 0;
   bool air = false;
   double startY = 0, lastY = 0;
   std::int64_t lastMs = 0, since = 0;
@@ -407,6 +413,24 @@ void airFrame(const ReadableMap &map, const float *pos) {
   const double vy = dt > 0.001 && dt < 0.5 ? (y - gAir.lastY) / dt : 0.0;
   gAir.lastY = y;
   gAir.lastMs = ms;
+  // Speed over the last 0.1 s or more: standing still differs from gliding low (the eye then sits about 0.4 above
+  // the feet, not 1.62, so the blocks alone would call it "on the ground").
+  auto &r = gAir.recent;
+  if (gAir.count == 32) {
+    std::memmove(r, r + 1, sizeof(r[0]) * 31);
+    gAir.count--;
+  }
+  r[gAir.count++] = {ms, x, y, z};
+  int first = 0;
+  while (first + 1 < gAir.count && ms - r[first + 1].ms >= 120) first++;
+  const double span = double(ms - r[first].ms) / 1000.0;
+  bool settled = true;
+  if (span >= 0.08 && span < 1.0) {
+    const double avy = (y - r[first].y) / span;
+    const double avh = std::hypot(x - r[first].x, z - r[first].z) / span;
+    settled = std::abs(avy) < 1.0 && avh < 7.0; // walking 4.3, sprinting 5.6 blocks a second
+  }
+  ground = ground && settled;
   if (ground || special) {
     if (gAir.air) gAir.since = ms;
     gAir.air = false;

@@ -58,6 +58,9 @@ constexpr std::size_t kSlotContinueDestroy = 4;
 // Actor::setArmor(ArmorSlot, ItemStack const&); Mob::getAllHandEquipment() / getAllEquipment(): the non-empty
 // stacks (hands first, then armor) as std::vector<ItemStack const*>.
 constexpr std::size_t kSlotSetArmor = 72, kSlotHandEquipment = 159, kSlotAllEquipment = 160;
+// Mob::sendArmor(std::bitset<5>): tells everyone (this player's client too) the armor in those slots changed.
+constexpr std::size_t kSlotSendArmor = 158;
+using SendArmorFn = void (*)(void *mob, std::uint64_t slots);
 // Their first instructions, for when the SurvivalMode vtable does not lead to them (another mod replaced the slot).
 constexpr std::uint32_t kStartDestroyCode[] = {0xD10183FF, 0xA9017BFD, 0xF90013F9, 0xA9035FF8, 0xA90457F6, 0xA9054FF4,
                                                0x910043FD, 0xD53BD059, 0xAA0003F4, 0xAA0303F5, 0xF9401728, 0x2A0203F6,
@@ -139,6 +142,7 @@ struct Code {
   bool cooldown = false; // GameMode keeps the break cooldown where expected (mNoDestroyUntil +0x90, delay +0xa0)
   std::uintptr_t continueDestroy = 0; // GameMode::continueDestroyBlock (hooked when its cooldown check is found)
   bool equipment = false; // the equipment list functions checked out
+  bool sendArmor = false;
 };
 
 std::mutex gMutex; // everything in this block
@@ -1203,6 +1207,7 @@ void wearOnChest(std::uintptr_t chest, InvSlot &slot) {
     consume(slot, slot.count);
   }
   virtualFn<SendInventoryFn>(S.player, kSlotSendInventory)(S.player, true); // inventory and armor
+  if (gCode.sendArmor) virtualFn<SendArmorFn>(S.player, kSlotSendArmor)(S.player, 1u << 1); // as setArmor does
 }
 
 /** How good a chestplate is (higher better), -1 for anything else. */
@@ -1626,6 +1631,8 @@ bool install(std::string &status) {
     if (void *lib = dlopen("libminecraftpe.so", RTLD_NOLOAD | RTLD_NOW))
       gGameDelete = reinterpret_cast<GameDeleteFn>(dlsym(lib, "_ZdlPv"));
     c.equipment = c.equipment && gGameDelete;
+    const auto send = slotOf(c.playerVt, kSlotSendArmor);
+    c.sendArmor = mod->isCode(send) && hasWord(*mod, send, 12, 0xF240103Fu); // tst x1, #0x1f
   }
   if (const auto contVt = mod->findVtable("Container"); contVt && mod->isCode(slotOf(contVt, kSlotContainerInit)))
     c.containerInit = slotOf(contVt, kSlotContainerInit);
