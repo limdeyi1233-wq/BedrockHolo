@@ -1,0 +1,419 @@
+#!/usr/bin/env python3
+"""Finds the game addresses the TechKi 假人 mod needs in a libminecraftpe.so build.
+
+Usage: tools/port_bot.py path/to/libminecraftpe.so
+
+Needs pyelftools, capstone and numpy. Prints what it found, how it found it,
+and at the end a C++ entry for kBuilds[] in bot/BotMod.cpp. Every value is
+found from structure that survives recompiles (RTTI names, the packet
+dispatcher, the script API's method names, constants in the code), never from
+a fixed address, so the same script works on other versions. It cannot prove
+the results right: read the "check" lines, and test in game.
+"""
+import collections
+import re
+import struct
+import sys
+
+import numpy as np
+from capstone import CS_ARCH_ARM64, CS_MODE_ARM, Cs
+from elftools.elf.elffile import ELFFile
+from elftools.elf.relocation import RelocationSection
+
+R_AARCH64_RELATIVE = 1027
+
+
+class Lib:
+    def __init__(self, path):
+        self.f = open(path, 'rb')
+        self.data = self.f.read()
+        self.elf = ELFFile(self.f)
+        self.segs = [(s['p_vaddr'], s['p_offset'], s['p_filesz']) for s in self.elf.iter_segments()
+                     if s['p_type'] == 'PT_LOAD']
+        self.rel = {}
+        for sec in self.elf.iter_sections():
+            if isinstance(sec, RelocationSection):
+                for r in sec.iter_relocations():
+                    if r['r_info_type'] == R_AARCH64_RELATIVE:
+                        self.rel[r['r_offset']] = r['r_addend']
+            elif sec['sh_type'] in (19, 'SHT_RELR') or sec.name == '.relr.dyn':
+                self._relr(sec)
+        self.byaddend = collections.defaultdict(list)
+        for slot, a in self.rel.items():
+            self.byaddend[a].append(slot)
+        text = self.elf.get_section_by_name('.text')
+        self.text_va, self.text_off, self.text_size = text['sh_addr'], text['sh_offset'], text['sh_size']
+        self.w = np.frombuffer(self.data, dtype='<u4', count=self.text_size // 4, offset=self.text_off)
+        self.pcs = self.text_va + np.arange(len(self.w), dtype=np.int64) * 4
+        self.md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+        self._bl = None
+
+    def _relr(self, sec):
+        words = struct.unpack_from(f'<{sec["sh_size"] // 8}Q', self.data, sec['sh_offset'])
+        where = 0
+        for e in words:
+            if e & 1 == 0:
+                self.rel[e] = self.u64(e)
+                where = e + 8
+            else:
+                for i in range(63):
+                    if (e >> (i + 1)) & 1:
+                        a = where + i * 8
+                        self.rel[a] = self.u64(a)
+                where += 63 * 8
+
+    def off(self, va):
+        for v, o, sz in self.segs:
+            if v <= va < v + sz:
+                return o + va - v
+        raise ValueError(hex(va))
+
+    def va_of_off(self, off):
+        for v, o, sz in self.segs:
+            if o <= off < o + sz:
+                return v + off - o
+        return None
+
+    def u64(self, va):
+        return struct.unpack_from('<Q', self.data, self.off(va))[0]
+
+    def dis(self, va, n=64):
+        o = self.off(va)
+        return list(self.md.disasm(self.data[o:o + n * 4], va))[:n]
+
+    def calls(self, va, n=200):
+        return [int(i.op_str[1:], 16) for i in self.dis(va, n) if i.mnemonic == 'bl' and i.op_str.startswith('#')]
+
+    # ---- RTTI ----
+    def vtables(self, name, raw=False):
+        """Address points of the vtables of class `name` (lowest first); raw = already mangled."""
+        mangled = (name if raw else f'{len(name)}{name}').encode() + b'\0'
+        out = []
+        for m in re.finditer(re.escape(mangled), self.data):
+            if m.start() > 0 and self.data[m.start() - 1] != 0:
+                continue
+            sa = self.va_of_off(m.start())
+            for slot in self.byaddend.get(sa, []):
+                ti = slot - 8
+                out += [s + 8 for s in self.byaddend.get(ti, [])]
+        return sorted(set(out))
+
+    def slot(self, ap, i):
+        """Vtable entry i, or None past the end of this vtable (the next one starts with a plain offset-to-top)."""
+        for k in range(i + 1):
+            if ap + 8 * k not in self.rel:
+                return None
+        return self.rel[ap + 8 * k]
+
+    # ---- code search ----
+    def callers(self, target):
+        if self._bl is None:
+            w = self.w
+            isbl = (w & 0xFC000000) == 0x94000000
+            imm = (w & 0x3FFFFFF).astype(np.int64)
+            imm = np.where(imm & (1 << 25), imm - (1 << 26), imm)
+            self._bl = (np.nonzero(isbl)[0], (self.pcs + imm * 4)[isbl])
+        idx, dest = self._bl
+        return [int(self.pcs[i]) for i in idx[dest == target]]
+
+    def adrp_add_refs(self, target):
+        w = self.w
+        isadrp = (w & 0x9F000000) == 0x90000000
+        immlo = (w >> 29) & 3
+        immhi = (w >> 5) & 0x7FFFF
+        imm = (immhi.astype(np.int64) << 2) | immlo
+        imm = np.where(imm & (1 << 20), imm - (1 << 21), imm)
+        page = (self.pcs & ~0xFFF) + (imm << 12)
+        out = []
+        for i in np.nonzero(isadrp & (page == (target & ~0xFFF)))[0]:
+            r = int(w[i]) & 31
+            for k in range(1, 9):
+                if i + k >= len(w):
+                    break
+                x = int(w[i + k])
+                if (x & 0xFFC00000) == 0x91000000 and ((x >> 5) & 31) == r and ((x >> 10) & 0xFFF) == target & 0xFFF:
+                    out.append(int(self.pcs[i + k]))
+                    break
+        return out
+
+    def func_start(self, va):
+        """Start of the function containing va, from the .eh_frame_hdr search table."""
+        if not hasattr(self, '_starts'):
+            hdr = self.elf.get_section_by_name('.eh_frame_hdr')
+            o, base = hdr['sh_offset'], hdr['sh_addr']
+            ver, ptr_enc, cnt_enc, tab_enc = self.data[o:o + 4]
+            if (ver, cnt_enc, tab_enc) != (1, 0x03, 0x3B):
+                raise ValueError('unexpected .eh_frame_hdr encoding')
+            count = struct.unpack_from('<I', self.data, o + 8)[0]
+            tab = np.frombuffer(self.data, dtype='<i4', count=count * 2, offset=o + 12)
+            self._starts = np.sort(tab[0::2].astype(np.int64) + base)
+        i = int(np.searchsorted(self._starts, va, side='right')) - 1
+        return int(self._starts[i])
+
+    def find_words(self, mask, value):
+        return self.pcs[(self.w & mask) == value]
+
+
+def thunk_target(lib, fn):
+    """`sub x0, x0, #k; b target` -> (k, target)."""
+    ins = lib.dis(fn, 2)
+    if len(ins) == 2 and ins[0].mnemonic == 'sub' and ins[0].op_str.startswith('x0, x0, #') and ins[1].mnemonic == 'b':
+        return int(ins[0].op_str.split('#')[1], 16), int(ins[1].op_str[1:], 16)
+    return None
+
+
+def imm(op):
+    return int(op.split('#')[-1].rstrip(']!'), 16)
+
+
+def main():
+    lib = Lib(sys.argv[1])
+    r = {}
+    notes = []
+
+    def need(cond, what):
+        if not cond:
+            sys.exit(f'FAILED: {what}')
+
+    # build-id note
+    for seg in lib.elf.iter_segments():
+        if seg['p_type'] != 'PT_NOTE':
+            continue
+        p, end = seg['p_offset'], seg['p_offset'] + seg['p_filesz']
+        while p + 12 <= end:
+            namesz, descsz, ntype = struct.unpack_from('<III', lib.data, p)
+            size = 12 + (namesz + 3) // 4 * 4 + (descsz + 3) // 4 * 4
+            if ntype == 3 and lib.data[p + 12:p + 16] == b'GNU\0' and descsz == 20:
+                r['note_va'] = seg['p_vaddr'] + p - seg['p_offset']
+                r['note'] = lib.data[p:p + 36]
+            p += size
+    need('note' in r, 'no build-id note')
+    print('build-id', r['note'][16:].hex(), 'note at', hex(r['note_va']))
+
+    # version anchors (same RTTI slots as the soul module; only need to be stable within one build)
+    anchors = [('31ClientInputUpdateSystemInternal', 6), ('20LoopbackPacketSender', 3), ('14ClientInstance', 24)]
+    r['anchors'] = []
+    for name, s in anchors:
+        aps = lib.vtables(name.lstrip('0123456789'))
+        need(aps, f'anchor {name}')
+        r['anchors'].append((name, s, lib.slot(aps[0], s)))
+    print('anchors', [(n, s, hex(v)) for n, s, v in r['anchors']])
+
+    # NetEventCallback::handle(CommandRequestPacket): offset taken from the packet's dispatcher thunk
+    disp = lib.vtables('31PacketHandlerDispatcherInstanceI20CommandRequestPacketLb0EE', raw=True)
+    need(disp, 'CommandRequestPacket dispatcher')
+    hoff = None
+    for i in range(8):
+        fn = lib.slot(disp[0], i)
+        ins = lib.dis(fn, 5) if fn else []
+        if len(ins) == 5 and ins[0].op_str == 'x8, [x2]' and ins[3].op_str.startswith('x3, [x8, #') \
+                and ins[4].mnemonic == 'br':
+            hoff = imm(ins[3].op_str)
+        if hoff:
+            break
+    need(hoff, 'dispatcher handle offset')
+    print('NetEventCallback handle(CommandRequestPacket) at vtable +%#x (slot %d)' % (hoff, hoff // 8))
+
+    snh = lib.vtables('ServerNetworkHandler')
+    need(snh, 'ServerNetworkHandler vtables')
+    nec_ap = None
+    for ap in snh:
+        t = lib.slot(ap, hoff // 8) and thunk_target(lib, lib.slot(ap, hoff // 8))
+        if t:
+            nec_ap, (r['nec_off'], r['handle']) = ap, t
+            break
+    need(nec_ap, 'SNH handle thunk')
+    print('SNH::handle(CommandRequestPacket)', hex(r['handle']), ' NetEventCallback subobject at +%#x' % r['nec_off'])
+    t = thunk_target(lib, lib.slot(nec_ap, 5))
+    need(t, 'SNH::onTick thunk')
+    r['on_tick'] = t[1]
+    print('SNH::onTick', hex(r['on_tick']))
+
+    for ins in lib.dis(r['handle'], 24):
+        if ins.mnemonic == 'add' and re.match(r'x0, x(\d+), #', ins.op_str) and 'cmd_off' not in r:
+            r['cmd_off'] = imm(ins.op_str)
+        if ins.mnemonic == 'ldrb' and ins.op_str.startswith('w3, [x2, #'):
+            r['sub_off'] = imm(ins.op_str)
+    need('cmd_off' in r and 'sub_off' in r, 'packet layout in handler')
+    print('packet: command string +%#x, sub client +%#x' % (r['cmd_off'], r['sub_off']))
+
+    # _getServerPlayer: the vtable offset most SNH handlers call with w2 = packet sub client id
+    cnt = collections.Counter()
+    i = 0
+    while True:
+        fn = lib.slot(nec_ap, i)
+        if fn is None:
+            break
+        i += 1
+        t = thunk_target(lib, fn)
+        if not t:
+            continue
+        ins = lib.dis(t[1], 30)
+        for k, x in enumerate(ins):
+            if x.mnemonic == 'ldrb' and x.op_str == 'w2, [x2, #%#x]' % r['sub_off']:
+                for y in ins[k:k + 3]:
+                    if y.mnemonic == 'ldr' and y.op_str.startswith('x8, [x8, #'):
+                        cnt[imm(y.op_str)] += 1
+    need(cnt, 'getServerPlayer calls')
+    gsp_off, n = cnt.most_common(1)[0]
+    r['get_server_player'] = lib.slot(snh[0], gsp_off // 8)
+    print('SNH::_getServerPlayer at primary vtable +%#x (%d handlers) =' % (gsp_off, n), hex(r['get_server_player']))
+    for ins in lib.dis(r['get_server_player'], 20):
+        if ins.mnemonic == 'ldr' and ins.op_str.startswith('x0, [x0, #'):
+            r['snh_level'] = imm(ins.op_str)
+            break
+    need('snh_level' in r, 'SNH level member')
+    print('SNH -> Level at +%#x' % r['snh_level'])
+
+    # SimulatedPlayer
+    sim = lib.vtables('SimulatedPlayer')
+    need(sim, 'SimulatedPlayer vtable')
+    r['sim_vt'] = sim[0]
+    r['sim_dtor'] = lib.slot(sim[0], 8)
+    d0 = lib.slot(sim[0], 9)
+    need(r['sim_dtor'] in lib.calls(d0, 12), 'deleting dtor calls slot 8')
+    sim_tp = lib.slot(sim[0], 22)
+    print('SimulatedPlayer vtable', hex(r['sim_vt']), 'dtor', hex(r['sim_dtor']), 'teleportTo (slot 22)', hex(sim_tp))
+
+    # SimulatedPlayer::create: the function with 1.62f (eye height) and 0xdeadc0de, called by a 7-argument wrapper
+    movz = lib.find_words(0xFFFFFFE0, 0x52800000 | (0x5C7D << 5))
+    c9 = set()
+    for a in movz:
+        a = int(a)
+        win = [struct.unpack_from('<I', lib.data, lib.off(a + 4 * k))[0] for k in range(1, 6)]
+        if any((x & 0xFFFFFFE0) == (0x72A00000 | (0x3FCF << 5)) for x in win):
+            s = lib.func_start(a)
+            body = lib.dis(s, (a - s) // 4 + 120)
+            if any(x.mnemonic == 'movk' and x.op_str.endswith('#0xdead, lsl #16') for x in body):
+                c9.add(s)
+    c9 = [s for s in c9 if lib.callers(s)]
+    need(len(c9) == 1, f'create (inner) candidates {[hex(x) for x in c9]}')
+    create9 = c9[0]
+    c6 = lib.callers(create9)
+    need(len(c6) == 1, 'single caller of inner create')
+    r['create'] = lib.func_start(c6[0])
+    print('SimulatedPlayer::create', hex(r['create']), '(inner', hex(create9) + ')')
+    ins = lib.dis(create9, 400)
+    for k, x in enumerate(ins[:-1]):  # the dimension check: bl getDimensionId; cmp w0, w<wanted dimension>
+        if x.mnemonic == 'bl' and ins[k + 1].mnemonic == 'cmp' and re.fullmatch(r'w0, w\d+', ins[k + 1].op_str):
+            r['get_dim'] = int(x.op_str[1:], 16)
+            break
+    need('get_dim' in r, 'getDimensionId')
+    print('Actor::getDimensionId', hex(r['get_dim']))
+
+    # Level::getNetEventCallback: what GameTest's spawnSimulatedPlayer calls right before create
+    for site in lib.callers(r['create']):
+        ins = lib.dis(site - 4 * 80, 81)
+        for k, x in enumerate(ins):
+            if x.mnemonic == 'ldr' and x.op_str.startswith('x9, [x8, #') and k + 2 < len(ins) \
+                    and ins[k + 2].mnemonic == 'blr' and ins[k + 1].op_str.startswith('x8, sp'):
+                r['level_get_nec'] = imm(x.op_str)
+            if x.mnemonic == 'sub' and x.op_str.startswith('x9, x8, #'):
+                r['nec_sub'] = imm(x.op_str)
+        if 'level_get_nec' in r:
+            break
+    need('level_get_nec' in r, 'Level::getNetEventCallback')
+    print('Level::getNetEventCallback at vtable +%#x; caller subtracts %#x' % (r['level_get_nec'], r.get('nec_sub', -1)))
+    if r.get('nec_sub') != r['nec_off']:
+        notes.append('check: GameTest subtracts %#x from the NetEventCallback pointer, the handler thunk %#x'
+                     % (r.get('nec_sub', -1), r['nec_off']))
+
+    # script API: method name -> binding lambda -> SimulatedPlayer::simulate*
+    lo, hi = sim_tp - 0x10000, sim_tp + 0x10000
+    names = {'jump': 'jump', 'attack': 'attack', 'useItemInSlot': 'use_item_in_slot', 'interact': 'interact',
+             'stopMoving': 'stop_moving', 'stopBreakingBlock': 'stop_destroying', 'stopInteracting': 'stop_interacting',
+             'stopUsingItem': 'stop_using_item', 'dropSelectedItem': 'drop_selected', 'disconnect': 'disconnect',
+             'respawn': 'respawn', 'moveRelative': 'local_move', 'lookAtLocation': 'look_at', 'setItem': 'set_item',
+             'rotateBody': 'rotate_body'}
+    def refs_of(js):
+        out = []
+        for m in re.finditer(re.escape(b'\0' + js.encode() + b'\0'), lib.data):
+            sva = lib.va_of_off(m.start() + 1)
+            if sva is not None:
+                out += lib.adrp_add_refs(sva)
+        return out
+
+    # the SimulatedPlayer binding is registered in one place: take the area around its rarest method names
+    marks = [x for js in ('moveRelative', 'dropSelectedItem', 'stopBreakingBlock', 'lookAtLocation') for x in refs_of(js)]
+    need(marks, 'SimulatedPlayer script binding')
+    reg_lo, reg_hi = min(marks) - 0x2000, max(marks) + 0x2000
+    print('script binding registration around %#x..%#x' % (reg_lo, reg_hi))
+    for js, key in names.items():
+        found = collections.Counter()
+        for ref in refs_of(js):
+            if not reg_lo <= ref < reg_hi:
+                continue
+            lam = None
+            for x in lib.dis(ref + 4, 400):
+                if x.mnemonic == 'adr':
+                    lam = imm(x.op_str)
+                    break
+            if lam is None:
+                continue
+            cs = lib.calls(lam, 0x60)
+            if key == 'rotate_body':
+                if cs:
+                    found[cs[0]] += 1
+                continue
+            inside = [c for c in cs if lo <= c < hi]
+            if inside:
+                found[inside[0]] += 1  # the lambda's own call comes first; later ones belong to the next lambda
+        need(found, f'script method {js}')
+        if key == 'rotate_body':
+            r['get_rot_fn'] = found.most_common(1)[0][0]
+            continue
+        r[key] = found.most_common(1)[0][0]
+        extra = '' if len(found) == 1 else '  (others: %s)' % [hex(k) for k in found if k != r[key]]
+        print(f'{js:18s} ->', hex(r[key]), extra)
+        if len(found) > 1:
+            notes.append(f'check: {js} had more than one candidate')
+
+    # Player::setSelectedSlot: simulateSetItem calls it with the slot when slot <= 8
+    ins = lib.dis(r['set_item'], 40)
+    for k, x in enumerate(ins):
+        if x.mnemonic == 'cmp' and x.op_str.endswith('#8'):
+            for y in ins[k:k + 8]:
+                if y.mnemonic == 'bl':
+                    r['set_selected_slot'] = int(y.op_str[1:], 16)
+                    break
+            break
+    need('set_selected_slot' in r, 'setSelectedSlot')
+    print('Player::setSelectedSlot', hex(r['set_selected_slot']))
+
+    # Actor rotation / position members: getRotation is `ldr x0, [x0, #R]; ret`, getPosition sits just before it
+    ins = lib.dis(r['get_rot_fn'], 2)
+    need(ins[0].op_str.startswith('x0, [x0, #') and ins[1].mnemonic == 'ret', 'getRotation shape')
+    r['rot'] = imm(ins[0].op_str)
+    pos = None
+    for back in range(1, 12):
+        ins = lib.dis(r['get_rot_fn'] - 4 * back, 2)
+        if ins[0].mnemonic == 'ldr' and ins[0].op_str.startswith('x0, [x0, #') and ins[1].mnemonic == 'ret':
+            pos = imm(ins[0].op_str)
+            break
+    need(pos is not None, 'getPosition next to getRotation')
+    r['pos'] = pos
+    print('Actor: position at *(+%#x), rotation at *(+%#x)' % (r['pos'], r['rot']))
+    notes.append('check: position member is a guess from the getter next to getRotation (1.26.20: +0x228 / +0x238)')
+
+    # C++ entry
+    print('\n// ---- kBuilds entry ----')
+    print('    {')
+    print('        "<版本号>",')
+    print('        "%s",' % r['note'][16:].hex())
+    print('        %#x,' % r['note_va'])
+    print('        {%s},' % ', '.join('{"%s", %d, %#x}' % a for a in r['anchors']))
+    fields = ['handle', 'get_server_player', 'on_tick', 'create', 'sim_dtor', 'sim_vt', 'set_selected_slot', 'get_dim',
+              'jump', 'local_move', 'stop_moving', 'attack', 'use_item_in_slot', 'interact', 'stop_destroying',
+              'stop_interacting', 'stop_using_item', 'drop_selected', 'disconnect', 'respawn', 'look_at']
+    print('        ' + ', '.join('%#x' % r[f] for f in fields) + ',')
+    print('        %#x, %#x, %#x, %#x, %#x, %#x, %#x, 22,' % (
+        r['snh_level'], r['level_get_nec'], r['nec_off'], r['sub_off'], r['cmd_off'], r['pos'], r['rot']))
+    print('    },')
+    if notes:
+        print()
+        for n in notes:
+            print(n)
+
+
+if __name__ == '__main__':
+    main()

@@ -1,7 +1,8 @@
 // BotMod.cpp —— TechKi 假人：用游戏自带的 SimulatedPlayer（GameTest 用的模拟玩家）当假人。
 //
 // 只在单人 / 自己开的局域网世界里能用（服务器在自己手机上，才挂得到服务器那边的函数）。
-// 地址全部只对 1.26.20（build-id 见 kBuildNote）成立，版本对不上一个 hook 都不装。
+// 地址按版本放在 kBuilds 里（按 build-id 选），对不上的版本一个 hook 都不装。
+// 新版本用 tools/port_bot.py 找地址；下面列的是 1.26.20 的。
 //
 // 用到的接口（libminecraftpe.so 1.26.20 文件 VA）：
 //   * ServerNetworkHandler::handle(NetworkIdentifier const&, CommandRequestPacket const&)  0xcbda854
@@ -14,7 +15,7 @@
 //       0xf428c84；GameTest 的 spawnSimulatedPlayer（0xccdf2f8）就是这样调的：
 //       Level vtable +0xa50（sret）拿 {ctrl, sharedCtrl, ptr}，ptr-0x10 = SNH，xuid 传空串
 //   * SimulatedPlayer vtable 地址点 0x13c78548；槽 8 = 析构（0xf477070，槽 9 先调它再 delete）
-//   * SimulatedPlayer::simulate*：见下面 kSim*
+//   * SimulatedPlayer::simulate*：见 kBuilds
 //   * Player::setSelectedSlot(int) 0x102039d4（simulateSetItem 0xf42b5a8 里调的）
 //   * Actor+0x1f0 → Level*；*(Actor+0x228) → 位置（玩家是眼睛高度）；*(Actor+0x238) → (pitch, yaw)
 //   * Actor::getDimensionId 0xfd8344c；Actor 虚函数槽 22 = teleportTo（SimulatedPlayer 改写成先停导航）
@@ -50,55 +51,39 @@ constexpr const char *kVersion = "1.0.0";
 constexpr std::string_view kLib = "libminecraftpe.so";
 constexpr const char *kModuleId = "techki.bot";
 
-// ---- 版本保护（和灵魂出窍同一套）----
-constexpr std::uintptr_t kBuildNoteVa = 0x14320098;
-constexpr std::uint8_t kBuildNote[36] = {
-    0x04, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 'G',  'N',  'U',  0x00, 0xe9, 0x6d,
-    0xdd, 0x68, 0x54, 0x18, 0x14, 0x92, 0x3c, 0x35, 0x46, 0x0f, 0x8b, 0x99, 0xf2, 0x7a, 0x66, 0xc5, 0x12, 0x32};
-struct VersionAnchor {
-    std::string_view rtti;
+// ---- 每个版本的地址表 ----
+// 新版本：tools/port_bot.py libminecraftpe.so 会找出全部地址并打印一条 kBuilds 记录，核对后加进来。
+// 加载时按 build-id 选一条；一条都对不上就一个 hook 都不装。
+struct Anchor {
+    std::string_view rtti;  // RTTI 名（带长度前缀），版本里随便哪个稳定的虚函数都行，只用来算基址
     std::size_t slot;
     std::uintptr_t va;
 };
-constexpr VersionAnchor kVersionAnchors[] = {
-    {"31ClientInputUpdateSystemInternal", 6, 0x9c50cd4},
-    {"20LoopbackPacketSender", 3, 0xcc89f38},
-    {"14ClientInstance", 24, 0x9b7b418},
+struct Build {
+    const char *version;
+    const char *buildId;  // 40 个十六进制字符
+    std::uintptr_t noteVa;  // NT_GNU_BUILD_ID 那条 note 的文件 VA
+    Anchor anchors[3];
+    std::uintptr_t handle, getServerPlayer, onTick, create, simDtor, simVt, setSelectedSlot, getDim;
+    std::uintptr_t jump, localMove, stopMoving, attack, useItemInSlot, interact, stopDestroying, stopInteracting,
+        stopUsingItem, dropSelected, disconnect, respawn, lookAt;
+    std::size_t snhLevel, levelGetNec, necOff, subOff, cmdOff, pos, rot, teleportSlot;
 };
 
-// ---- 地址 ----
-constexpr std::uintptr_t kHandleCommandVa = 0xcbda854;
-constexpr std::uintptr_t kGetServerPlayerVa = 0xcbfb8e0;
-constexpr std::uintptr_t kOnTickVa = 0xcbec170;
-constexpr std::uintptr_t kCreateVa = 0xf428c84;
-constexpr std::uintptr_t kSimDtorVa = 0xf477070;
-constexpr std::uintptr_t kSimVtableVa = 0x13c78548;  // 地址点
-constexpr std::uintptr_t kSetSelectedSlotVa = 0x102039d4;
-constexpr std::uintptr_t kGetDimensionIdVa = 0xfd8344c;
+constexpr Build kBuilds[] = {
+    {
+        "1.26.20",
+        "e96ddd68541814923c35460f8b99f27a66c51232",
+        0x14320098,
+        {{"31ClientInputUpdateSystemInternal", 6, 0x9c50cd4}, {"20LoopbackPacketSender", 3, 0xcc89f38}, {"14ClientInstance", 24, 0x9b7b418}},
+        0xcbda854, 0xcbfb8e0, 0xcbec170, 0xf428c84, 0xf477070, 0x13c78548, 0x102039d4, 0xfd8344c, 0xf429c00, 0xf42a284, 0xf429a84, 0xf42ac24, 0xf42b1e8, 0xf42b77c, 0xf429918, 0xf42bc38, 0xf42b464, 0xf42b630, 0xf42c1a0, 0xf42c344, 0xf42bc44,
+        0x98, 0xa50, 0x10, 0x10, 0x30, 0x228, 0x238, 22,
+    },
+};
 
-constexpr std::uintptr_t kSimJump = 0xf429c00;
-constexpr std::uintptr_t kSimLocalMove = 0xf42a284;
-constexpr std::uintptr_t kSimStopMoving = 0xf429a84;
-constexpr std::uintptr_t kSimAttack = 0xf42ac24;
-constexpr std::uintptr_t kSimUseItemInSlot = 0xf42b1e8;
-constexpr std::uintptr_t kSimInteract = 0xf42b77c;
-constexpr std::uintptr_t kSimStopDestroying = 0xf429918;
-constexpr std::uintptr_t kSimStopInteracting = 0xf42bc38;
-constexpr std::uintptr_t kSimStopUsingItem = 0xf42b464;
-constexpr std::uintptr_t kSimDropSelected = 0xf42b630;
-constexpr std::uintptr_t kSimDisconnect = 0xf42c1a0;
-constexpr std::uintptr_t kSimRespawn = 0xf42c344;
-constexpr std::uintptr_t kSimLookAt = 0xf42bc44;
-
-constexpr std::size_t kSnhLevel = 0x98;
-constexpr std::size_t kLevelGetSnhSlot = 0xa50;
-constexpr std::size_t kPacketSubClient = 0x10;
-constexpr std::size_t kPacketCommand = 0x30;
-constexpr std::size_t kActorPos = 0x228;
-constexpr std::size_t kActorRot = 0x238;
-constexpr std::size_t kTeleportSlot = 22;
 constexpr float kEyeHeight = 1.62f;
 
+const Build *gB = nullptr;
 std::uintptr_t gBase = 0;
 std::uintptr_t at(std::uintptr_t va) { return gBase + va; }
 
@@ -107,20 +92,38 @@ R call(std::uintptr_t va, A... a) {
     return reinterpret_cast<R (*)(A...)>(at(va))(a...);
 }
 
-const char *checkGameVersion() {
+int hexNibble(char c) { return c <= '9' ? c - '0' : (c | 0x20) - 'a' + 10; }
+
+bool matches(const Build &b) {
     std::uintptr_t base = 0;
-    for (const auto &a : kVersionAnchors) {
+    for (const auto &a : b.anchors) {
         const std::uintptr_t fn = pl::memory::resolveVtableFunction(a.rtti, a.slot, kLib);
-        if (!fn) return "找不到游戏接口";
-        const std::uintptr_t b = fn - a.va;
-        if (base && b != base) return "游戏布局不一样";
-        base = b;
+        if (!fn || fn < a.va) return false;
+        if (base && fn - a.va != base) return false;
+        base = fn - a.va;
     }
-    const auto note = pl::memory::readBytes(base + kBuildNoteVa, sizeof(kBuildNote));
-    if (note.size() != sizeof(kBuildNote) || std::memcmp(note.data(), kBuildNote, sizeof(kBuildNote)) != 0)
-        return "游戏版本对不上";
+    std::uint8_t want[36] = {0x04, 0, 0, 0, 0x14, 0, 0, 0, 0x03, 0, 0, 0, 'G', 'N', 'U', 0};
+    for (int i = 0; i < 20; ++i) want[16 + i] = std::uint8_t(hexNibble(b.buildId[2 * i]) << 4 | hexNibble(b.buildId[2 * i + 1]));
+    const auto note = pl::memory::readBytes(base + b.noteVa, sizeof want);
+    if (note.size() != sizeof want || std::memcmp(note.data(), want, sizeof want) != 0) return false;
     gBase = base;
-    return nullptr;
+    return true;
+}
+
+std::string supportedList() {
+    std::string s;
+    for (const auto &b : kBuilds) s += (s.empty() ? "" : "、") + std::string(b.version);
+    return s;
+}
+
+const char *checkGameVersion() {
+    for (const auto &b : kBuilds) {
+        if (matches(b)) {
+            gB = &b;
+            return nullptr;
+        }
+    }
+    return "这个游戏版本还没适配";
 }
 
 // ---- 屏幕提示（服务器线程写，绘制线程读）----
@@ -146,12 +149,12 @@ struct Vec3 {
 };
 
 Vec3 actorPos(void *actor) {
-    const auto *p = *reinterpret_cast<float *const *>(static_cast<char *>(actor) + kActorPos);
+    const auto *p = *reinterpret_cast<float *const *>(static_cast<char *>(actor) + gB->pos);
     return {p[0], p[1], p[2]};
 }
 // (pitch, yaw)，角度
 std::pair<float, float> actorRot(void *actor) {
-    const auto *p = *reinterpret_cast<float *const *>(static_cast<char *>(actor) + kActorRot);
+    const auto *p = *reinterpret_cast<float *const *>(static_cast<char *>(actor) + gB->rot);
     return {p[0], p[1]};
 }
 Vec3 viewDir(float pitchDeg, float yawDeg) {
@@ -229,28 +232,28 @@ struct NonOwner {
 };
 
 void *spawnBot(void *snh, void *host, const std::string &name) {
-    void *level = *reinterpret_cast<void **>(static_cast<char *>(snh) + kSnhLevel);
+    void *level = *reinterpret_cast<void **>(static_cast<char *>(snh) + gB->snhLevel);
     if (!level) return nullptr;
     // Level::getServerNetworkHandler：返回 24 字节的结构，按 AAPCS64 走 x8（和游戏自己的调用一样）
     auto **vt = *reinterpret_cast<void ***>(level);
     using GetSnhFn = NonOwner (*)(void *);
-    const NonOwner got = reinterpret_cast<GetSnhFn>(vt[kLevelGetSnhSlot / 8])(level);
+    const NonOwner got = reinterpret_cast<GetSnhFn>(vt[gB->levelGetNec / 8])(level);
     // 拿到的引用不还：一次生成漏一个计数，无所谓（GameTest 那边是复制一份再放掉）
     if (!got.ctrl || (*static_cast<std::uint8_t *>(got.ctrl) & 1) == 0 || !got.ptr) return nullptr;
-    NonOwner arg{got.ctrl, got.shared, static_cast<char *>(got.ptr) - 0x10};
+    NonOwner arg{got.ctrl, got.shared, static_cast<char *>(got.ptr) - gB->necOff};
     if (arg.ptr != snh) return nullptr;  // 不是同一个服务器：不冒险
     if (arg.shared) __atomic_fetch_add(reinterpret_cast<long *>(static_cast<char *>(arg.shared) + 8), 1, __ATOMIC_RELAXED);
 
     const Vec3 eye = actorPos(host);
     const Vec3 feet{eye.x, eye.y - kEyeHeight, eye.z};
-    const int dim = call<int>(kGetDimensionIdVa, host);
+    const int dim = call<int>(gB->getDim, host);
     const std::string xuid;
     using CreateFn = void *(*)(const std::string &, const Vec3 &, int, const NonOwner *, const std::string &,
                                std::uint64_t, std::uint64_t);
-    return reinterpret_cast<CreateFn>(at(kCreateVa))(name, feet, dim, &arg, xuid, 0, 0);
+    return reinterpret_cast<CreateFn>(at(gB->create))(name, feet, dim, &arg, xuid, 0, 0);
 }
 
-void lookAt(void *bot, const Vec3 &p) { call<void>(kSimLookAt, bot, &p, static_cast<std::uint8_t>(0)); }
+void lookAt(void *bot, const Vec3 &p) { call<void>(gB->lookAt, bot, &p, static_cast<std::uint8_t>(0)); }
 
 void lookLikeHost(void *bot, void *host) {
     const auto [pitch, yaw] = actorRot(host);
@@ -261,17 +264,17 @@ void lookLikeHost(void *bot, void *host) {
 
 void doUse(Bot &b) {
     if (!b.player) return;
-    if (call<bool>(kSimInteract, b.player)) return;
-    if (b.player) call<bool>(kSimUseItemInSlot, b.player, b.slot);
+    if (call<bool>(gB->interact, b.player)) return;
+    if (b.player) call<bool>(gB->useItemInSlot, b.player, b.slot);
 }
 
 void stopAll(Bot &b) {
     b.attackEvery = b.useEvery = b.jumpEvery = 0;
     if (!b.player) return;
-    call<void>(kSimStopMoving, b.player);
-    call<void>(kSimStopUsingItem, b.player);
-    call<void>(kSimStopInteracting, b.player);
-    call<void>(kSimStopDestroying, b.player);
+    call<void>(gB->stopMoving, b.player);
+    call<void>(gB->stopUsingItem, b.player);
+    call<void>(gB->stopInteracting, b.player);
+    call<void>(gB->stopDestroying, b.player);
 }
 
 std::string repeatText(int every) {
@@ -291,7 +294,7 @@ void apply(Bot &b, const lamium::bot::Command &c, void *host) {
         if (b.player) {
             void *dying = b.player;
             b.player = nullptr;  // 先从列表里拿掉（析构可能马上来，也可能晚一点）
-            call<void>(kSimDisconnect, dying);
+            call<void>(gB->disconnect, dying);
         }
         notice("假人 " + b.name + " 已删除");
         break;
@@ -300,7 +303,7 @@ void apply(Bot &b, const lamium::bot::Command &c, void *host) {
         const Vec3 eye = actorPos(host);
         auto **vt = *reinterpret_cast<void ***>(p);
         using TpFn = void (*)(void *, const Vec3 *, bool, int, int, bool);
-        reinterpret_cast<TpFn>(vt[kTeleportSlot])(p, &eye, true, 0, 1, false);
+        reinterpret_cast<TpFn>(vt[gB->teleportSlot])(p, &eye, true, 0, 1, false);
         notice("假人 " + b.name + " 传送到你这");
         break;
     }
@@ -312,7 +315,7 @@ void apply(Bot &b, const lamium::bot::Command &c, void *host) {
         break;
     case Verb::Attack:
         b.attackEvery = c.interval;
-        if (c.interval == 0) call<bool>(kSimAttack, p);
+        if (c.interval == 0) call<bool>(gB->attack, p);
         notice("假人 " + b.name + "：攻击 " + repeatText(c.interval));
         break;
     case Verb::Use:
@@ -322,7 +325,7 @@ void apply(Bot &b, const lamium::bot::Command &c, void *host) {
         break;
     case Verb::Jump:
         b.jumpEvery = c.interval;
-        if (c.interval == 0) call<bool>(kSimJump, p);
+        if (c.interval == 0) call<bool>(gB->jump, p);
         break;
     case Verb::Stop:
         stopAll(b);
@@ -330,27 +333,27 @@ void apply(Bot &b, const lamium::bot::Command &c, void *host) {
         break;
     case Verb::Move: {
         const Vec3 dir{c.moveX, 0.f, c.moveZ};
-        call<void>(kSimLocalMove, p, &dir, 1.0f);
+        call<void>(gB->localMove, p, &dir, 1.0f);
         break;
     }
     case Verb::Slot:
         b.slot = c.slot;
-        call<void *>(kSetSelectedSlotVa, p, c.slot);
+        call<void *>(gB->setSelectedSlot, p, c.slot);
         notice("假人 " + b.name + " 拿第 " + std::to_string(c.slot + 1) + " 格");
         break;
     case Verb::Drop:
-        call<bool>(kSimDropSelected, p);
+        call<bool>(gB->dropSelected, p);
         break;
     case Verb::DropAll:
         for (int i = 0; i < 9 && b.player; ++i) {
-            call<void *>(kSetSelectedSlotVa, b.player, i);
-            if (b.player) call<bool>(kSimDropSelected, b.player);
+            call<void *>(gB->setSelectedSlot, b.player, i);
+            if (b.player) call<bool>(gB->dropSelected, b.player);
         }
-        if (b.player) call<void *>(kSetSelectedSlotVa, b.player, b.slot);
+        if (b.player) call<void *>(gB->setSelectedSlot, b.player, b.slot);
         notice("假人 " + b.name + " 把快捷栏丢光了");
         break;
     case Verb::Respawn:
-        call<bool>(kSimRespawn, p);
+        call<bool>(gB->respawn, p);
         break;
     default:
         break;
@@ -392,7 +395,7 @@ void runCommand(void *snh, void *host, const lamium::bot::Command &c) {
             return;
         }
         void *bot = spawnBot(snh, host, name);
-        if (!bot || *reinterpret_cast<std::uintptr_t *>(bot) != at(kSimVtableVa)) {
+        if (!bot || *reinterpret_cast<std::uintptr_t *>(bot) != at(gB->simVt)) {
             notice("假人：生成失败（只能在单人或自己开的世界里用）");
             return;
         }
@@ -420,12 +423,12 @@ void runCommand(void *snh, void *host, const lamium::bot::Command &c) {
 void handleDetour(void *snh, void *netId, void *packet) {
     if (gEnabled.load(std::memory_order_relaxed) && snh && packet) {
         std::string text;
-        if (readStdString(static_cast<const char *>(packet) + kPacketCommand, text)) {
+        if (readStdString(static_cast<const char *>(packet) + gB->cmdOff, text)) {
             const auto c = lamium::bot::parse(text);
             if (c.verb != lamium::bot::Verb::None) {
                 using GetPlayerFn = void *(*)(void *, void *, std::uint8_t);
-                const auto sub = *(static_cast<const std::uint8_t *>(packet) + kPacketSubClient);
-                void *host = reinterpret_cast<GetPlayerFn>(at(kGetServerPlayerVa))(snh, netId, sub);
+                const auto sub = *(static_cast<const std::uint8_t *>(packet) + gB->subOff);
+                void *host = reinterpret_cast<GetPlayerFn>(at(gB->getServerPlayer))(snh, netId, sub);
                 runCommand(snh, host, c);
                 return;  // 吞掉：不交给游戏，免得提示「未知命令」
             }
@@ -441,9 +444,9 @@ void tickDetour(void *snh) {
     pruneDead();
     for (std::size_t i = 0; i < gBots.size(); ++i) {
         Bot &b = gBots[i];
-        if (b.attackEvery > 0 && b.player && gTick % std::uint64_t(b.attackEvery) == 0) call<bool>(kSimAttack, b.player);
+        if (b.attackEvery > 0 && b.player && gTick % std::uint64_t(b.attackEvery) == 0) call<bool>(gB->attack, b.player);
         if (b.useEvery > 0 && b.player && gTick % std::uint64_t(b.useEvery) == 0) doUse(b);
-        if (b.jumpEvery > 0 && b.player && gTick % std::uint64_t(b.jumpEvery) == 0) call<bool>(kSimJump, b.player);
+        if (b.jumpEvery > 0 && b.player && gTick % std::uint64_t(b.jumpEvery) == 0) call<bool>(gB->jump, b.player);
     }
 }
 
@@ -463,11 +466,11 @@ public:
 
     bool load() {
         if (const char *why = checkGameVersion()) {
-            mStatus = std::string("TechKi 假人：只支持 1.26.20，") + why + "，没有启用";
+            mStatus = std::string("TechKi 假人：") + why + "（已适配：" + supportedList() + "），没有启用";
         } else {
-            const bool a = hookAt(kHandleCommandVa, reinterpret_cast<void *>(&handleDetour), &gOrigHandle);
-            const bool b = hookAt(kOnTickVa, reinterpret_cast<void *>(&tickDetour), &gOrigTick);
-            const bool c = hookAt(kSimDtorVa, reinterpret_cast<void *>(&simDtorDetour), &gOrigDtor);
+            const bool a = hookAt(gB->handle, reinterpret_cast<void *>(&handleDetour), &gOrigHandle);
+            const bool b = hookAt(gB->onTick, reinterpret_cast<void *>(&tickDetour), &gOrigTick);
+            const bool c = hookAt(gB->simDtor, reinterpret_cast<void *>(&simDtorDetour), &gOrigDtor);
             mStatus = a && b && c ? "" : "TechKi 假人：有函数没挂上，可能用不了";
         }
         mSelf.getLogger().info("Bot: {}", mStatus.empty() ? "ok" : mStatus);

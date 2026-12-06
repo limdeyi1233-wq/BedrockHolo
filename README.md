@@ -148,6 +148,12 @@ tools/build.sh /path/to/android-ndk
 
 产物在 `dist/techki.levipack` 和 `dist/techki-bot.levipack`（假人）。
 
+假人模组适配新版本：把那个版本的 `libminecraftpe.so` 交给脚本，它按 RTTI 类名、网络包分发器、脚本接口的方法名等不随编译变化的线索找出全部地址，打印一条 `bot/BotMod.cpp` 里 `kBuilds` 的记录（需要 `pip install pyelftools capstone numpy`）：
+
+```bash
+tools/port_bot.py path/to/libminecraftpe.so
+```
+
 跑电脑上的单元测试（不需要 NDK）：
 
 ```bash
@@ -176,7 +182,7 @@ cmake -S . -B build-host -G Ninja && cmake --build build-host && ./build-host/la
 | `src/game/SoulFreecam.*`、`src/game/SoulLogic.h` | 灵魂出窍（/fc 自由视角） |
 | `src/game/Textures.*`、`src/assets/` | 原版和导入材质包的方块贴图（zip / mcpack / png） |
 | `src/LamiumMod.cpp` | 模组入口：模组菜单、文件列表、屏幕绘制 |
-| `bot/`、`src/bot/` | 假人模组（单独的 .levipack）：入口和用到的游戏接口、/bot 指令解析 |
+| `bot/`、`src/bot/`、`tools/port_bot.py` | 假人模组（单独的 .levipack）：入口和每个版本的地址表、/bot 指令解析、给新版本找地址的脚本 |
 | `tests/Tests.cpp` | 电脑上跑的单元测试 |
 
 模组通过 LeviLauncher 的 [preloader-android](https://github.com/LiteLDev/preloader-android) 接口加载、注册菜单、绘制屏幕覆盖层。编译时会自动下载启动器所用的同一版本。
