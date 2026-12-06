@@ -68,6 +68,7 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.chunkBorders = j.value("chunkBorders", s.chunkBorders);
   s.redstoneRadius = std::clamp(j.value("redstoneRadius", s.redstoneRadius), 4, 24);
   s.redstoneHideZero = j.value("redstoneHideZero", s.redstoneHideZero);
+  s.shapes = j.value("shapes", s.shapes);
   s.locked = j.value("locked", s.locked);
   s.ghostStyle = std::clamp(j.value("ghostStyle", s.ghostStyle), 0, 1);
   s.ghostDetail = std::clamp(j.value("ghostDetail", s.ghostDetail), 0, 16);
@@ -136,6 +137,7 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"chunkBorders", s.chunkBorders},
       {"redstoneRadius", s.redstoneRadius},
       {"redstoneHideZero", s.redstoneHideZero},
+      {"shapes", s.shapes},
       {"locked", s.locked},
       {"ghostStyle", s.ghostStyle},
       {"ghostDetail", s.ghostDetail},

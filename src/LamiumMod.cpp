@@ -32,12 +32,14 @@
 
 #include "Settings.h"
 #include "Waypoints.h"
+#include "FigureStore.h"
 #include "game/BlockReader.h"
 #include "game/CameraProbe.h"
 #include "game/ServerBridge.h"
 #include "game/Textures.h"
 #include "render/Projection.h"
 #include "render/Shapes.h"
+#include "render/Figures.h"
 #include "game/GhostGL.h"
 #include "game/Helpers.h"
 #include "game/NightVision.h"
@@ -56,7 +58,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.25.1";
+constexpr const char *kVersion = "0.26.0";
 constexpr const char *kModuleId = "bedrockholo.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -151,6 +153,88 @@ public:
     if (mWorldKnown) saveWaypoints(waypointsFile(), mWp);
   }
 
+  [[nodiscard]] std::filesystem::path figuresFile() const {
+    return mHome / "shapes" / ((mWorldId.empty() ? std::string("_other") : mWorldId) + ".json");
+  }
+
+  void saveFiguresLocked() {
+    if (mWorldKnown) saveFigures(figuresFile(), mFigures);
+  }
+
+  /** Menu edits of the selected shape; on the menu's thread. */
+  void editFigure(std::string_view key, std::string_view value) {
+    std::string note;
+    bool menu = false;
+    {
+      std::lock_guard lock(mMutex);
+      if (mFigures.empty()) return;
+      mFigSel = std::clamp(mFigSel, 0, int(mFigures.size()) - 1);
+      auto &f = mFigures[std::size_t(mFigSel)];
+      const auto v = parseInt(value);
+      const auto num = [&](int &field, int lo, int hi) {
+        if (v) field = std::clamp(*v, lo, hi);
+      };
+      // The menu may send back what it shows: only a real change rebuilds it.
+      if (key == "shSel") {
+        const int sel = v ? std::clamp(*v, 0, int(mFigures.size()) - 1) : mFigSel;
+        if (sel == mFigSel) return;
+        mFigSel = sel;
+        menu = true;
+      } else if (key == "shName") {
+        if (value.empty() || value == f.name) return;
+        f.name = std::string(value);
+        menu = true;
+      } else if (key == "shKind") {
+        const auto kind = v ? render::FigureKind(std::clamp(*v, 0, render::kFigureKindCount - 1)) : f.kind;
+        menu = kind != f.kind; // its own settings
+        f.kind = kind;
+      } else if (key == "shRadius") {
+        num(f.radius, 1, 128);
+      } else if (key == "shHeight") {
+        num(f.height, 1, 256);
+      } else if (key == "shTop") {
+        num(f.topRadius, 0, 128);
+      } else if (key == "shHRadius") {
+        num(f.heightRadius, 0, 128);
+      } else if (key == "shAxis") {
+        num(f.axis, 0, 2);
+      } else if (key == "shWidth") {
+        num(f.width, 1, 256);
+      } else if (key == "shDepth") {
+        num(f.depth, 1, 256);
+      } else if (key == "shSpacing") {
+        num(f.spacing, 1, 32);
+      } else if (key == "shPlane") {
+        num(f.plane, 0, 2);
+      } else if (key == "shX") {
+        if (v) f.x = *v;
+      } else if (key == "shY") {
+        if (v) f.y = *v;
+      } else if (key == "shZ") {
+        if (v) f.z = *v;
+      } else if (key == "shStyle") {
+        num(f.style, 0, 1);
+      } else if (key == "shColor") {
+        num(f.color, 0, render::kFigureColorCount - 1);
+      } else if (key == "shVisible") {
+        f.visible = parseBool(value);
+      } else if (key == "shFollow") {
+        const bool follow = parseBool(value);
+        menu = f.follow && !follow; // its position, where it stopped
+        f.follow = follow;
+      } else if (key == "shDelete") {
+        note = "删除了形状「" + f.name + "」";
+        mFigures.erase(mFigures.begin() + mFigSel);
+        mFigSel = std::max(0, mFigSel - 1);
+        menu = true;
+      }
+      mFiguresGen++;
+      saveFiguresLocked();
+    }
+    if (menu) mMenuDirty = true;
+    if (!note.empty()) notice(note);
+  }
+
   /** Menu edits of the selected waypoint; on the menu's thread. */
   void editWaypoint(std::string_view key, std::string_view value) {
     std::string note;
@@ -204,6 +288,9 @@ public:
         mWorldName = worldName(worldId);
         mWp = loadWaypoints(waypointsFile());
         mWpSel = 0;
+        mFigures = loadFigures(figuresFile());
+        mFigSel = 0;
+        mFiguresGen++;
         menu = true;
       }
       if (info.valid) mDimension = info.dimension;
@@ -282,8 +369,39 @@ public:
           changed = true;
         }
         if (changed) saveWaypointsLocked();
+        if (mAddFigure.exchange(false)) {
+          render::Figure f;
+          f.name = "形状 " + std::to_string(mFigures.size() + 1);
+          f.kind = render::FigureKind::Circle;
+          f.radius = 8;
+          f.x = fx;
+          f.y = fy;
+          f.z = fz;
+          f.dimension = mDimension;
+          f.color = int(mFigures.size()) % render::kFigureColorCount;
+          mFigures.push_back(f);
+          mFigSel = int(mFigures.size()) - 1;
+          mFiguresGen++;
+          saveFiguresLocked();
+          notes.push_back("在脚下加了「" + f.name + "」：半径 8 的圆（在菜单「形状」里改类型和大小）");
+          menu = true;
+        }
+        if (mFigMoveHere.exchange(false) && !mFigures.empty()) {
+          auto &f = mFigures[std::size_t(std::clamp(mFigSel, 0, int(mFigures.size()) - 1))];
+          f.x = fx;
+          f.y = fy;
+          f.z = fz;
+          f.dimension = mDimension;
+          mFiguresGen++;
+          saveFiguresLocked();
+          notes.push_back("「" + f.name + "」移到了 " + std::to_string(fx) + ", " + std::to_string(fy) + ", " +
+                          std::to_string(fz));
+          menu = true;
+        }
       } else if (mAddWaypoint.exchange(false) || mWpMoveHere.exchange(false)) {
         notes.push_back("还没拿到相机位置，没法加路标");
+      } else if (mAddFigure.exchange(false) || mFigMoveHere.exchange(false)) {
+        notes.push_back("还没拿到相机位置，没法放形状");
       }
     }
     if (menu) mMenuDirty = true;
@@ -495,6 +613,18 @@ private:
   int mDimension = -1;
   std::atomic_bool mAddWaypoint{false};
   std::atomic_bool mWpMoveHere{false};
+  // Shapes, under mMutex: the open world's, the selected one, a count bumped with each change.
+  std::vector<render::Figure> mFigures;
+  int mFigSel = 0;
+  std::uint64_t mFiguresGen = 1;
+  std::atomic_bool mAddFigure{false};
+  std::atomic_bool mFigMoveHere{false};
+  // The shapes' mesh (worker thread): what it was built from.
+  std::shared_ptr<const game::ghostgl::ShapeMesh> mFigureMesh;
+  std::uint64_t mFigureMeshGen = 0;
+  int mFigureMeshDim = -2;
+  std::string mFigureSkipped;
+  bool mFiguresWanted = false;
   std::string mMigrateNote; // what the search for the old mod folders found (set in load)
   std::atomic_bool mOldModPresent{false};            // an old version (LitematicBE or Lamium Projection) is still installed
   std::atomic_bool mGlCrashed{false};                // 3D drawing was switched off after a crash
@@ -746,7 +876,23 @@ private:
       }
       worldTitle = mWorldKnown ? mWorldName : "还没进世界";
     }
-    const std::vector<Item> items = {
+    std::optional<render::Figure> fig;
+    std::string figOptions;
+    int figSel = 0;
+    {
+      std::lock_guard lock(mMutex);
+      std::vector<std::string> names;
+      for (const auto &f : mFigures)
+        names.push_back(f.name + (f.dimension >= 0 && f.dimension != mDimension && mDimension >= 0
+                                      ? std::string("（") + dimensionName(f.dimension) + "）"
+                                      : ""));
+      if (!names.empty()) {
+        figOptions = joinOptions(names);
+        figSel = std::clamp(mFigSel, 0, int(names.size()) - 1);
+        fig = mFigures[std::size_t(figSel)];
+      }
+    }
+    std::vector<Item> items = {
         // Structure and where it goes.
         {"place", "结构文件", "file", "结构文件", ConfigType::Radio, std::to_string(fileIndex), fileOptions, "", ""},
         {"place", "结构文件", "rescan", "重新扫描文件夹", ConfigType::Button, "", "", "", "结构文件和导入的材质"},
@@ -863,6 +1009,57 @@ private:
         {"align", "调试", "dumpToggle", "按钮没反应时：拨一下这个开关也会导出", ConfigType::Toggle, "false", "", "", ""},
     };
 
+    // Shapes.
+    items.push_back({"shape", "形状", "shapes", "显示形状", ConfigType::Toggle, b(s.shapes), "", "",
+                     "圆、球、穹顶这些参考形状，半透明加方块网格，隔着地形也能看到；需要「3D 绘制材质方块」开着"});
+    items.push_back({"shape", "形状", "shAdd", "在我脚下新建一个形状", ConfigType::Button, "", "", "", ""});
+    if (fig) {
+      const auto &f = *fig;
+      const auto uses = [&](const char *field) { return render::figureUses(f.kind, field); };
+      const auto n = [](int v) { return std::to_string(v); };
+      items.push_back({"shape", "编辑形状", "shSel", "选中的形状", ConfigType::Radio, n(figSel), figOptions, "", ""});
+      items.push_back({"shape", "编辑形状", "shName", "名字", ConfigType::Text, f.name, "", "", "改完按确定"});
+      items.push_back({"shape", "编辑形状", "shKind", "类型", ConfigType::Radio, n(int(f.kind)),
+                       render::kFigureKindNames, "", ""});
+      if (uses("radius"))
+        items.push_back({"shape", "大小", "shRadius", "半径（格）", ConfigType::SliderInt, n(f.radius), "1", "128",
+                         f.kind == render::FigureKind::Box || f.kind == render::FigureKind::Pyramid
+                             ? "从中心方块到边的格数"
+                             : "从中心方块的中心量"});
+      if (uses("height"))
+        items.push_back({"shape", "大小", "shHeight", "高度（层）", ConfigType::SliderInt, n(f.height), "1", "256",
+                         "从中心方块那层往上数"});
+      if (uses("topRadius"))
+        items.push_back({"shape", "大小", "shTop", "顶面半径", ConfigType::SliderInt, n(f.topRadius), "0", "128", ""});
+      if (uses("heightRadius"))
+        items.push_back({"shape", "大小", "shHRadius", "竖直半径", ConfigType::SliderInt, n(f.heightRadius), "0",
+                         "128", "0 就是和半径一样"});
+      if (uses("axis"))
+        items.push_back({"shape", "大小", "shAxis", "朝向", ConfigType::Radio, n(f.axis), "竖直,东西躺,南北躺", "",
+                         ""});
+      if (uses("plane")) {
+        items.push_back({"shape", "大小", "shPlane", "平面方向", ConfigType::Radio, n(f.plane),
+                         "水平,竖直（东西走向）,竖直（南北走向）", "", ""});
+        items.push_back({"shape", "大小", "shWidth", "长（格）", ConfigType::SliderInt, n(f.width), "1", "256", ""});
+        items.push_back({"shape", "大小", "shDepth", "宽（格）", ConfigType::SliderInt, n(f.depth), "1", "256", ""});
+        items.push_back({"shape", "大小", "shSpacing", "网格间距", ConfigType::SliderInt, n(f.spacing), "1", "32",
+                         "1 是整块铺满，大于 1 画成带边框的格子"});
+      }
+      const bool plane = f.kind == render::FigureKind::Plane;
+      items.push_back({"shape", "位置", "shMoveHere", "把它移到我脚下", ConfigType::Button, "", "", "", ""});
+      items.push_back({"shape", "位置", "shX", plane ? "角 X" : "中心 X", ConfigType::Text, n(f.x), "", "", ""});
+      items.push_back({"shape", "位置", "shY", plane ? "角 Y" : "中心 Y", ConfigType::Text, n(f.y), "", "", ""});
+      items.push_back({"shape", "位置", "shZ", plane ? "角 Z" : "中心 Z", ConfigType::Text, n(f.z), "", "", ""});
+      items.push_back({"shape", "位置", "shFollow", "跟着我走", ConfigType::Toggle, b(f.follow), "", "",
+                       "中心一直在脚下的方块；关掉后留在当时的位置"});
+      items.push_back({"shape", "样子", "shStyle", "样式", ConfigType::Radio, n(f.style), "半透明面和网格,只有网格线",
+                       "", ""});
+      items.push_back({"shape", "样子", "shColor", "颜色", ConfigType::Radio, n(f.color), render::kFigureColorNames, "",
+                       ""});
+      items.push_back({"shape", "样子", "shVisible", "显示这个形状", ConfigType::Toggle, b(f.visible), "", "", ""});
+      items.push_back({"shape", "样子", "shDelete", "删除这个形状", ConfigType::Button, "", "", "", ""});
+    }
+
     pl::modmenu::ModuleBuilder menu(kModuleId, "BedrockHolo");
     menu.modId(mSelf.getId())
         .description("把结构投影到世界里，照着搭建。支持基岩版 .mcstructure，以及 Java 版的 .litematic、.schem、.nbt（自动换成基岩版方块）。结构文件放在：" + schematicsDir().string() +
@@ -879,6 +1076,8 @@ private:
         .category("view", "显示", "缺的方块怎么画，屏幕上显示什么")
         .category("build", "建造", "自动拿方块、打印机、一键粘贴")
         .category("wp", "路标", "当前世界：" + worldTitle + "。路标按世界分开保存")
+        .category("shape", "形状", "圆、圆柱、球、方块、圆锥、圆台、金字塔、椭球、穹顶、平面。当前世界：" + worldTitle +
+                                       "，按世界分开保存")
         .category("hud", "信息 HUD", "坐标、朝向、准星方块等信息")
         .category("assist", "辅助", "夜视、区块边界、红石能量、自动补货")
         .category("align", "对齐与调试", "投影和游戏画面对不齐时用")
@@ -979,6 +1178,18 @@ private:
     }
     if (key == "wpMoveHere") {
       mWpMoveHere = true;
+      return;
+    }
+    if (key == "shAdd") {
+      mAddFigure = true;
+      return;
+    }
+    if (key == "shMoveHere") {
+      mFigMoveHere = true;
+      return;
+    }
+    if (key.size() > 2 && key.starts_with("sh") && key[2] >= 'A' && key[2] <= 'Z') { // the selected shape
+      editFigure(key, value);
       return;
     }
     if (key == "wpSel" || key == "wpName" || key == "wpColor" || key == "wpDelete" || key == "clearDeaths") {
@@ -1106,6 +1317,8 @@ private:
       mSettings.redstonePower = parseBool(value);
     } else if (key == "redstoneHideZero") {
       mSettings.redstoneHideZero = parseBool(value);
+    } else if (key == "shapes") {
+      mSettings.shapes = parseBool(value);
     } else if (key == "redstoneRadius") {
       if (auto v = parseInt(value)) mSettings.redstoneRadius = std::clamp(*v, 4, 24);
     } else if (key == "restock") {
@@ -1389,8 +1602,8 @@ private:
         bool want;
         {
           std::lock_guard lock(mMutex);
-          want = mSettings.gl3d &&
-                 (mSettings.ghostStyle == 1 || mSettings.redstonePower || mSettings.chunkBorders);
+          want = mSettings.gl3d && (mSettings.ghostStyle == 1 || mSettings.redstonePower || mSettings.chunkBorders ||
+                                    (mSettings.shapes && !mFigures.empty()));
         }
         if (want) { // hooked only when used: switching it off before the first use leaves the game untouched
           std::string status;
@@ -1418,7 +1631,7 @@ private:
       if (mDump.exchange(false)) dump();
       if (int c = mSwitchChanged.exchange(-1); c >= 0) notice(c ? "投影：显示" : "投影：隐藏");
       if (hooked) autoDump();
-      if (steady_clock::now() >= nextWaypoints || mAddWaypoint || mWpMoveHere) {
+      if (steady_clock::now() >= nextWaypoints || mAddWaypoint || mWpMoveHere || mAddFigure || mFigMoveHere) {
         nextWaypoints = steady_clock::now() + seconds(1);
         updateWaypoints();
       }
@@ -1481,6 +1694,11 @@ private:
           game::ghostgl::setHelpers(nullptr, {});
           mHelpers.reset();
         }
+        if (mFigureMesh) {
+          game::ghostgl::setShapes(nullptr, {});
+          mFigureMesh.reset();
+          mFigureMeshGen = 0;
+        }
         game::setHudReads(false);
       }
       std::this_thread::sleep_for(milliseconds(33));
@@ -1488,6 +1706,7 @@ private:
     pl::modmenu::submitDrawCommands(kModuleId, {});
     game::ghostgl::setScene(nullptr, {});
     game::ghostgl::setHelpers(nullptr, {});
+    game::ghostgl::setShapes(nullptr, {});
   }
 
   static void text(std::vector<DrawCommand> &out, float x, float y, std::string s, std::uint32_t color,
@@ -1709,7 +1928,8 @@ private:
     game::setPowerScan(s.redstonePower && mModuleOn, s.redstoneRadius, std::max(6, s.redstoneRadius / 2));
     game::setSurfaceScan(s.chunkBorders && mModuleOn, 48);
     updateHelperScene(s, cam, W, H);
-    if (s.redstonePower || s.chunkBorders) drawHelperNotes(out, s, W, H);
+    updateFigureScene(s, cam, W, H);
+    if (s.redstonePower || s.chunkBorders || mFiguresWanted) drawHelperNotes(out, s, W, H);
     if (cam.valid && s.waypoints) drawWaypoints(out, s, cam, W, H);
     if (s.preview && lf.structure) drawPreview(out, s, lf, t, W, H);
     return out;
@@ -1897,13 +2117,57 @@ private:
     game::ghostgl::setHelpers(mHelpers, glView(s, 1.0f, W, H));
   }
 
+  /** The player's shapes, drawn by GL; rebuilt when they change. Moves the ones that follow the player. */
+  void updateFigureScene(const Settings &s, const game::CameraState &cam, float W, float H) {
+    std::vector<render::Figure> figs;
+    std::uint64_t gen = 0;
+    int dim = -1;
+    if (mModuleOn && cam.valid && s.shapes) {
+      const auto feet = feetBlock(cam);
+      std::lock_guard lock(mMutex);
+      for (auto &f : mFigures)
+        if (f.follow && (f.x != feet.x || f.y != feet.y + 1 || f.z != feet.z)) {
+          f.x = feet.x, f.y = feet.y + 1, f.z = feet.z;
+          f.dimension = mDimension;
+          mFiguresGen++;
+        }
+      gen = mFiguresGen;
+      dim = mDimension;
+      for (const auto &f : mFigures)
+        if (f.visible && (f.dimension < 0 || dim < 0 || f.dimension == dim)) figs.push_back(f);
+    }
+    mFiguresWanted = !figs.empty();
+    if (figs.empty() || !s.gl3d) {
+      if (mFigureMesh) {
+        game::ghostgl::setShapes(nullptr, {});
+        mFigureMesh.reset();
+      }
+      mFigureMeshGen = 0;
+      return;
+    }
+    if (gen != mFigureMeshGen || dim != mFigureMeshDim) {
+      mFigureMeshGen = gen;
+      mFigureMeshDim = dim;
+      std::vector<std::string> skipped;
+      const double eye[3] = {cam.position[0], cam.position[1], cam.position[2]};
+      mFigureMesh = game::helpers::buildFigures(figs, eye, &skipped);
+      std::string note;
+      for (const auto &k : skipped) note += (note.empty() ? "" : "；") + k;
+      if (note != mFigureSkipped) {
+        mFigureSkipped = note;
+        if (!note.empty()) notice("形状画不出来：" + note);
+      }
+    }
+    game::ghostgl::setShapes(mFigureMesh, glView(s, 1.0f, W, H));
+  }
+
   /** Why the redstone numbers are not shown, if they cannot be. */
   void drawHelperNotes(std::vector<DrawCommand> &out, const Settings &s, float W, float H) {
     std::string why;
     if (!s.gl3d)
-      why = "区块边界和红石能量是画在方块上的，要先在「显示 → 3D 绘制」里打开「3D 绘制材质方块」";
+      why = "区块边界、红石能量和形状要用 3D 绘制，先在「显示 → 3D 绘制」里打开「3D 绘制材质方块」";
     else if (!game::ghostgl::installed())
-      why = "区块边界 / 红石能量：正在接上 3D 绘制…";
+      why = "区块边界 / 红石能量 / 形状：正在接上 3D 绘制…";
     if (why.empty()) return;
     text(out, W / 2 - textWidth(why, 20) / 2, H - 200, why, kYellow, 20);
   }

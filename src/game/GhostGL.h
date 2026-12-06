@@ -66,6 +66,19 @@ struct HelperMesh {
   std::shared_ptr<const Atlas> font;       // white glyphs; alpha < 0.5 is not drawn
 };
 
+/** The player's shapes: see-through faces with a line along every block edge on them. */
+struct ShapeVertex {
+  float pos[3];          // relative to ShapeMesh::origin
+  float edge[2];         // blocks along the quad's two edges: the block grid is where these are whole numbers
+  std::uint8_t color[4]; // alpha: the faces' opacity (0: only the lines)
+};
+
+struct ShapeMesh {
+  double origin[3]{};
+  std::vector<ShapeVertex> vertices;
+  std::vector<std::uint32_t> indices; // two triangles per quad
+};
+
 /** Worker thread: hooks the frame swap once the graphics library is loaded. True when hooked or given up. */
 bool install(std::string &status);
 
@@ -74,6 +87,9 @@ void setScene(std::shared_ptr<const Mesh> mesh, const View &view);
 
 /** The helpers to draw from the next frame on; null draws none. */
 void setHelpers(std::shared_ptr<const HelperMesh> mesh, const View &view);
+
+/** The shapes to draw from the next frame on; null draws none. */
+void setShapes(std::shared_ptr<const ShapeMesh> mesh, const View &view);
 
 /** Whether the frame swap is hooked. */
 bool installed();

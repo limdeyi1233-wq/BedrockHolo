@@ -19,6 +19,7 @@ add_library(lamium_core STATIC
     src/schematic/Verify.cpp
     src/render/Projection.cpp
     src/render/Shapes.cpp
+    src/render/Figures.cpp
     src/game/CameraScan.cpp
     src/game/Memory.cpp
     src/game/ItemNbt.cpp
@@ -64,6 +65,7 @@ add_library(bedrockholo SHARED
     src/LamiumMod.cpp
     src/Settings.cpp
     src/Waypoints.cpp
+    src/FigureStore.cpp
     src/game/GameModule.cpp
     src/game/CameraProbe.cpp
     src/game/BlockReader.cpp

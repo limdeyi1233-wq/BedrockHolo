@@ -253,4 +253,50 @@ std::shared_ptr<HelperMesh> build(const PowerSnapshot *power, const SurfaceMap *
   return mesh;
 }
 
+std::shared_ptr<ghostgl::ShapeMesh> buildFigures(const std::vector<render::Figure> &figures, const double origin[3],
+                                                 std::vector<std::string> *skipped) {
+  constexpr std::size_t kFacesPerFigure = 400000, kQuadsTotal = 250000;
+  auto mesh = std::make_shared<ghostgl::ShapeMesh>();
+  mesh->origin[0] = std::floor(origin[0]);
+  mesh->origin[1] = std::floor(origin[1]);
+  mesh->origin[2] = std::floor(origin[2]);
+  std::size_t quads = 0;
+  for (const auto &f : figures) {
+    std::string error;
+    const auto qs = render::figureQuads(f, kFacesPerFigure, &error);
+    if (qs.empty() || quads + qs.size() > kQuadsTotal) {
+      if (skipped) skipped->push_back(f.name + "：" + (error.empty() ? std::string("太大了") : error));
+      continue;
+    }
+    quads += qs.size();
+    const auto argb = render::kFigureColors[std::clamp(f.color, 0, render::kFigureColorCount - 1)];
+    const std::uint8_t faceAlpha = f.style == 1 ? 0 : 60;
+    for (const auto &q : qs) {
+      // A little light per side, so the shape reads as solid.
+      const float shade = q.axis == 1 ? (q.high ? 1.0f : 0.6f) : q.axis == 0 ? 0.82f : 0.7f;
+      const std::uint8_t color[4] = {std::uint8_t(float((argb >> 16) & 0xFF) * shade),
+                                     std::uint8_t(float((argb >> 8) & 0xFF) * shade),
+                                     std::uint8_t(float(argb & 0xFF) * shade), faceAlpha};
+      const int a = q.axis, ua = a == 0 ? 1 : 0, va = a == 2 ? 1 : 2;
+      const auto base = std::uint32_t(mesh->vertices.size());
+      const int us[4] = {q.u0, q.u1, q.u1, q.u0}, vs[4] = {q.v0, q.v0, q.v1, q.v1};
+      for (int c = 0; c < 4; c++) {
+        double p[3];
+        p[a] = q.plane;
+        p[ua] = us[c];
+        p[va] = vs[c];
+        ghostgl::ShapeVertex v{};
+        for (int k = 0; k < 3; k++) v.pos[k] = float(p[k] - mesh->origin[k]);
+        v.edge[0] = float(us[c] - q.u0);
+        v.edge[1] = float(vs[c] - q.v0);
+        std::copy(color, color + 4, v.color);
+        mesh->vertices.push_back(v);
+      }
+      for (const std::uint32_t i : {0u, 1u, 2u, 0u, 2u, 3u}) mesh->indices.push_back(base + i);
+    }
+  }
+  if (mesh->indices.empty()) return nullptr;
+  return mesh;
+}
+
 } // namespace lamium::game::helpers

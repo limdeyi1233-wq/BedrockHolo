@@ -38,6 +38,8 @@ std::shared_ptr<const Mesh> gMesh;
 View gView;
 std::shared_ptr<const HelperMesh> gHelpers;
 View gHelperView;
+std::shared_ptr<const ShapeMesh> gShapes;
+View gShapeView;
 std::string gStatus = "3D：未启动";
 std::atomic<std::int64_t> gLastDrawMs{0};
 std::atomic<std::uint64_t> gFrames{0};
@@ -117,6 +119,11 @@ in vec2 vUv;
 out vec4 oColor;
 void main() {
   vec4 c = texture(uScene, vUv);
+  if (uKey.w > 1.5) { // its own opacity per pixel
+    if (c.a < 0.004) discard;
+    oColor = c;
+    return;
+  }
   if (c.a < 0.5) discard;
   if (uKey.w > 0.5) {
     if (distance(c.rgb, uKey.rgb) > 0.2) discard;
@@ -153,6 +160,36 @@ void main() {
 }
 )";
 
+constexpr const char *kShapeVs = R"(#version 300 es
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec2 aEdge;
+layout(location = 2) in vec4 aColor;
+uniform mat4 uMvp;
+out vec2 vEdge;
+out vec4 vColor;
+void main() {
+  gl_Position = uMvp * vec4(aPos, 1.0);
+  vEdge = aEdge;
+  vColor = aColor;
+}
+)";
+
+constexpr const char *kShapeFs = R"(#version 300 es
+precision highp float;
+in vec2 vEdge;
+in vec4 vColor;
+out vec4 oColor;
+void main() {
+  // Distance to the nearest block edge, in pixels: a line about 1.5 pixels wide.
+  vec2 g = abs(fract(vEdge + 0.5) - 0.5) / max(fwidth(vEdge), vec2(1e-5));
+  float line = clamp(1.6 - min(g.x, g.y), 0.0, 1.0);
+  float a = max(line * 0.95, vColor.a);
+  if (a < 0.004) discard;
+  vec3 rgb = mix(vColor.rgb, vColor.rgb * 0.55 + 0.45, line * 0.35);
+  oColor = vec4(rgb, a);
+}
+)";
+
 struct GL {
   EGLContext ctx = EGL_NO_CONTEXT;
   bool failed = false;
@@ -171,6 +208,11 @@ struct GL {
   std::shared_ptr<const HelperMesh> helpersKeep;
   const Atlas *font = nullptr;
   std::shared_ptr<const Atlas> fontKeep;
+  // The shapes.
+  GLuint shape = 0, shapeVao = 0, shapeVbo = 0, shapeIbo = 0;
+  GLint uShapeMvp = -1;
+  const ShapeMesh *shapes = nullptr;
+  std::shared_ptr<const ShapeMesh> shapesKeep;
 };
 GL gGL;
 
@@ -290,6 +332,32 @@ bool initHelpers() {
   glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride,
                         reinterpret_cast<const void *>(offsetof(HelperVertex, color)));
   glGenTextures(1, &gGL.fontTex);
+  return true;
+}
+
+bool initShapes() {
+  if (!initComp()) return false;
+  std::string err;
+  gGL.shape = link(kShapeVs, kShapeFs, err);
+  if (!gGL.shape) {
+    setStatus("3D：形状着色器出错 " + err.substr(0, 120));
+    return false;
+  }
+  gGL.uShapeMvp = glGetUniformLocation(gGL.shape, "uMvp");
+  glGenVertexArrays(1, &gGL.shapeVao);
+  glGenBuffers(1, &gGL.shapeVbo);
+  glGenBuffers(1, &gGL.shapeIbo);
+  glBindVertexArray(gGL.shapeVao);
+  glBindBuffer(GL_ARRAY_BUFFER, gGL.shapeVbo);
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gGL.shapeIbo);
+  const auto stride = GLsizei(sizeof(ShapeVertex));
+  glEnableVertexAttribArray(0);
+  glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void *>(offsetof(ShapeVertex, pos)));
+  glEnableVertexAttribArray(1);
+  glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<const void *>(offsetof(ShapeVertex, edge)));
+  glEnableVertexAttribArray(2);
+  glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride,
+                        reinterpret_cast<const void *>(offsetof(ShapeVertex, color)));
   return true;
 }
 
@@ -642,26 +710,76 @@ bool renderHelpers(const HelperMesh &mesh, const std::shared_ptr<const HelperMes
   return true;
 }
 
+/** The shapes: their nearest surface into our buffer, then over the frame with each pixel's own opacity. */
+bool renderShapes(const ShapeMesh &mesh, const std::shared_ptr<const ShapeMesh> &meshPtr, const View &view,
+                  const CameraState &cam, int w, int h) {
+  if (!gGL.shape && !initShapes()) return false;
+  if (gGL.shapes != &mesh) {
+    glBindVertexArray(gGL.shapeVao);
+    glBindBuffer(GL_ARRAY_BUFFER, gGL.shapeVbo);
+    glBufferData(GL_ARRAY_BUFFER, GLsizeiptr(mesh.vertices.size() * sizeof(ShapeVertex)), mesh.vertices.data(),
+                 GL_STATIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, gGL.shapeIbo);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, GLsizeiptr(mesh.indices.size() * sizeof(std::uint32_t)),
+                 mesh.indices.data(), GL_STATIC_DRAW);
+    gGL.shapes = &mesh;
+    gGL.shapesKeep = meshPtr;
+  }
+  float mvp[16];
+  if (!cameraMatrix(cam, view, mesh.origin, w, h, mvp)) return false;
+  if (!ensureTarget(w, h)) return false;
+  glBindFramebuffer(GL_FRAMEBUFFER, gGL.fbo);
+  glViewport(0, 0, w, h);
+  glDisable(GL_SCISSOR_TEST);
+  glDisable(GL_STENCIL_TEST);
+  glDisable(GL_BLEND);
+  glDisable(GL_CULL_FACE);
+  glDisable(GL_DITHER);
+  glDisable(GL_POLYGON_OFFSET_FILL);
+  glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+  glDisable(GL_RASTERIZER_DISCARD);
+  glEnable(GL_DEPTH_TEST);
+  glDepthFunc(GL_LEQUAL);
+  glDepthMask(GL_TRUE);
+  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+  glClearColor(0, 0, 0, 0);
+  glClearDepthf(1);
+  glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+  glUseProgram(gGL.shape);
+  glUniformMatrix4fv(gGL.uShapeMvp, 1, GL_FALSE, mvp);
+  glBindVertexArray(gGL.shapeVao);
+  glDrawElements(GL_TRIANGLES, GLsizei(mesh.indices.size()), GL_UNSIGNED_INT, nullptr);
+  compositeBegin(w, h);
+  glBlendFuncSeparate(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_ZERO, GL_ONE);
+  glUniform4f(gGL.uKey, 0, 0, 0, 2);
+  glDrawArrays(GL_TRIANGLES, 0, 3);
+  return true;
+}
+
 thread_local bool tInSwap = false;
 
 void drawFrame(EGLDisplay dpy, EGLSurface surf) {
   if (tInSwap) return; // one swap calling the other
   std::shared_ptr<const Mesh> mesh;
   std::shared_ptr<const HelperMesh> helpers;
-  View view, helperView;
+  std::shared_ptr<const ShapeMesh> shapes;
+  View view, helperView, shapeView;
   {
     std::lock_guard lock(gMutex);
     mesh = gMesh;
     view = gView;
     helpers = gHelpers;
     helperView = gHelperView;
+    shapes = gShapes;
+    shapeView = gShapeView;
   }
   if (mesh && (mesh->indices.empty() || !mesh->atlas || mesh->atlas->rgba.empty())) mesh.reset();
   if (helpers && (helpers->indices.size() <= helpers->occluderIndexCount || !helpers->font ||
                   helpers->font->rgba.empty()))
     helpers.reset();
-  if (!mesh && !helpers) return;
-  if (!mesh) view = helperView;
+  if (shapes && shapes->indices.empty()) shapes.reset();
+  if (!mesh && !helpers && !shapes) return;
+  if (!mesh) view = helpers ? helperView : shapeView;
   const auto cam = cameraFramesAgo(view.lagFrames);
   if (!cam.valid) return;
   // Menus: the world is not drawn and its camera stops changing (the last one stays valid).
@@ -697,6 +815,12 @@ void drawFrame(EGLDisplay dpy, EGLSurface surf) {
     const bool hok = hcam.valid && renderHelpers(*helpers, helpers, helperView, hcam, w, h);
     if (!hok && !gGL.help) gGL.failed = true;
     ok = mesh ? ok : hok;
+  }
+  if (shapes && !gGL.failed) {
+    const auto scam = shapeView.lagFrames == view.lagFrames ? cam : cameraFramesAgo(shapeView.lagFrames);
+    const bool sok = scam.valid && renderShapes(*shapes, shapes, shapeView, scam, w, h);
+    if (!sok && !gGL.shape) gGL.failed = true;
+    ok = mesh || helpers ? ok : sok;
   }
   saved.restore();
   if (ok) {
@@ -819,6 +943,12 @@ void setHelpers(std::shared_ptr<const HelperMesh> mesh, const View &view) {
   std::lock_guard lock(gMutex);
   gHelpers = std::move(mesh);
   gHelperView = view;
+}
+
+void setShapes(std::shared_ptr<const ShapeMesh> mesh, const View &view) {
+  std::lock_guard lock(gMutex);
+  gShapes = std::move(mesh);
+  gShapeView = view;
 }
 
 bool installed() { return gInstalled; }

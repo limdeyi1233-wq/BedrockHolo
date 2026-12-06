@@ -20,6 +20,7 @@
 #include "game/Memory.h"
 #include "render/Projection.h"
 #include "render/Shapes.h"
+#include "render/Figures.h"
 #include "schematic/Materials.h"
 #include "schematic/JavaBlocks.h"
 #include "schematic/JavaStructure.h"
@@ -941,6 +942,98 @@ void testShapes() {
     if (q.n.y > 0.9 && q.o.y > 0.9) CHECK(q.o.x + q.u.x <= 0.5 + 1e-9 && q.o.x <= 0.5 + 1e-9);
 }
 
+static void testFigures() {
+  using render::Figure;
+  using render::FigureKind;
+  const auto area = [](const std::vector<render::FigureQuad> &qs) {
+    long a = 0;
+    for (const auto &q : qs) a += long(q.u1 - q.u0) * long(q.v1 - q.v0);
+    return a;
+  };
+  Figure sphere;
+  sphere.kind = FigureKind::Sphere, sphere.radius = 1, sphere.x = 10, sphere.y = 64, sphere.z = -5;
+  auto qs = render::figureQuads(sphere, 100000);
+  CHECK(area(qs) == 30); // a plus shape: 7 blocks
+  for (const auto &q : qs) {
+    if (q.axis == 1) CHECK(q.plane >= 63 && q.plane <= 66);
+    if (q.axis == 0) CHECK(q.plane >= 9 && q.plane <= 12);
+  }
+  Figure box;
+  box.kind = FigureKind::Box, box.radius = 1, box.height = 2;
+  qs = render::figureQuads(box, 100000);
+  CHECK(qs.size() == 6);
+  CHECK(area(qs) == 42);
+  // Lying along X: the tops face east and west.
+  box.axis = 1;
+  qs = render::figureQuads(box, 100000);
+  CHECK(qs.size() == 6 && area(qs) == 42);
+  int xFaces = 0;
+  for (const auto &q : qs)
+    if (q.axis == 0) {
+      xFaces++;
+      CHECK((q.u1 - q.u0) * (q.v1 - q.v0) == 9);
+      CHECK(q.plane == (q.high ? 2 : 0));
+    }
+  CHECK(xFaces == 2);
+  // A circle keeps its ring: no block at the centre.
+  Figure circle;
+  circle.kind = FigureKind::Circle, circle.radius = 3;
+  qs = render::figureQuads(circle, 100000);
+  for (const auto &q : qs)
+    if (q.axis == 1) CHECK(!(q.u0 <= 0 && q.u1 > 0 && q.v0 <= 0 && q.v1 > 0));
+  // A cone narrows: the top is one block.
+  Figure cone;
+  cone.kind = FigureKind::Cone, cone.radius = 3, cone.height = 4;
+  qs = render::figureQuads(cone, 100000);
+  int topY = -100;
+  for (const auto &q : qs)
+    if (q.axis == 1 && q.high) topY = std::max(topY, q.plane);
+  CHECK(topY == 4);
+  for (const auto &q : qs)
+    if (q.axis == 1 && q.high && q.plane == 4) CHECK(q.u0 == 0 && q.u1 == 1 && q.v0 == 0 && q.v1 == 1);
+  // A dome starts at the centre block.
+  Figure dome;
+  dome.kind = FigureKind::Dome, dome.radius = 4, dome.y = 70;
+  qs = render::figureQuads(dome, 100000);
+  for (const auto &q : qs)
+    if (q.axis == 1 && !q.high) CHECK(q.plane == 70);
+  // Planes: filled at spacing 1, a grid with a border otherwise.
+  Figure plane;
+  plane.kind = FigureKind::Plane, plane.width = 4, plane.depth = 3, plane.y = 5;
+  qs = render::figureQuads(plane, 100000);
+  CHECK(area(qs) == 2 * 12 + 2 * (4 + 3));
+  plane.width = plane.depth = 5, plane.spacing = 2;
+  qs = render::figureQuads(plane, 100000);
+  long tops = 0;
+  for (const auto &q : qs)
+    if (q.axis == 1 && q.high) tops += long(q.u1 - q.u0) * long(q.v1 - q.v0);
+  CHECK(tops == 21); // 3 rows and 3 columns of 5, crossing 9 times
+  plane.plane = 1; // upright, facing north and south
+  qs = render::figureQuads(plane, 100000);
+  for (const auto &q : qs)
+    if (q.axis == 2) CHECK(q.plane == (q.high ? 1 : 0));
+  // Too many faces.
+  Figure big;
+  big.kind = FigureKind::Sphere, big.radius = 200;
+  std::string error;
+  CHECK(render::figureQuads(big, 1000, &error).empty() && !error.empty());
+  CHECK(render::figureUses(FigureKind::Frustum, "topRadius") && !render::figureUses(FigureKind::Cone, "topRadius"));
+  CHECK(!render::figureUses(FigureKind::Sphere, "axis") && render::figureUses(FigureKind::Plane, "plane"));
+  // The mesh: four corners per rectangle, lines only when asked.
+  box = Figure{};
+  box.kind = FigureKind::Box, box.radius = 1, box.height = 2, box.x = 100, box.style = 1;
+  const double eye[3] = {100.5, 70.6, 0.5};
+  std::vector<std::string> skipped;
+  auto mesh = game::helpers::buildFigures({box, big}, eye, &skipped);
+  CHECK(mesh && mesh->vertices.size() == 24 && mesh->indices.size() == 36);
+  CHECK(skipped.size() == 1);
+  for (const auto &v : mesh->vertices) {
+    CHECK(v.color[3] == 0);
+    CHECK(v.pos[0] >= -1.01f && v.pos[0] <= 2.01f && v.pos[1] >= -70.01f && v.pos[1] <= -67.99f);
+  }
+  CHECK(!game::helpers::buildFigures({}, eye));
+}
+
 static void testHelpers() {
   using namespace lamium::game;
   // A stone block with redstone dust (power 15) on it, and dust with no power next to it.
@@ -1037,6 +1130,7 @@ int main(int argc, char **argv) {
   testStates();
   testProjection();
   testHelpers();
+  testFigures();
   if (gFailures) {
     std::printf("%d check(s) failed\n", gFailures);
     return 1;

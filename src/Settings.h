@@ -50,6 +50,7 @@ struct Settings {
   bool redstonePower = false;  // the power of the redstone parts around the player, as numbers on them
   int redstoneRadius = 12;     // blocks around the player
   bool redstoneHideZero = false; // leave out the parts without power
+  bool shapes = true;          // draw the player's shapes (menu 「形状」)
   bool restock = false;       // refill the hand from the inventory when its stack runs out (single player)
   bool showExtra = false;   // mark blocks where the structure wants air (often just terrain)
   // Automatic placing (single-player / worlds hosted on this device).

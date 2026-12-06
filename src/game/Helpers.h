@@ -6,9 +6,12 @@
 #pragma once
 
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "game/BlockReader.h"
 #include "game/GhostGL.h"
+#include "render/Figures.h"
 
 namespace lamium::game::helpers {
 
@@ -24,5 +27,12 @@ std::shared_ptr<const ghostgl::Atlas> font();
 
 /** Null when there is nothing to draw. */
 std::shared_ptr<ghostgl::HelperMesh> build(const PowerSnapshot *power, const SurfaceMap *surface, const Options &o);
+
+/**
+ * The shapes' mesh around `origin` (the camera), null when none is shown. A shape too big to draw is left out and
+ * named in `skipped`.
+ */
+std::shared_ptr<ghostgl::ShapeMesh> buildFigures(const std::vector<render::Figure> &figures, const double origin[3],
+                                                 std::vector<std::string> *skipped = nullptr);
 
 } // namespace lamium::game::helpers
