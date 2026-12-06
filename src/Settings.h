@@ -54,6 +54,7 @@ struct Settings {
   bool autoSprint = false;     // keep sprint held (the game still decides: moving forward, food)
   bool edgeGuard = false;      // sneak at block edges so the player does not walk off
   int edgeMargin = 15;         // how far the body stays over the block, in 1/100 block
+  int useTicks = 4;            // auto use: a right click every this many ticks (the switch itself is never saved)
   int attackTicks = 10;        // auto attack: a click every this many ticks (the switch itself is never saved)
   bool toolSwitch = false;     // best tool from the hotbar into the hand when a block is started (single player)
   bool toolGuard = false;      // a nearly broken tool leaves the hand (single player)

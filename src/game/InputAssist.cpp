@@ -74,7 +74,8 @@ std::atomic<float> gMargin{0.15f};
 std::atomic<std::uint64_t> gGuarded{0};
 std::uintptr_t gCodeLo = 0, gCodeHi = 0;
 
-std::atomic_bool gWantSprint{false}, gWantSneak{false}, gWantAttack{false}, gHoldAttack{false}, gHoldUse{false};
+std::atomic_bool gWantSprint{false}, gWantSneak{false}, gWantAttack{false}, gHoldAttack{false}, gWantUse{false};
+std::atomic_int gUseTicks{4};
 std::atomic_int gAttackTicks{10};
 
 // Game thread only.
@@ -84,7 +85,8 @@ struct State {
   bool checked = false;          // its handler maps look right
   bool usable = false;
   int counts[4]{};               // handlers found: sprint, sneak, attack, use
-  bool sprintDown = false, sneakDown = false, attackDown = false, holdAttackDown = false, holdUseDown = false;
+  bool sprintDown = false, sneakDown = false, attackDown = false, holdAttackDown = false, useDown = false;
+  Clock::time_point nextUse{};
   Clock::time_point sprintAt{}, nextAttack{};
   std::uint64_t lastCamFrame = 0;
   Clock::time_point camChanged{};
@@ -214,10 +216,13 @@ void afterTick(void *self, void *client) {
     press(self, client, kAttack, holdAttack, 2);
     st.holdAttackDown = holdAttack;
   }
-  const bool holdUse = live && gHoldUse.load();
-  if (holdUse != st.holdUseDown) {
-    press(self, client, kUse, holdUse, 2);
-    st.holdUseDown = holdUse;
+  if (st.useDown) { // auto use: a right click is a press and, the next frame, a release
+    press(self, client, kUse, false, 2);
+    st.useDown = false;
+  } else if (live && gWantUse.load() && now >= st.nextUse) {
+    press(self, client, kUse, true, 2);
+    st.useDown = true;
+    st.nextUse = now + std::chrono::milliseconds(50 * std::clamp(gUseTicks.load(), 1, 1200));
   }
 
   if (st.attackDown) { // a click is a press and, the next frame, a release
@@ -401,9 +406,11 @@ bool install(std::string &status) {
 }
 
 void setSprint(bool on) { gWantSprint = on; }
-void setHold(bool attack, bool use) {
-  gHoldAttack = attack;
-  gHoldUse = use;
+void setHoldAttack(bool on) { gHoldAttack = on; }
+
+void setUse(bool on, int intervalTicks) {
+  gWantUse = on;
+  gUseTicks = intervalTicks;
 }
 
 void setEdgeGuard(bool on, float margin) {

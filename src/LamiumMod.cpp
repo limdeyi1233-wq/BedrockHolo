@@ -61,7 +61,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.29.0";
+constexpr const char *kVersion = "0.30.0";
 constexpr const char *kModuleId = "bedrockholo.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -621,7 +621,7 @@ private:
   int mFigSel = 0;
   std::uint64_t mFiguresGen = 1;
   std::atomic_bool mAutoAttack{false}; // auto attack: for this session only
-  std::atomic_bool mHoldAttack{false}, mHoldUse{false}; // held buttons: for this session only
+  std::atomic_bool mHoldAttack{false}, mAutoUse{false}; // for this session only
   std::atomic_bool mAddFigure{false};
   std::atomic_bool mFigMoveHere{false};
   // The shapes' mesh (worker thread): what it was built from.
@@ -1019,8 +1019,10 @@ private:
          std::to_string(s.attackTicks), "1", "40", ""},
         {"player", "战斗", "holdAttack", "持续攻击（一直按住左键）", ConfigType::Toggle, b(mHoldAttack.load()), "", "",
          "像一直按着攻击键：对着方块就一直挖（挖很久的方块不用一直按着屏幕），对着生物就一直打。打开菜单或界面时会松开。只在这次游戏里有效"},
-        {"player", "战斗", "holdUse", "持续使用（一直按住右键）", ConfigType::Toggle, b(mHoldUse.load()), "", "",
-         "像一直按着使用键：一直吃东西、拉弓、举盾、放方块等。打开菜单或界面时会松开。只在这次游戏里有效"},
+        {"player", "战斗", "autoUse", "自动使用（右键连点）", ConfigType::Toggle, b(mAutoUse.load()), "", "",
+         "按间隔自动点使用键：对着方块就放方块 / 点按钮 / 开拉杆，手里是食物、桶、骨粉、刷怪蛋等就照常使用。打开菜单或界面时暂停。只在这次游戏里有效"},
+        {"player", "战斗", "useTicks", "使用间隔（游戏刻，20 刻 = 1 秒）", ConfigType::SliderInt, std::to_string(s.useTicks),
+         "1", "40", ""},
         {"player", "工具", "toolSwitch", "自动切换工具", ConfigType::Toggle, b(s.toolSwitch), "", "",
          "开始挖方块时，从快捷栏里挑挖得最快、而且能掉落东西的工具拿到手上（比如挖钻石矿不会挑金镐）。单人或本机开的世界、生存模式"},
         {"player", "工具", "toolGuard", "濒损工具自动切换", ConfigType::Toggle, b(s.toolGuard), "", "",
@@ -1359,8 +1361,10 @@ private:
       mAutoAttack = parseBool(value);
     } else if (key == "holdAttack") {
       mHoldAttack = parseBool(value);
-    } else if (key == "holdUse") {
-      mHoldUse = parseBool(value);
+    } else if (key == "autoUse") {
+      mAutoUse = parseBool(value);
+    } else if (key == "useTicks") {
+      if (auto v = parseInt(value)) mSettings.useTicks = std::clamp(*v, 1, 40);
     } else if (key == "toolSwitch") {
       mSettings.toolSwitch = parseBool(value);
     } else if (key == "toolGuard") {
@@ -1662,7 +1666,7 @@ private:
           std::lock_guard lock(mMutex);
           want = mSettings.autoSprint || mSettings.edgeGuard;
         }
-        want = want || mAutoAttack || mHoldAttack || mHoldUse;
+        want = want || mAutoAttack || mHoldAttack || mAutoUse;
         if (want) { // hooked only when used
           std::string status;
           inputDone = game::input::install(status);
@@ -1768,7 +1772,8 @@ private:
         game::input::setEdgeGuard(s.edgeGuard, float(s.edgeMargin) / 100.0f);
         game::setEdgeScan(s.edgeGuard, float(s.edgeMargin) / 100.0f);
         game::input::setAttack(mAutoAttack, s.attackTicks);
-        game::input::setHold(mHoldAttack, mHoldUse);
+        game::input::setHoldAttack(mHoldAttack);
+        game::input::setUse(mAutoUse, s.useTicks);
         game::server::setTools(s.toolSwitch, s.toolGuard, s.toolGuardLeft);
         game::server::setContainerPreview(s.containerPreview);
         game::shulkertip::set(s.shulkerTip, s.chineseNames);
@@ -1795,7 +1800,8 @@ private:
         game::input::setEdgeGuard(false, 0);
         game::setEdgeScan(false, 0);
         game::input::setAttack(false, 10);
-        game::input::setHold(false, false);
+        game::input::setHoldAttack(false);
+        game::input::setUse(false, 4);
         game::server::setTools(false, false, 3);
         game::server::setContainerPreview(false);
         game::server::setRestock(false);
@@ -1922,7 +1928,7 @@ private:
         y += 22;
         text(out, x, y, "潜影盒内容：已改写 " + std::to_string(game::shulkertip::written()) + " 次", kGreen, 18);
       }
-      if (s.autoSprint || s.edgeGuard || mAutoAttack || mHoldAttack || mHoldUse) {
+      if (s.autoSprint || s.edgeGuard || mAutoAttack || mHoldAttack || mAutoUse) {
         y += 22;
         const int edge = game::edgeState();
         text(out, x, y,

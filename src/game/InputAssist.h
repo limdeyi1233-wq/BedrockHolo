@@ -23,8 +23,10 @@ void setEdgeGuard(bool on, float margin);
 /** Ticks the move input was cut so far. */
 std::uint64_t edgeGuarded();
 void setAttack(bool on, int intervalTicks); // a click every interval (20 ticks = 1 second)
-/** Keeps attack / use (left / right button) held down, as if the button stayed pressed. */
-void setHold(bool attack, bool use);
+/** Keeps attack (the left button) held down, as if the button stayed pressed. */
+void setHoldAttack(bool on);
+/** Auto use: a right click (use / place / interact) every interval (20 ticks = 1 second). */
+void setUse(bool on, int intervalTicks);
 
 /** One line for the overlay. */
 std::string status();
