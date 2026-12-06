@@ -22,8 +22,7 @@ constexpr float kSolidU = 60.0f / kFontW, kSolidV = 4.0f / kFontH;
 struct Rgba {
   std::uint8_t r, g, b, a;
 };
-constexpr Rgba kLine{70, 140, 255, 255}, kBlockDark{255, 48, 48, 255}, kBlockLit{255, 190, 40, 255},
-    kSky{60, 255, 60, 255}, kShadow{16, 16, 16, 255}, kNone{0, 0, 0, 255};
+constexpr Rgba kOff{150, 150, 150, 255}, kShadow{16, 16, 16, 255}, kNone{0, 0, 0, 255};
 
 struct Builder {
   HelperMesh &m;
@@ -66,14 +65,12 @@ struct Builder {
   }
 };
 
-int floorMod16(int v) { return ((v % 16) + 16) % 16; }
-
 double dist(const Options &o, double x, double y, double z) {
   const double dx = x - o.eye[0], dy = y - o.eye[1], dz = z - o.eye[2];
   return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
-void occludersFromLight(Builder &b, const LightSnapshot &l) {
+void occluders(Builder &b, const PowerSnapshot &l) {
   static constexpr int kDirs[6][3] = {{1, 0, 0}, {-1, 0, 0}, {0, 1, 0}, {0, -1, 0}, {0, 0, 1}, {0, 0, -1}};
   for (int y = 0; y < l.sy; y++)
     for (int z = 0; z < l.sz; z++)
@@ -91,68 +88,16 @@ void occludersFromLight(Builder &b, const LightSnapshot &l) {
       }
 }
 
-void occludersFromSurface(Builder &b, const SurfaceMap &s) {
-  constexpr int kU = SurfaceMap::kUnknown;
-  for (int z = 0; z < s.size; z++) {
-    // Tops, runs of the same height in one quad.
-    for (int x = 0; x < s.size;) {
-      const int t = s.top[std::size_t(z) * std::size_t(s.size) + std::size_t(x)];
-      int e = x + 1;
-      while (e < s.size && s.top[std::size_t(z) * std::size_t(s.size) + std::size_t(e)] == t) e++;
-      if (t != kU) b.flat(s.minX + x, s.minZ + z, s.minX + e, s.minZ + z + 1, t + 1, kNone);
-      x = e;
-    }
-    // Sides down to a lower neighbour.
-    for (int x = 0; x < s.size; x++) {
-      const int wx = s.minX + x, wz = s.minZ + z, t = s.at(wx, wz);
-      if (t == kU) continue;
-      const int nx1 = s.at(wx + 1, wz), nx0 = s.at(wx - 1, wz), nz1 = s.at(wx, wz + 1), nz0 = s.at(wx, wz - 1);
-      if (nx1 != kU && nx1 < t) b.wallX(wx + 1, wz, wz + 1, nx1 + 1, t + 1, kNone);
-      if (nx0 != kU && nx0 < t) b.wallX(wx, wz, wz + 1, nx0 + 1, t + 1, kNone);
-      if (nz1 != kU && nz1 < t) b.wallZ(wz + 1, wx, wx + 1, nz1 + 1, t + 1, kNone);
-      if (nz0 != kU && nz0 < t) b.wallZ(wz, wx, wx + 1, nz0 + 1, t + 1, kNone);
-    }
-  }
-}
-
-void chunkLines(Builder &b, const SurfaceMap &s, const Options &o) {
-  constexpr int kU = SurfaceMap::kUnknown;
-  for (int z = 0; z < s.size; z++)
-    for (int x = 0; x < s.size; x++) {
-      const int wx = s.minX + x, wz = s.minZ + z, t = s.at(wx, wz);
-      if (t == kU) continue;
-      const int mx = floorMod16(wx), mz = floorMod16(wz);
-      if (mx != 0 && mx != 15 && mz != 0 && mz != 15) continue;
-      const double d = dist(o, wx + 0.5, t + 1, wz + 0.5);
-      const double w = std::clamp(0.0625 + d * 0.0015, 0.0625, 0.2), lift = 0.008 + d * 0.0006, y = t + 1 + lift;
-      // Along z (a border between x columns).
-      if (mx == 0 || mx == 15) {
-        const double x0 = mx == 0 ? wx : wx + 1 - w, x1 = mx == 0 ? wx + w : wx + 1;
-        b.flat(x0, wz, x1, wz + 1, y, kLine);
-        const int n = s.at(wx, wz + 1);
-        if (n != kU && n != t)
-          b.wallZ(n < t ? wz + 1 + lift : wz + 1 - lift, x0, x1, std::min(t, n) + 1, std::max(t, n) + 1 + lift, kLine);
-      }
-      // Along x.
-      if (mz == 0 || mz == 15) {
-        const double z0 = mz == 0 ? wz : wz + 1 - w, z1 = mz == 0 ? wz + w : wz + 1;
-        b.flat(wx, z0, wx + 1, z1, y, kLine);
-        const int n = s.at(wx + 1, wz);
-        if (n != kU && n != t)
-          b.wallX(n < t ? wx + 1 + lift : wx + 1 - lift, z0, z1, std::min(t, n) + 1, std::max(t, n) + 1 + lift, kLine);
-      }
-    }
-}
-
-void number(Builder &b, const double c[3], const double R[3], const double U[3], int value, double u0, double lift,
-            Rgba color) {
+/** A number centred on the cell's top. */
+void number(Builder &b, const double c[3], const double R[3], const double U[3], int value, double lift, Rgba color) {
   const std::string digits = std::to_string(value);
-  constexpr double p = 1.0 / 16;
+  constexpr double p = 1.0 / 12;
+  const double u0 = 0.5 - (4.0 * double(digits.size()) - 1) * p / 2;
   const auto at = [&](double u, double v, double y, double shiftU, double shiftV, double out[3]) {
     for (int i = 0; i < 3; i++) out[i] = c[i] + R[i] * (u - 0.5 + shiftU) + U[i] * (v - 0.5 + shiftV);
     out[1] = y;
   };
-  const double v0 = 5.5 * p, v1 = 10.5 * p;
+  const double v0 = 0.5 - 2.5 * p, v1 = 0.5 + 2.5 * p;
   for (int pass = 0; pass < 2; pass++) { // a shadow, then the digits
     const bool shadow = pass == 0;
     const double su = shadow ? 0.5 * p : 0, sv = shadow ? -0.5 * p : 0, y = c[1] + (shadow ? lift * 0.6 : lift);
@@ -172,22 +117,21 @@ void number(Builder &b, const double c[3], const double R[3], const double U[3],
   }
 }
 
-void lightNumbers(Builder &b, const LightSnapshot &l, const Options &o) {
+Rgba powerColor(int p) {
+  if (p <= 0) return kOff;
+  const double t = (p - 1) / 14.0; // orange at 1, light yellow at 15
+  return {255, std::uint8_t(120 + 135 * t), std::uint8_t(40 + 100 * t), 255};
+}
+
+void powerNumbers(Builder &b, const PowerSnapshot &ps, const Options &o) {
   static constexpr double kUp[4][3] = {{0, 0, 1}, {-1, 0, 0}, {0, 0, -1}, {1, 0, 0}};
   const double *U = kUp[std::clamp(o.facing, 0, 3)];
   const double R[3] = {-U[2], 0, U[0]};
-  constexpr double p = 1.0 / 16;
-  for (const auto &cell : l.cells) {
-    const double c[3] = {cell.x + 0.5, double(cell.y), cell.z + 0.5};
+  for (const auto &cell : ps.cells) {
+    if (o.hideZero && cell.power == 0) continue;
+    const double c[3] = {cell.x + 0.5, cell.y + double(cell.top), cell.z + 0.5};
     const double lift = 0.012 + dist(o, c[0], c[1], c[2]) * 0.0006;
-    const auto width = [](int v) { return v >= 10 ? 7.0 : 3.0; };
-    const Rgba bc = cell.blockLight == 0 ? kBlockDark : kBlockLit;
-    if (o.skyLight) {
-      number(b, c, R, U, cell.blockLight, (8 - width(cell.blockLight)) / 2 * p, lift, bc);
-      number(b, c, R, U, cell.skyLight, (8 + (8 - width(cell.skyLight)) / 2) * p, lift, kSky);
-    } else {
-      number(b, c, R, U, cell.blockLight, (16 - width(cell.blockLight)) / 2 * p, lift, bc);
-    }
+    number(b, c, R, U, cell.power, lift, powerColor(cell.power));
   }
 }
 
@@ -220,22 +164,20 @@ std::shared_ptr<const ghostgl::Atlas> font() {
   return atlas;
 }
 
-std::shared_ptr<HelperMesh> build(const LightSnapshot *light, const SurfaceMap *surface, const Options &o) {
-  const bool lines = o.chunkBorders && surface && surface->size > 0;
-  const bool numbers = o.lightNumbers && light && !light->cells.empty();
-  if (!lines && !numbers) return nullptr;
+std::shared_ptr<HelperMesh> build(const PowerSnapshot *power, const Options &o) {
+  if (!power) return nullptr;
+  bool any = false;
+  for (const auto &c : power->cells) any |= !(o.hideZero && c.power == 0);
+  if (!any) return nullptr;
   auto mesh = std::make_shared<HelperMesh>();
   mesh->origin[0] = std::floor(o.eye[0]);
   mesh->origin[1] = 0;
   mesh->origin[2] = std::floor(o.eye[2]);
   mesh->font = font();
   Builder b{*mesh, mesh->origin[0], mesh->origin[1], mesh->origin[2]};
-  if (surface) occludersFromSurface(b, *surface);
-  if (light) occludersFromLight(b, *light);
+  occluders(b, *power);
   mesh->occluderIndexCount = std::uint32_t(mesh->indices.size());
-  if (lines) chunkLines(b, *surface, o);
-  if (numbers) lightNumbers(b, *light, o);
-  if (mesh->indices.size() == mesh->occluderIndexCount) return nullptr;
+  powerNumbers(b, *power, o);
   return mesh;
 }
 

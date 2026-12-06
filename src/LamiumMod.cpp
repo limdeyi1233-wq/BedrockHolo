@@ -56,7 +56,7 @@ using pl::modmenu::ConfigType;
 using pl::modmenu::DrawCommand;
 using pl::modmenu::DrawCommandType;
 
-constexpr const char *kVersion = "0.22.0";
+constexpr const char *kVersion = "0.23.0";
 constexpr const char *kModuleId = "bedrockholo.projection";
 // The on-screen switch has a module of its own: re-registering the main module (to refresh menu values)
 // would drop the switch and reset its on/off state.
@@ -475,11 +475,11 @@ private:
   std::vector<std::optional<render::Shape>> mShapes; // ghost block shapes by palette index, placed
   std::string mShapesKey;                            // mExpectedKey they were made for
   std::shared_ptr<const game::ghostgl::Mesh> mScene; // 3D: what the GL renderer draws
-  std::shared_ptr<const game::ghostgl::HelperMesh> mHelpers; // chunk borders and light numbers, drawn by GL
+  std::shared_ptr<const game::ghostgl::HelperMesh> mHelpers; // redstone numbers, drawn by GL
   struct HelperKey {
-    const void *light = nullptr, *surface = nullptr;
+    const void *power = nullptr;
     int facing = -1;
-    bool numbers = false, sky = false, lines = false;
+    bool hideZero = false;
     bool operator==(const HelperKey &) const = default;
   } mHelperKey;
   std::uint64_t mSceneKey = 0;                       // the cells it was built from
@@ -849,16 +849,12 @@ private:
          "像夜视药水一样只把世界照亮，按钮和界面不变；不给药水效果，联机也能用"},
         {"assist", "夜视", "nightStrength", "夜视强度", ConfigType::SliderInt, std::to_string(s.nightStrength), "0",
          "100", ""},
-        {"assist", "区块边界", "chunkBorders", "显示区块边界", ConfigType::Toggle, b(s.chunkBorders), "", "",
-         "蓝线画在地面上，沿着每个区块（16×16）的边；被地形挡住的地方不画。需要「3D 绘制材质方块」开着（它也用来画这个）"},
-        {"assist", "区块边界", "chunkRadius", "范围（格）", ConfigType::SliderInt, std::to_string(s.chunkRadius), "16",
-         "96", "越远越费性能"},
-        {"assist", "亮度显示", "lightOverlay", "显示亮度数字", ConfigType::Toggle, b(s.lightOverlay), "", "",
-         "每个方块顶上平铺两个数字：红色是方块光（0 就会刷怪，亮了变橙色），绿色是天空光。用的是游戏自己的光照，联机也能用；需要「3D 绘制材质方块」开着（它也用来画这个）"},
-        {"assist", "亮度显示", "lightNumbers", "显示天空光（绿色数字）", ConfigType::Toggle, b(s.lightNumbers), "", "",
-         "关掉就只显示方块光"},
-        {"assist", "亮度显示", "lightRadius", "范围（格）", ConfigType::SliderInt, std::to_string(s.lightRadius), "4", "24",
-         ""},
+        {"assist", "红石", "redstonePower", "显示红石能量", ConfigType::Toggle, b(s.redstonePower), "", "",
+         "附近的红石线、压力板、阳光传感器上平铺一个数字，就是它的能量等级（0–15，灰色是 0，越亮越强）；中继器、比较器、红石火把、拉杆、按钮、侦测器显示 15 或 0（开或关）。联机也能用；需要「3D 绘制材质方块」开着（它也用来画这个）"},
+        {"assist", "红石", "redstoneHideZero", "不显示 0", ConfigType::Toggle, b(s.redstoneHideZero), "", "",
+         "只标出有能量的"},
+        {"assist", "红石", "redstoneRadius", "范围（格）", ConfigType::SliderInt, std::to_string(s.redstoneRadius), "4",
+         "24", ""},
         {"assist", "补货", "restock", "手上方块用完自动补", ConfigType::Toggle, b(s.restock), "", "",
          "手里这一组用完（或工具坏了）时，从背包拿同样的一组到手上；单人或本机开的世界、生存模式"},
         {"align", "调试", "debugText", "显示调试信息", ConfigType::Toggle, b(s.debugText), "", "", ""},
@@ -883,7 +879,7 @@ private:
         .category("build", "建造", "自动拿方块、打印机、一键粘贴")
         .category("wp", "路标", "当前世界：" + worldTitle + "。路标按世界分开保存")
         .category("hud", "信息 HUD", "坐标、朝向、准星方块等信息")
-        .category("assist", "辅助", "夜视、区块边界、亮度显示、自动补货")
+        .category("assist", "辅助", "夜视、红石能量、自动补货")
         .category("align", "对齐与调试", "投影和游戏画面对不齐时用")
         .defaultCategory("place");
     std::unordered_map<std::string, std::vector<std::string>> choices;
@@ -1103,16 +1099,12 @@ private:
       mSettings.hudFps = parseBool(value);
     } else if (key == "hudClock") {
       mSettings.hudClock = parseBool(value);
-    } else if (key == "chunkBorders") {
-      mSettings.chunkBorders = parseBool(value);
-    } else if (key == "lightOverlay") {
-      mSettings.lightOverlay = parseBool(value);
-    } else if (key == "lightNumbers") {
-      mSettings.lightNumbers = parseBool(value);
-    } else if (key == "chunkRadius") {
-      if (auto v = parseInt(value)) mSettings.chunkRadius = std::clamp(*v, 16, 96);
-    } else if (key == "lightRadius") {
-      if (auto v = parseInt(value)) mSettings.lightRadius = std::clamp(*v, 4, 24);
+    } else if (key == "redstonePower") {
+      mSettings.redstonePower = parseBool(value);
+    } else if (key == "redstoneHideZero") {
+      mSettings.redstoneHideZero = parseBool(value);
+    } else if (key == "redstoneRadius") {
+      if (auto v = parseInt(value)) mSettings.redstoneRadius = std::clamp(*v, 4, 24);
     } else if (key == "restock") {
       mSettings.restock = parseBool(value);
       mNotice = mSettings.restock ? "自动补货已开启（单人或本机世界，生存模式）" : "自动补货已关闭";
@@ -1395,7 +1387,7 @@ private:
         {
           std::lock_guard lock(mMutex);
           want = mSettings.gl3d &&
-                 (mSettings.ghostStyle == 1 || mSettings.chunkBorders || mSettings.lightOverlay);
+                 (mSettings.ghostStyle == 1 || mSettings.redstonePower);
         }
         if (want) { // hooked only when used: switching it off before the first use leaves the game untouched
           std::string status;
@@ -1480,8 +1472,7 @@ private:
         }
         game::nightvision::set(false, 0);
         game::server::setRestock(false);
-        game::setLightScan(false, 0, 0);
-        game::setSurfaceScan(false, 0);
+        game::setPowerScan(false, 0, 0);
         if (mHelpers) {
           game::ghostgl::setHelpers(nullptr, {});
           mHelpers.reset();
@@ -1649,7 +1640,7 @@ private:
       y += 22;
       text(out, x, y, game::nightvision::status(), kGrey, 18);
     }
-    if (s.gl3d && (s.ghostStyle == 1 || s.chunkBorders || s.lightOverlay) &&
+    if (s.gl3d && (s.ghostStyle == 1 || s.redstonePower) &&
         (s.debugText || !game::ghostgl::active())) {
       y += 22;
       const auto verts = mScene ? mScene->indices.size() / 6 : 0;
@@ -1711,10 +1702,9 @@ private:
     if (s.errorAlert) drawAlerts(out, W, H);
 
     if (cam.valid) drawWorld(out, s, lf, cam, W, H);
-    game::setLightScan(s.lightOverlay && mModuleOn, s.lightRadius, std::max(6, s.lightRadius / 2));
-    game::setSurfaceScan(s.chunkBorders && mModuleOn, s.chunkRadius);
+    game::setPowerScan(s.redstonePower && mModuleOn, s.redstoneRadius, std::max(6, s.redstoneRadius / 2));
     updateHelperScene(s, cam, W, H);
-    if (s.chunkBorders || s.lightOverlay) drawHelperNotes(out, s, W, H);
+    if (s.redstonePower) drawHelperNotes(out, s, W, H);
     if (cam.valid && s.waypoints) drawWaypoints(out, s, cam, W, H);
     if (s.preview && lf.structure) drawPreview(out, s, lf, t, W, H);
     return out;
@@ -1873,9 +1863,9 @@ private:
     return view;
   }
 
-  /** Chunk borders and light numbers painted on the ground, drawn by GL; rebuilt when a reading or the facing changes. */
+  /** The redstone numbers, drawn by GL; rebuilt when a reading or the facing changes. */
   void updateHelperScene(const Settings &s, const game::CameraState &cam, float W, float H) {
-    const bool want = mModuleOn && cam.valid && s.gl3d && (s.chunkBorders || s.lightOverlay);
+    const bool want = mModuleOn && cam.valid && s.gl3d && s.redstonePower;
     if (!want) {
       if (mHelpers) {
         game::ghostgl::setHelpers(nullptr, {});
@@ -1884,38 +1874,30 @@ private:
       mHelperKey = {};
       return;
     }
-    const auto light = s.lightOverlay ? game::lightSnapshot() : nullptr;
-    const auto surface = s.chunkBorders ? game::surfaceSnapshot() : nullptr;
+    const auto power = game::powerSnapshot();
     const double flip = s.flipForward ? -1.0 : 1.0;
     HelperKey key;
-    key.light = light.get();
-    key.surface = surface.get();
+    key.power = power.get();
     key.facing = game::helpers::facingOf(cam.forward[0] * flip, cam.forward[2] * flip);
-    key.numbers = s.lightOverlay;
-    key.sky = s.lightNumbers;
-    key.lines = s.chunkBorders;
+    key.hideZero = s.redstoneHideZero;
     if (!(key == mHelperKey)) {
       mHelperKey = key;
       game::helpers::Options o;
-      o.chunkBorders = s.chunkBorders;
-      o.lightNumbers = s.lightOverlay;
-      o.skyLight = s.lightNumbers;
+      o.hideZero = s.redstoneHideZero;
       o.eye[0] = cam.position[0], o.eye[1] = cam.position[1], o.eye[2] = cam.position[2];
       o.facing = key.facing;
-      mHelpers = game::helpers::build(light.get(), surface.get(), o);
+      mHelpers = game::helpers::build(power.get(), o);
     }
-    game::ghostgl::setHelpers(mHelpers, glView(s, 0.92f, W, H));
+    game::ghostgl::setHelpers(mHelpers, glView(s, 0.95f, W, H));
   }
 
-  /** Why the chunk borders or the light numbers are not shown, if they cannot be. */
+  /** Why the redstone numbers are not shown, if they cannot be. */
   void drawHelperNotes(std::vector<DrawCommand> &out, const Settings &s, float W, float H) {
     std::string why;
     if (!s.gl3d)
-      why = "区块边界和亮度数字是画在地面上的，要先在「显示 → 3D 绘制」里打开「3D 绘制材质方块」";
+      why = "红石能量是画在方块上的，要先在「显示 → 3D 绘制」里打开「3D 绘制材质方块」";
     else if (!game::ghostgl::installed())
-      why = "区块边界 / 亮度显示：正在接上 3D 绘制…";
-    else if (s.lightOverlay && !game::lightProblem().empty())
-      why = "亮度显示：" + game::lightProblem();
+      why = "红石能量显示：正在接上 3D 绘制…";
     if (why.empty()) return;
     text(out, W / 2 - textWidth(why, 20) / 2, H - 200, why, kYellow, 20);
   }

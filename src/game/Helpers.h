@@ -1,6 +1,5 @@
-// Builds the chunk borders and the light numbers as a mesh painted on the block tops (drawn by ghostgl), like a
-// shader pack does it: thin lines along the chunk edges on the ground, and on every block top two small numbers,
-// the block light (red) and the sky light (green).
+// Builds the redstone power display as a mesh drawn by ghostgl: on every redstone part near the player a small
+// pixel number with its power (0..15), lying flat on its top, hidden behind the full blocks that were read.
 #pragma once
 
 #include <memory>
@@ -11,9 +10,7 @@
 namespace lamium::game::helpers {
 
 struct Options {
-  bool chunkBorders = false;
-  bool lightNumbers = false;
-  bool skyLight = true;  // the green number too
+  bool hideZero = false; // leave out the parts without power
   double eye[3]{};       // camera position
   int facing = 0;        // where the numbers' tops point: 0 +z, 1 -x, 2 -z, 3 +x (the way the player looks)
 };
@@ -25,6 +22,6 @@ int facingOf(double forwardX, double forwardZ);
 std::shared_ptr<const ghostgl::Atlas> font();
 
 /** Null when there is nothing to draw. */
-std::shared_ptr<ghostgl::HelperMesh> build(const LightSnapshot *light, const SurfaceMap *surface, const Options &o);
+std::shared_ptr<ghostgl::HelperMesh> build(const PowerSnapshot *power, const Options &o);
 
 } // namespace lamium::game::helpers

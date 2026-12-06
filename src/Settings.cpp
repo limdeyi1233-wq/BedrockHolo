@@ -64,11 +64,9 @@ Settings loadSettings(const std::filesystem::path &file) {
   s.hudLight = j.value("hudLight", s.hudLight);
   s.hudFps = j.value("hudFps", s.hudFps);
   s.hudClock = j.value("hudClock", s.hudClock);
-  s.chunkBorders = j.value("chunkBorders", s.chunkBorders);
-  s.lightOverlay = j.value("lightOverlay", s.lightOverlay);
-  s.lightRadius = std::clamp(j.value("lightRadius", s.lightRadius), 4, 24);
-  s.lightNumbers = j.value("lightNumbers", s.lightNumbers);
-  s.chunkRadius = std::clamp(j.value("chunkRadius", s.chunkRadius), 16, 96);
+  s.redstonePower = j.value("redstonePower", s.redstonePower);
+  s.redstoneRadius = std::clamp(j.value("redstoneRadius", s.redstoneRadius), 4, 24);
+  s.redstoneHideZero = j.value("redstoneHideZero", s.redstoneHideZero);
   s.locked = j.value("locked", s.locked);
   s.ghostStyle = std::clamp(j.value("ghostStyle", s.ghostStyle), 0, 1);
   s.ghostDetail = std::clamp(j.value("ghostDetail", s.ghostDetail), 0, 16);
@@ -133,11 +131,9 @@ bool saveSettings(const std::filesystem::path &file, const Settings &s) {
       {"hudLight", s.hudLight},
       {"hudFps", s.hudFps},
       {"hudClock", s.hudClock},
-      {"chunkBorders", s.chunkBorders},
-      {"lightOverlay", s.lightOverlay},
-      {"lightRadius", s.lightRadius},
-      {"lightNumbers", s.lightNumbers},
-      {"chunkRadius", s.chunkRadius},
+      {"redstonePower", s.redstonePower},
+      {"redstoneRadius", s.redstoneRadius},
+      {"redstoneHideZero", s.redstoneHideZero},
       {"locked", s.locked},
       {"ghostStyle", s.ghostStyle},
       {"ghostDetail", s.ghostDetail},

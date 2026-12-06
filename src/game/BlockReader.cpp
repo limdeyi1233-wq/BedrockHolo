@@ -87,12 +87,7 @@ const void *getBlock(int x, int y, int z, bool extra = false) {
 
 // ---- light levels ----
 
-constexpr int kLightCallsPerFrame = 2500;
-
-std::atomic_bool gLightOn{false};
-std::atomic_int gLightRadius{12}, gLightHeight{8};
-std::shared_ptr<const LightSnapshot> gLightSnap; // under gMutex
-std::string gLightProblem;                       // under gMutex
+std::string gLightProblem; // under gMutex
 
 // BlockSource::_getRawBrightness(pos, skyDarken, accountForNight): the brightest of the block light and the sky
 // light minus skyDarken. Found inside getBrightness (a virtual function), which calls it.
@@ -100,15 +95,23 @@ using RawBrightnessFn = std::uint8_t (*)(const void *self, const BlockPos *pos, 
 RawBrightnessFn gRawBrightness = nullptr;
 bool gRawSearched = false;
 
-struct LightState {
+// ---- redstone power ----
+
+constexpr int kPowerCallsPerFrame = 2500;
+
+std::atomic_bool gPowerOn{false};
+std::atomic_int gPowerRadius{12}, gPowerHeight{6};
+std::shared_ptr<const PowerSnapshot> gPowerSnap; // under gMutex
+
+struct PowerState {
   std::unordered_map<const BlockInfo *, std::uint8_t> kinds;
+  std::unordered_map<const BlockInfo *, std::pair<int, float>> powers; // power (-1 none), height of its top
   int minX = 0, minY = 0, minZ = 0, sx = 0, sy = 0, sz = 0;
   std::vector<std::uint8_t> grid;
-  std::size_t cursor = 0; // over the grid, then over the candidates
-  std::vector<LightCell> candidates;
-  std::size_t lightCursor = 0;
+  std::size_t cursor = 0;
+  std::vector<PowerCell> cells;
   bool active = false;
-} gLight;
+} gPower;
 
 constexpr std::uint32_t kMovW3_1 = 0x52800023;   // mov w3, #1
 constexpr std::uint32_t kAndX2X0_FF = 0x92401C02; // and x2, x0, #0xff
@@ -145,10 +148,10 @@ RawBrightnessFn findRawBrightness(std::uintptr_t lo, std::uintptr_t hi, std::str
   return nullptr;
 }
 
-/** 0 empty (mobs fit), 1 a full opaque block (mobs stand on it, it blocks the view), 2 anything else. */
-std::uint8_t lightKind(const BlockInfo *b) {
+/** 0 empty, 1 a full opaque block (it hides what is behind it), 2 anything else. */
+std::uint8_t blockKind(const BlockInfo *b) {
   if (!b) return 2;
-  auto &kinds = gLight.kinds;
+  auto &kinds = gPower.kinds;
   if (auto it = kinds.find(b); it != kinds.end()) return it->second;
   std::string_view n = b->name;
   if (n.starts_with("minecraft:")) n.remove_prefix(10);
@@ -169,7 +172,8 @@ std::uint8_t lightKind(const BlockInfo *b) {
            has("head") || has("skull") || has("banner") || n == "slime" || n == "honey_block" ||
            has("piston") || has("anvil") || has("table") || n == "lectern" || n == "beacon" || has("shulker") ||
            n == "bell" || has("cauldron") || n == "composter" || n == "grindstone" || has("dripleaf") ||
-           has("amethyst_bud") || n == "amethyst_cluster" || has("coral") || has("kelp") || has("plate"))
+           has("amethyst_bud") || n == "amethyst_cluster" || has("coral") || has("kelp") || has("plate") ||
+           has("repeater") || has("comparator") || has("daylight_detector") || n == "lever" || has("trapdoor"))
     k = 2;
   kinds.emplace(b, k);
   return k;
@@ -182,109 +186,6 @@ void ensureRawBrightness(std::uintptr_t lo, std::uintptr_t hi) {
   gRawBrightness = findRawBrightness(lo, hi, why);
   std::lock_guard lock(gMutex);
   gLightProblem = why;
-}
-
-// ---- the floor, for the chunk borders ----
-
-constexpr int kSurfaceCallsPerFrame = 3000;
-
-std::atomic_bool gSurfOn{false};
-std::atomic_int gSurfRadius{48};
-std::shared_ptr<const SurfaceMap> gSurfSnap; // under gMutex
-
-struct SurfaceState {
-  bool active = false;
-  int cx = 0, cz = 0, r = 0, feet = 0;
-  std::vector<std::pair<int, int>> order; // column offsets, nearest ring first
-  int orderR = -1;
-  std::size_t cursor = 0;
-  std::vector<std::int16_t> top; // this pass
-  std::shared_ptr<const SurfaceMap> prev;
-  int wait = 0;                  // frames before the next pass
-} gSurf;
-
-void surfaceFrame(const ReadableMap &map, const float *cameraPos) {
-  auto &st = gSurf;
-  if (!gSurfOn.load(std::memory_order_relaxed)) {
-    if (st.active) {
-      st = SurfaceState{};
-      std::lock_guard lock(gMutex);
-      gSurfSnap.reset();
-    }
-    return;
-  }
-  st.active = true;
-  if (st.wait > 0) {
-    st.wait--;
-    return;
-  }
-  if (st.top.empty()) { // a new pass around the player
-    st.r = std::clamp(gSurfRadius.load(), 8, 96);
-    st.cx = int(std::floor(cameraPos[0]));
-    st.cz = int(std::floor(cameraPos[2]));
-    st.feet = int(std::floor(cameraPos[1] - 1.62f + 0.01f));
-    if (st.orderR != st.r) {
-      st.order.clear();
-      for (int ring = 0; ring <= st.r; ring++)
-        for (int dz = -ring; dz <= ring; dz++)
-          for (int dx = -ring; dx <= ring; dx++)
-            if (std::max(std::abs(dx), std::abs(dz)) == ring) st.order.emplace_back(dx, dz);
-      st.orderR = st.r;
-    }
-    const int size = 2 * st.r + 1;
-    st.top.assign(std::size_t(size) * std::size_t(size), SurfaceMap::kUnknown);
-    st.cursor = 0;
-  }
-  const int size = 2 * st.r + 1;
-  int calls = 0;
-  const auto solid = [&](int x, int y, int z) {
-    calls++;
-    return lightKind(infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(x, y, z)))) != 0;
-  };
-  const auto idx = [&](int dx, int dz) { return std::size_t(dz + st.r) * std::size_t(size) + std::size_t(dx + st.r); };
-  while (calls < kSurfaceCallsPerFrame && st.cursor < st.order.size()) {
-    const auto [dx, dz] = st.order[st.cursor++];
-    const int x = st.cx + dx, z = st.cz + dz;
-    // Where to start looking: this column last time, if near the player's height, else the neighbour on the way
-    // from the player, else under the feet.
-    int hint = SurfaceMap::kUnknown;
-    if (st.prev) {
-      const int p = st.prev->at(x, z);
-      if (p != SurfaceMap::kUnknown && std::abs(p - st.feet) <= 32) hint = p;
-    }
-    if (hint == SurfaceMap::kUnknown && (dx || dz)) {
-      const int sx = (dx > 0) - (dx < 0), sz = (dz > 0) - (dz < 0);
-      hint = st.top[idx(dx - sx, dz - sz)];
-    }
-    if (hint == SurfaceMap::kUnknown) hint = st.feet - 1;
-    hint = std::clamp(hint, -64, 318);
-    int found = SurfaceMap::kUnknown;
-    if (solid(x, hint, z)) {
-      for (int y = hint + 1; y <= std::min(hint + 32, 320); y++)
-        if (y == 320 || !solid(x, y, z)) {
-          found = y - 1;
-          break;
-        }
-    } else {
-      for (int y = hint - 1; y >= std::max(hint - 48, -64); y--)
-        if (solid(x, y, z)) {
-          found = y;
-          break;
-        }
-    }
-    st.top[idx(dx, dz)] = std::int16_t(found);
-  }
-  if (st.cursor < st.order.size()) return;
-  auto snap = std::make_shared<SurfaceMap>();
-  snap->minX = st.cx - st.r;
-  snap->minZ = st.cz - st.r;
-  snap->size = size;
-  snap->top = std::move(st.top);
-  st.top.clear();
-  st.prev = snap;
-  st.wait = 8;
-  std::lock_guard lock(gMutex);
-  gSurfSnap = std::move(snap);
 }
 
 // ---- info HUD ----
@@ -331,70 +232,87 @@ void hudFrame(const ReadableMap &map, const float *pos, const float *fwd, std::u
   gHud = r;
 }
 
-void lightFrame(const ReadableMap &map, const float *cameraPos, std::uintptr_t lo, std::uintptr_t hi) {
-  auto &st = gLight;
-  if (!gLightOn.load(std::memory_order_relaxed)) {
+/** The redstone power a block shows, and the height of its top in the cell; power -1: not a redstone part. */
+std::pair<int, float> powerOf(const BlockInfo *b) {
+  if (!b) return {-1, 0};
+  auto &cache = gPower.powers;
+  if (auto it = cache.find(b); it != cache.end()) return it->second;
+  std::string_view n = b->name;
+  if (n.starts_with("minecraft:")) n.remove_prefix(10);
+  const auto has = [&](std::string_view part) { return n.find(part) != std::string_view::npos; };
+  const auto state = [&](std::string_view key) -> int {
+    auto it = b->states.find(key);
+    if (it == b->states.end()) return -1;
+    if (const auto *v = std::get_if<std::int32_t>(&it->second)) return *v;
+    return -1;
+  };
+  std::pair<int, float> r{-1, 0};
+  if (const int sig = state("redstone_signal"); sig >= 0) { // wire, weighted plates, daylight detectors
+    r.first = std::clamp(sig, 0, 15);
+    r.second = n == "redstone_wire" ? 0.0f : has("daylight_detector") ? 0.375f : has("plate") ? 0.0625f : 1.0f;
+  } else if (n == "powered_repeater" || n == "unpowered_repeater") {
+    r = {n == "powered_repeater" ? 15 : 0, 0.125f};
+  } else if (n == "powered_comparator" || n == "unpowered_comparator") {
+    r = {n == "powered_comparator" ? 15 : 0, 0.125f};
+  } else if (n == "redstone_torch" || n == "unlit_redstone_torch") {
+    r = {n == "redstone_torch" ? 15 : 0, 0.625f};
+  } else if (n == "lever") {
+    r = {state("open_bit") > 0 ? 15 : 0, 0.6f};
+  } else if (has("button")) {
+    r = {state("button_pressed_bit") > 0 ? 15 : 0, 0.6f};
+  } else if (n == "observer") {
+    r = {state("powered_bit") > 0 ? 15 : 0, 1.0f};
+  } else if (n == "redstone_block") {
+    r = {15, 1.0f};
+  } else if ((has("pressure_plate")) && state("redstone_signal") < 0) {
+    r = {state("powered_bit") > 0 ? 15 : 0, 0.0625f}; // wooden, stone: on or off
+  }
+  cache.emplace(b, r);
+  return r;
+}
+
+void powerFrame(const ReadableMap &map, const float *cameraPos) {
+  auto &st = gPower;
+  if (!gPowerOn.load(std::memory_order_relaxed)) {
     if (st.active) {
-      st = LightState{};
+      st.active = false;
+      st.grid.clear();
+      st.cells.clear();
       std::lock_guard lock(gMutex);
-      gLightSnap.reset();
+      gPowerSnap.reset();
     }
     return;
   }
   st.active = true;
-  ensureRawBrightness(lo, hi);
   if (st.grid.empty()) { // a new pass around the player
-    const int r = std::clamp(gLightRadius.load(), 2, 32), h = std::clamp(gLightHeight.load(), 2, 24);
+    const int r = std::clamp(gPowerRadius.load(), 2, 32), h = std::clamp(gPowerHeight.load(), 2, 24);
     const int px = int(std::floor(cameraPos[0])), pz = int(std::floor(cameraPos[2]));
     const int feet = int(std::floor(cameraPos[1] - 1.62f + 0.01f));
     st.minX = px - r;
     st.minZ = pz - r;
     st.minY = std::max(feet - h, -64);
     st.sx = st.sz = 2 * r + 1;
-    st.sy = std::min(feet + h, 319) - st.minY + 1;
-    if (st.sy < 2) st.sy = 2;
+    st.sy = std::max(std::min(feet + h, 319) - st.minY + 1, 2);
     st.grid.assign(std::size_t(st.sx) * std::size_t(st.sy) * std::size_t(st.sz), 2);
     st.cursor = 0;
-    st.candidates.clear();
-    st.lightCursor = 0;
+    st.cells.clear();
   }
   int calls = 0;
   const std::size_t total = st.grid.size();
-  while (calls < kLightCallsPerFrame && st.cursor < total) {
+  while (calls < kPowerCallsPerFrame && st.cursor < total) {
     const std::size_t i = st.cursor++;
     const int x = int(i % std::size_t(st.sx)), z = int(i / std::size_t(st.sx) % std::size_t(st.sz)),
               y = int(i / (std::size_t(st.sx) * std::size_t(st.sz)));
     calls++;
-    st.grid[i] = lightKind(infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(st.minX + x, st.minY + y, st.minZ + z))));
+    const auto *info =
+        infoFor(map, reinterpret_cast<std::uintptr_t>(getBlock(st.minX + x, st.minY + y, st.minZ + z)));
+    st.grid[i] = blockKind(info);
+    if (const auto [power, top] = powerOf(info); power >= 0)
+      st.cells.push_back({st.minX + x, st.minY + y, st.minZ + z, std::uint8_t(power), top,
+                          info->name == "minecraft:redstone_wire"});
   }
   if (st.cursor < total) return;
-  if (st.candidates.empty() && st.lightCursor == 0) {
-    const auto at = [&](int x, int y, int z) {
-      return st.grid[(std::size_t(y) * std::size_t(st.sz) + std::size_t(z)) * std::size_t(st.sx) + std::size_t(x)];
-    };
-    for (int y = 1; y < st.sy; y++)
-      for (int z = 0; z < st.sz; z++)
-        for (int x = 0; x < st.sx; x++)
-          if (at(x, y, z) == 0 && at(x, y - 1, z) == 1)
-            st.candidates.push_back({st.minX + x, st.minY + y, st.minZ + z, 0, 0});
-  }
-  while (gRawBrightness && calls < kLightCallsPerFrame && st.lightCursor < st.candidates.size()) {
-    auto &c = st.candidates[st.lightCursor++];
-    const BlockPos pos{c.x, c.y, c.z};
-    const std::uint8_t block = gRawBrightness(reinterpret_cast<const void *>(gSource), &pos, 15, true);
-    const std::uint8_t both = gRawBrightness(reinterpret_cast<const void *>(gSource), &pos, 0, true);
-    calls += 2;
-    if (block > 15 || both > 15) { // not what it should be: stop using it
-      gRawBrightness = nullptr;
-      std::lock_guard lock(gMutex);
-      gLightProblem = "读出来的光照等级不对（游戏版本不支持？）";
-      break;
-    }
-    c.blockLight = block;
-    c.skyLight = both > block ? both : 0;
-  }
-  if (gRawBrightness && st.lightCursor < st.candidates.size()) return;
-  auto snap = std::make_shared<LightSnapshot>();
+  auto snap = std::make_shared<PowerSnapshot>();
   snap->minX = st.minX;
   snap->minY = st.minY;
   snap->minZ = st.minZ;
@@ -402,12 +320,11 @@ void lightFrame(const ReadableMap &map, const float *cameraPos, std::uintptr_t l
   snap->sy = st.sy;
   snap->sz = st.sz;
   snap->kinds = std::move(st.grid);
-  if (gRawBrightness) snap->cells = std::move(st.candidates);
+  snap->cells = std::move(st.cells);
   st.grid.clear();
-  st.candidates.clear();
-  st.lightCursor = 0;
+  st.cells.clear();
   std::lock_guard lock(gMutex);
-  gLightSnap = std::move(snap);
+  gPowerSnap = std::move(snap);
 }
 
 } // namespace
@@ -425,25 +342,15 @@ HudReads hudReads() {
   return gHud;
 }
 
-void setSurfaceScan(bool on, int radius) {
-  gSurfRadius = radius;
-  gSurfOn = on;
+void setPowerScan(bool on, int radius, int height) {
+  gPowerRadius = radius;
+  gPowerHeight = height;
+  gPowerOn = on;
 }
 
-std::shared_ptr<const SurfaceMap> surfaceSnapshot() {
+std::shared_ptr<const PowerSnapshot> powerSnapshot() {
   std::lock_guard lock(gMutex);
-  return gSurfSnap;
-}
-
-void setLightScan(bool on, int radius, int height) {
-  gLightRadius = radius;
-  gLightHeight = height;
-  gLightOn = on;
-}
-
-std::shared_ptr<const LightSnapshot> lightSnapshot() {
-  std::lock_guard lock(gMutex);
-  return gLightSnap;
+  return gPowerSnap;
 }
 
 std::string lightProblem() {
@@ -488,15 +395,14 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
     gPending.reset();
     gPendingExtra.reset();
     gCursor = 0;
-    gLight = LightState{};
-    gSurf = SurfaceState{};
+    gPower = PowerState{};
     gRawSearched = false;
     gRawBrightness = nullptr;
     std::lock_guard lock(gMutex);
     gSnapshot.reset();
     gExtraSnapshot.reset();
-    gLightSnap.reset();
-    gSurfSnap.reset();
+    gPowerSnap.reset();
+
   }
   if (!gSource) {
     if (++gFramesSinceSearch < 60) return;
@@ -512,8 +418,7 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
   std::memcpy(&now, renderer + gSourceOffset, 8);
   if (now != gSource) {
     gSource = 0;
-    gLight = LightState{}; // another dimension
-    gSurf = SurfaceState{};
+    gPower = PowerState{}; // another dimension
     return;
   }
 
@@ -536,8 +441,7 @@ void blockReaderFrame(const std::uint8_t *renderer, std::size_t rendererLen, con
       gPendingExtra.reset();
     }
   }
-  lightFrame(map, cameraPos, moduleLo, moduleHi);
-  surfaceFrame(map, cameraPos);
+  powerFrame(map, cameraPos);
   hudFrame(map, cameraPos, cameraForward, moduleLo, moduleHi);
 
   if (!gPending) gPending = std::make_shared<BlockSnapshot>();

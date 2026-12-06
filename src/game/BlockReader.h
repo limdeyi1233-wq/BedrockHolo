@@ -42,16 +42,18 @@ std::string blockReaderStatus();
 /** Text for the debug dump. */
 std::string blockReaderReport();
 
-/** An empty cell with a full block under it (its top is where the light numbers go), and the light in it. */
-struct LightCell {
+/** A redstone part and the power it shows (0..15; on/off parts 0 or 15). */
+struct PowerCell {
   int x = 0, y = 0, z = 0;
-  std::uint8_t blockLight = 0, skyLight = 0;
+  std::uint8_t power = 0;
+  float top = 0;     // its top above the cell's bottom, where the number goes
+  bool wire = false; // redstone dust
 };
 
-struct LightSnapshot {
+struct PowerSnapshot {
   int minX = 0, minY = 0, minZ = 0, sx = 0, sy = 0, sz = 0;
   std::vector<std::uint8_t> kinds; // per cell, index (y * sz + z) * sx + x: 0 empty, 1 full and opaque, 2 other
-  std::vector<LightCell> cells;
+  std::vector<PowerCell> cells;
   [[nodiscard]] int kindAt(int x, int y, int z) const {
     x -= minX, y -= minY, z -= minZ;
     if (x < 0 || y < 0 || z < 0 || x >= sx || y >= sy || z >= sz) return -1;
@@ -59,35 +61,14 @@ struct LightSnapshot {
   }
 };
 
-/** What the light display wants read around the player (radius across, height up and down); off stops it. */
-void setLightScan(bool on, int radius, int height);
+/** What the redstone display wants read around the player (radius across, height up and down); off stops it. */
+void setPowerScan(bool on, int radius, int height);
 
-/** Latest light reading; null while off or before the first one. */
-std::shared_ptr<const LightSnapshot> lightSnapshot();
+/** Latest reading; null while off or before the first one. */
+std::shared_ptr<const PowerSnapshot> powerSnapshot();
 
-/** "" while fine, else why the light levels cannot be read (this game version). */
+/** "" while fine, else why the light levels (info HUD) cannot be read (this game version). */
 std::string lightProblem();
-
-/**
- * The floor around the player, one height per column: the top of the highest solid block of the floor nearest the
- * player's height (followed from the player outwards, so it stays in a cave when the player is in one).
- */
-struct SurfaceMap {
-  static constexpr std::int16_t kUnknown = -32768;
-  int minX = 0, minZ = 0, size = 0;
-  std::vector<std::int16_t> top; // index z * size + x
-  [[nodiscard]] int at(int x, int z) const {
-    x -= minX, z -= minZ;
-    if (x < 0 || z < 0 || x >= size || z >= size) return kUnknown;
-    return top[std::size_t(z) * std::size_t(size) + std::size_t(x)];
-  }
-};
-
-/** What the chunk borders want read: columns within radius of the player; off stops it. */
-void setSurfaceScan(bool on, int radius);
-
-/** Latest floor reading; null while off or before the first one. */
-std::shared_ptr<const SurfaceMap> surfaceSnapshot();
 
 /** For the info HUD, read every frame: the block under the crosshair and the light at the feet. */
 struct HudReads {
